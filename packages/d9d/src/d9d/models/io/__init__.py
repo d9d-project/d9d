@@ -1,5 +1,7 @@
 """Typed pipeline I/O dataclasses for the model catalogue."""
 
+from d9d.nn.attention import SequencePacking
+
 from .sequence import (
     SequenceHeadShared,
     SequenceHeadsOutput,
@@ -14,6 +16,7 @@ __all__ = [
     "SequenceHeadsOutput",
     "SequenceHeadsShared",
     "SequenceInput",
+    "SequencePacking",
     "SequenceShared",
     "SequenceTransfer",
 ]
