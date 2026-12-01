@@ -1,5 +1,4 @@
 import dataclasses
-from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -9,21 +8,6 @@ from torch.distributed import ProcessGroup
 from ..plan import BucketPlan, chunk_places, local_tensor
 from .buffer import ManagedBuffer
 from .parameter import ParameterHandle, new_unsharded
-
-
-@dataclasses.dataclass(slots=True)
-class _PendingGather:
-    """A started all-gather.
-
-    Attributes:
-        work: The running collective.
-        gathered: The output: the chunks of all parameters of each rank, rank after rank.
-        source: The input. It must stay alive until the collective ends.
-    """
-
-    work: dist.Work
-    gathered: Tensor
-    source: Tensor
 
 
 @dataclasses.dataclass(slots=True)
@@ -54,8 +38,10 @@ class WeightGather:
         """
         self._gather_group = gather_group
         self._stream = gather_stream
+        # The event after the gather on the gather stream, until the current stream waits for it.
+        self._gathered: torch.cuda.Event | None = None
+        # Whether the current stream waited for the gather, so it can read the weights.
         self._ready = False
-        self._pending: _PendingGather | None = None
 
         self._buffer = ManagedBuffer(plan.numel, plan.dtype, gather_stream)
         # The views need memory to be created. The parameters view one Storage, so one resize frees all of them.
@@ -82,7 +68,7 @@ class WeightGather:
         Args:
             weights_written: The event after the latest writes to the sharded weights.
         """
-        if self._pending is not None or self._ready:
+        if self._gathered is not None or self._ready:
             return
 
         self._buffer.acquire()
@@ -101,29 +87,24 @@ class WeightGather:
             # large one.
             source = torch.cat(pieces)
             gathered = source.new_empty(source.numel() * self._gather_group.size())
-            work = dist.all_gather_single(gathered, source, group=self._gather_group, async_op=True)
-
-        # PyTorch types the result as optional, but async_op=True always returns the work handle.
-        self._pending = _PendingGather(cast(dist.Work, work), gathered, source)
+            # A synchronous collective orders the current stream, here the gather stream, after it. The host does not
+            # wait, and the gather stream can free the temporaries right after the copy below.
+            dist.all_gather_single(gathered, source, group=self._gather_group)
+            # The collective puts the chunks of one rank next to each other, but a parameter needs its own chunks next
+            # to each other.
+            chunks = [slot.chunks for slot in self._slots]
+            torch.split_with_sizes_copy(
+                gathered.view(self._gather_group.size(), -1), [chunk.shape[1] for chunk in chunks], dim=1, out=chunks
+            )
+            self._gathered = self._stream.record_event()
 
     @torch.no_grad()
     def finish(self):
         """Makes the current stream wait for the started all-gather, if any."""
-        if self._pending is None:
+        if self._gathered is None:
             return
-        pending = self._pending
-        self._pending = None
-
-        with torch.cuda.stream(self._stream):
-            # Inside the stream: a collective orders only the stream that waits for it.
-            pending.work.wait()
-            chunks = [slot.chunks for slot in self._slots]
-            widths = [chunk.shape[1] for chunk in chunks]
-            rows = pending.gathered.view(self._gather_group.size(), -1)
-            torch.split_with_sizes_copy(rows, widths, dim=1, out=chunks)
-            ready = self._stream.record_event()
-
-        torch.cuda.current_stream().wait_event(ready)
+        torch.cuda.current_stream().wait_event(self._gathered)
+        self._gathered = None
         # The weights stay valid until they are freed, so a later start() does nothing.
         self._ready = True
 
@@ -137,6 +118,8 @@ class WeightGather:
 
     def invalidate(self):
         """Drops the unsharded weights, also while they gather, so the next ``start()`` gathers the shards again."""
-        self.finish()
+        # The gather stream frees the memory after the gather that it queued, so a gather that the current stream did
+        # not wait for needs no wait.
+        self._gathered = None
         if self._buffer.allocated:
             self.free()
