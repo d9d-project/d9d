@@ -1,43 +1,41 @@
 import dataclasses
 from collections.abc import Sequence
+from typing import TypeAlias
 
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
+ParameterName: TypeAlias = str
+"""Type alias for the path of a parameter in its registered module, e.g. ``layers.3.attn.q_proj.weight``.
 
-@dataclasses.dataclass(slots=True, eq=False)
+It identifies the parameter. A tied parameter has its first path, as in the state dict.
+"""
+
+GroupName: TypeAlias = str
+"""Type alias for the path of the root of a parameter group in its registered module, e.g. ``layers.3``.
+
+It identifies the group. The group of the registered module itself has the empty path.
+"""
+
+
+@dataclasses.dataclass(slots=True)
 class ParameterPlan:
-    """The plan of one parameter: the parameter, its name and the modules that hold it.
+    """The plan of one parameter: the parameter, the modules that hold it and the groups that hold it.
 
     Attributes:
-        name: The path of the parameter in the registered module, e.g. ``layers.3.attn.q_proj.weight``. A tied
-            parameter has its first path, as in the state dict.
+        name: The path of the parameter in the registered module.
         owners: Each module that holds the parameter, with its name there. A tied parameter has several.
         sharded: The parameter that the optimizer and checkpoints see: a ``DTensor``, or a plain tensor in a job
             without parallelism.
         trainable: Whether the job computes the gradient of the parameter.
+        groups: The groups that hold the parameter. A tied parameter or a shared module has several.
     """
 
-    name: str
+    name: ParameterName
     owners: list[tuple[nn.Module, str]]
     sharded: nn.Parameter
     trainable: bool
-
-
-@dataclasses.dataclass(slots=True)
-class GroupPlan:
-    """The plan of one parameter group: its root and the parameters that it holds.
-
-    Attributes:
-        root: The root module of the group.
-        name: The path of the root in the registered module, e.g. ``layers.3``, or the class name of the
-            registered module for its own group.
-        parameters: The parameters of the group.
-    """
-
-    root: nn.Module
-    name: str
-    parameters: list[ParameterPlan]
+    groups: set[GroupName]
 
 
 def module_path(root: nn.Module, module: nn.Module) -> str:
@@ -69,68 +67,74 @@ def local_tensor(data: Tensor) -> Tensor:
     return data.to_local() if isinstance(data, DTensor) else data
 
 
-def _group_modules(root: nn.Module, roots: set[nn.Module]) -> list[nn.Module]:
-    result: dict[nn.Module, None] = {}
-    # A loop instead of a nested recursive function, which would hold the modules in a reference cycle.
-    pending = [root]
-    while pending:
-        current = pending.pop()
-        if current in result:
-            continue
-        result[current] = None
-        pending.extend(child for child in reversed(list(current.children())) if child not in roots)
-    return list(result)
+def group_names(module: nn.Module, group_roots: Sequence[nn.Module]) -> dict[GroupName, nn.Module]:
+    """Names the parameter groups of a registered module.
+
+    Args:
+        module: The registered module, the root of its own group.
+        group_roots: The roots of the other groups.
+
+    Returns:
+        The root of each group by its name: the group of ``module`` first, then the groups of ``group_roots`` in their
+        order.
+    """
+    paths: dict[nn.Module, GroupName] = {}
+    for path, submodule in module.named_modules(remove_duplicate=False):
+        paths.setdefault(submodule, path)
+    return {paths[root]: root for root in [module, *group_roots]}
 
 
-def plan_groups(module: nn.Module, group_roots: Sequence[nn.Module], training: bool) -> list[GroupPlan]:
-    """Plans the parameter groups of a registered module.
+def plan_parameters(
+    module: nn.Module, roots: dict[GroupName, nn.Module], training: bool
+) -> dict[GroupName, list[ParameterPlan]]:
+    """Plans the parameters of a registered module and the groups that hold them.
 
     A group holds the parameters of its root and of the root's descendants, except those of other roots. A tied
     parameter has one plan in every group that holds it.
 
     Args:
-        module: The registered module, the root of its own group.
-        group_roots: The roots of the other groups.
+        module: The registered module.
+        roots: The root of each group by its name, from ``group_names()``.
         training: Whether the job computes gradients.
 
     Returns:
-        The group of ``module``, then the groups of ``group_roots`` in their order.
+        The parameters of each group by its name, in the order of a walk of ``module``.
 
     Raises:
         ValueError: If a trainable parameter has no ``grad_dtype``.
     """
-    names: dict[int, str] = {}
-    for name, param in module.named_parameters(remove_duplicate=False):
-        names.setdefault(id(param), name)
-
+    names = {root: name for name, root in roots.items()}
+    members: dict[GroupName, dict[ParameterName, ParameterPlan]] = {name: {} for name in roots}
     known: dict[int, ParameterPlan] = {}
-    # A module can belong to several groups, but each of its slots holds the parameter once.
-    slots: set[tuple[nn.Module, str]] = set()
-    groups: list[GroupPlan] = []
-    roots = [module, *group_roots]
 
-    for root in roots:
-        group_plans: dict[int, ParameterPlan] = {}
-        for submodule in _group_modules(root, set(roots)):
-            for name, param in submodule.named_parameters(recurse=False, remove_duplicate=False):
-                if id(param) not in known:
-                    known[id(param)] = ParameterPlan(
-                        name=names[id(param)], owners=[], sharded=param, trainable=training and param.requires_grad
-                    )
-                plan = known[id(param)]
+    # One walk in preorder, as named_parameters() walks, so the first path of a tied parameter is its name in the
+    # state dict. A module belongs to the group of the nearest root on its path, and a module that several paths
+    # reach belongs to the group of each path. A loop instead of a nested recursive function, which would hold the
+    # modules in a reference cycle.
+    pending: list[tuple[nn.Module, str, GroupName]] = [(module, "", "")]
+    while pending:
+        current, prefix, group = pending.pop()
+        group = names.get(current, group)
+        for name, param in current.named_parameters(recurse=False, remove_duplicate=False):
+            plan = known.get(id(param))
+            if plan is None:
+                plan = _new_plan(prefix + name, param, training)
+                known[id(param)] = plan
+            if (current, name) not in plan.owners:
+                plan.owners.append((current, name))
+            plan.groups.add(group)
+            members[group][plan.name] = plan
+        pending.extend((child, f"{prefix}{name}.", group) for name, child in reversed(list(current.named_children())))
 
-                if (submodule, name) not in slots:
-                    slots.add((submodule, name))
-                    plan.owners.append((submodule, name))
-                group_plans[id(param)] = plan
-        groups.append(GroupPlan(root=root, name=module_path(module, root), parameters=list(group_plans.values())))
+    return {name: list(group.values()) for name, group in members.items()}
 
-    for plan in known.values():
-        # PyTorch accepts a gradient of any dtype with grad_dtype None, but a gradient buffer needs one dtype.
-        if plan.trainable and plan.sharded.grad_dtype is None:
-            raise ValueError(
-                f"The trainable parameter ({plan.name}) has grad_dtype None, so the runtime cannot allocate its "
-                "gradient buffer. Set grad_dtype to a dtype, e.g. param.grad_dtype = param.dtype."
-            )
 
-    return groups
+def _new_plan(name: ParameterName, param: nn.Parameter, training: bool) -> ParameterPlan:
+    plan = ParameterPlan(name=name, owners=[], sharded=param, trainable=training and param.requires_grad, groups=set())
+    # PyTorch accepts a gradient of any dtype with grad_dtype None, but a gradient buffer needs one dtype.
+    if plan.trainable and param.grad_dtype is None:
+        raise ValueError(
+            f"The trainable parameter ({name}) has grad_dtype None, so the runtime cannot allocate its gradient "
+            "buffer. Set grad_dtype to a dtype, e.g. param.grad_dtype = param.dtype."
+        )
+    return plan
