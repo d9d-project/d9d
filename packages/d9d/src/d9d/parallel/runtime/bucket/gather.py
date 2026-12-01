@@ -38,10 +38,8 @@ class WeightGather:
         """
         self._gather_group = gather_group
         self._stream = gather_stream
-        # The event after the gather on the gather stream, until the current stream waits for it.
+        # The event after the gather on the gather stream, while the weights are gathering or gathered.
         self._gathered: torch.cuda.Event | None = None
-        # Whether the current stream waited for the gather, so it can read the weights.
-        self._ready = False
 
         self._buffer = ManagedBuffer(plan.numel, plan.dtype, gather_stream)
         # The views need memory to be created. The parameters view one Storage, so one resize frees all of them.
@@ -68,7 +66,7 @@ class WeightGather:
         Args:
             weights_written: The event after the latest writes to the sharded weights.
         """
-        if self._gathered is not None or self._ready:
+        if self._gathered is not None:
             return
 
         self._buffer.acquire()
@@ -100,26 +98,20 @@ class WeightGather:
 
     @torch.no_grad()
     def finish(self):
-        """Makes the current stream wait for the started all-gather, if any."""
-        if self._gathered is None:
-            return
-        torch.cuda.current_stream().wait_event(self._gathered)
-        self._gathered = None
-        # The weights stay valid until they are freed, so a later start() does nothing.
-        self._ready = True
+        """Makes the current stream wait for the all-gather of the weights, if any."""
+        # A group that keeps the weights of the previous one waits for the same event again, which costs nothing.
+        if self._gathered is not None:
+            torch.cuda.current_stream().wait_event(self._gathered)
 
     def free(self):
         """Frees the unsharded weights after the reads of the current stream.
 
         The gather stream waits for these reads before its next all-gather.
         """
-        self._ready = False
+        self._gathered = None
         self._buffer.release(after=torch.cuda.current_stream().record_event())
 
     def invalidate(self):
         """Drops the unsharded weights, also while they gather, so the next ``start()`` gathers the shards again."""
-        # The gather stream frees the memory after the gather that it queued, so a gather that the current stream did
-        # not wait for needs no wait.
-        self._gathered = None
         if self._buffer.allocated:
             self.free()
