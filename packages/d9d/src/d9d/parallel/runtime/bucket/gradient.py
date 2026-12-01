@@ -167,8 +167,6 @@ class ShardedReduction:
         grad_dtype = cast(torch.dtype, plan.grad_dtype)
         self._reduce_stream = reduce_stream
         self._pending = pending
-        # Whether a reduce-scatter of this step already wrote the gradient shard.
-        self._shard_written = False
 
         parts = gather_group.size()
         self._buffer = ManagedBuffer(plan.numel, grad_dtype, torch.cuda.current_stream())
@@ -241,18 +239,12 @@ class ShardedReduction:
             source = torch.cat([slot.chunks for slot in self._slots], dim=1).view(-1)
             # After this copy, the reduce stream reads only its own temporaries.
             self._pending.push(self._buffer, stream.record_event())
-            self._reduce_scatter(source)
+            shard = self._gradients.tensor
+            output = torch.empty_like(shard)
+            dist.reduce_scatter_single(output, source, op=dist.ReduceOp.SUM, group=self._gather_group)
+            shard.add_(output)
             if final:
                 self._gradients.reduce_replicas()
-
-    def _reduce_scatter(self, source: Tensor):
-        shard = self._gradients.tensor
-        # The first reduction of a step lands on zeros, so it needs neither a temporary nor an addition.
-        output = torch.empty_like(shard) if self._shard_written else shard
-        dist.reduce_scatter_single(output, source, op=dist.ReduceOp.SUM, group=self._gather_group)
-        if self._shard_written:
-            shard.add_(output)
-        self._shard_written = True
 
     def _free_buffer(self):
         if self._buffer.allocated:
@@ -264,7 +256,6 @@ class ShardedReduction:
         """Frees the gradient buffer and zeroes the gradient shard."""
         self._free_buffer()
         self._gradients.reset()
-        self._shard_written = False
 
     def close(self):
         """Frees the gradient buffer and the gradient shard, and sets the sharded gradients to ``None``."""
