@@ -4,22 +4,29 @@ from collections.abc import Mapping, Sequence
 from torch import nn
 
 from .bucket import BucketPlan, plan_buckets
-from .parameter import GroupPlan, ParameterPlan, plan_groups
+from .parameter import GroupName, ParameterName, ParameterPlan, group_names, plan_parameters
 
 
 @dataclasses.dataclass(slots=True)
 class ModulePlan:
-    """The plan of one registered module: its groups, parameters and buckets.
+    """The plan of one registered module: its groups, its buckets and its parameters without a bucket.
+
+    Each parameter is in one bucket or in ``loose``.
 
     Attributes:
-        groups: The parameter groups, by group index.
-        parameters: The parameters of the module, each once.
+        roots: The root of each group by its name: the group of the module first, then the groups of its other roots.
         buckets: The buckets in reduction order.
+        loose: The parameters without a bucket: those without a gather and without gradients.
     """
 
-    groups: list[GroupPlan]
-    parameters: list[ParameterPlan]
+    roots: dict[GroupName, nn.Module]
     buckets: list[BucketPlan]
+    loose: list[ParameterPlan]
+
+    @property
+    def parameters(self) -> list[ParameterPlan]:
+        """The parameters of the module."""
+        return [parameter for bucket in self.buckets for parameter in bucket.parameters] + self.loose
 
 
 def plan_modules(
@@ -44,25 +51,22 @@ def plan_modules(
             the placements of a parameter are not supported, or if a shard does not match ``torch.chunk``.
     """
     plans: dict[nn.Module, ModulePlan] = {}
-    # The first registered module of each parameter and the path of the parameter in it.
-    owners: dict[int, tuple[nn.Module, str]] = {}
+    # The first registered module of each parameter and the name of the parameter in it.
+    owners: dict[int, tuple[nn.Module, ParameterName]] = {}
 
     for module, group_roots in modules.items():
-        groups = plan_groups(module, group_roots, training)
-        parameters = list(dict.fromkeys(x for group in groups for x in group.parameters))
-        for parameter in parameters:
-            owner, path = owners.setdefault(id(parameter.sharded), (module, parameter.name))
+        roots = group_names(module, group_roots)
+        members = plan_parameters(module, roots, training)
+        buckets, loose = plan_buckets(members, bucket_size_mib, gather_dims)
+        plan = ModulePlan(roots=roots, buckets=buckets, loose=loose)
+        for parameter in plan.parameters:
+            owner, name = owners.setdefault(id(parameter.sharded), (module, parameter.name))
             if owner is not module:
                 raise ValueError(
                     f"The parameter ({parameter.name}) of the module ({type(module).__name__}) is the parameter "
-                    f"({path}) of the module ({type(owner).__name__}) too. Place tied parameters in one registered "
+                    f"({name}) of the module ({type(owner).__name__}) too. Place tied parameters in one registered "
                     "module."
                 )
-
-        plans[module] = ModulePlan(
-            groups=groups,
-            parameters=parameters,
-            buckets=plan_buckets(groups, bucket_size_mib, gather_dims),
-        )
+        plans[module] = plan
 
     return plans

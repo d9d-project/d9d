@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+import dataclasses
+from collections.abc import Iterable, Sequence
 from typing import cast
 
 import torch
@@ -9,13 +10,13 @@ from torch.distributed.tensor import DTensor
 
 from d9d.parallel.placement import dist_grad_from_local
 
-from ..plan import BucketPlan, GatherPlan, chunk_places, local_tensor
+from ..plan import BucketPlan, chunk_places, chunk_width, local_tensor, shard_sizes
 from .buffer import ManagedBuffer, PendingGradientBuffers
 from .parameter import ParameterHandle, run_post_accumulate_hooks
 
 
-def _check_accumulated(handles: Sequence[ParameterHandle], grads: Sequence[Tensor]):
-    for handle, grad in zip(handles, grads, strict=True):
+def _check_accumulated(grads: Iterable[tuple[ParameterHandle, Tensor]]):
+    for handle, grad in grads:
         if handle.unsharded.grad is not grad:
             raise ValueError(
                 f"The gradient of the parameter ({handle.plan.name}) was replaced during the backward pass, e.g. by "
@@ -28,9 +29,8 @@ class BucketGradients:
 
     def __init__(
         self,
-        handles: Sequence[ParameterHandle],
         tensor: Tensor,
-        local_views: Sequence[Tensor],
+        local_views: Sequence[tuple[ParameterHandle, Tensor]],
         replica_process_groups: Sequence[ProcessGroup],
     ):
         """Constructs the ``BucketGradients`` object.
@@ -38,19 +38,20 @@ class BucketGradients:
         It zeroes the flat gradients and points the gradients of the sharded parameters at them.
 
         Args:
-            handles: The parameters of the bucket.
             tensor: The flat gradients: the gradient shard of this rank in a gathered bucket, the full gradients
                 otherwise.
-            local_views: The view of ``tensor`` for the local gradient of each parameter.
+            local_views: Each parameter of the bucket with the view of ``tensor`` for its local gradient.
             replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
         """
         self._tensor = tensor
-        self._handles = handles
         self._replica_process_groups = replica_process_groups
         self._reduced = False
+        # Each parameter with the gradient of its sharded parameter: a view of the flat gradients.
         self._views = [
-            dist_grad_from_local(h.plan.sharded.data, view) if isinstance(h.plan.sharded.data, DTensor) else view
-            for h, view in zip(handles, local_views, strict=True)
+            (handle, dist_grad_from_local(handle.plan.sharded.data, view))
+            if isinstance(handle.plan.sharded.data, DTensor)
+            else (handle, view)
+            for handle, view in local_views
         ]
         self.reset()
 
@@ -68,7 +69,7 @@ class BucketGradients:
         """Zeroes the gradients and points the gradients of the sharded parameters at them again."""
         self._tensor.zero_()
         self._reduced = False
-        for handle, view in zip(self._handles, self._views, strict=True):
+        for handle, view in self._views:
             handle.plan.sharded.grad = view
 
     def reduce_replicas(self):
@@ -83,7 +84,7 @@ class BucketGradients:
         Raises:
             ValueError: If a gradient was replaced since ``reset()``.
         """
-        for handle, view in zip(self._handles, self._views, strict=True):
+        for handle, view in self._views:
             if handle.plan.sharded.grad is not view:
                 raise ValueError(
                     f"The gradient of the parameter ({handle.plan.name}) was replaced, so the runtime can neither "
@@ -99,7 +100,7 @@ class BucketGradients:
         Raises:
             ValueError: If a hook set a gradient to ``None``.
         """
-        for handle, view in zip(self._handles, self._views, strict=True):
+        for handle, view in self._views:
             sharded = handle.plan.sharded
             run_post_accumulate_hooks(handle)
 
@@ -117,10 +118,25 @@ class BucketGradients:
 
     def clear(self):
         """Sets the gradients of the sharded parameters to ``None`` and frees the flat gradients."""
-        for handle in self._handles:
+        for handle, _ in self._views:
             handle.plan.sharded.grad = None
         self._tensor = self._tensor.new_empty(0)
         self._views = []
+
+
+@dataclasses.dataclass(slots=True)
+class _GradientSlot:
+    """One parameter in the gradient buffer of a gathered bucket.
+
+    Attributes:
+        handle: The parameter.
+        grad: The gradient of the unsharded parameter, which autograd accumulates into.
+        chunks: The padded chunks of the gradient, one row per rank.
+    """
+
+    handle: ParameterHandle
+    grad: Tensor
+    chunks: Tensor
 
 
 class ShardedReduction:
@@ -129,7 +145,7 @@ class ShardedReduction:
     def __init__(
         self,
         plan: BucketPlan,
-        gather: GatherPlan,
+        gather_group: ProcessGroup,
         handles: Sequence[ParameterHandle],
         reduce_stream: torch.cuda.Stream,
         pending: PendingGradientBuffers,
@@ -141,55 +157,45 @@ class ShardedReduction:
 
         Args:
             plan: The plan of the bucket.
-            gather: The plan of the all-gather, whose process group reduce-scatters.
+            gather_group: The process group of the gather dimension, which reduce-scatters.
             handles: The parameters, in buffer order.
             reduce_stream: The stream that reduces gradients.
             pending: The gradient buffers that the reduce stream may still read.
         """
-        self._groups = plan.groups
-        self._process_group = gather.process_group
+        self._gather_group = gather_group
         # The bucket is trainable, and plan_groups() rejects a trainable parameter without grad_dtype.
         grad_dtype = cast(torch.dtype, plan.grad_dtype)
-        self._handles = handles
         self._reduce_stream = reduce_stream
         self._pending = pending
         # Whether a reduce-scatter of this step already wrote the gradient shard.
         self._shard_written = False
 
-        parts = gather.process_group.size()
-        widths = [sizes[0] for sizes in gather.shard_sizes]
-        self._buffer = ManagedBuffer(parts * sum(widths), grad_dtype, torch.cuda.current_stream())
+        parts = gather_group.size()
+        self._buffer = ManagedBuffer(plan.numel, grad_dtype, torch.cuda.current_stream())
         self._buffer.acquire()
-        self._views: list[Tensor] = []
-        self._chunks: list[Tensor] = []
-        for handle, place in zip(handles, chunk_places(gather, self._buffer.tensor), strict=True):
+        places = chunk_places(gather_group, plan.parameters, self._buffer.tensor)
+        self._slots: list[_GradientSlot] = []
+        for handle in handles:
+            place = places[handle.plan.name]
             sharded = handle.plan.sharded
-            view = place[: sharded.numel()].view(sharded.shape)
-            handle.unsharded.grad = view
-            self._views.append(view)
-            self._chunks.append(place.view(parts, -1))
+            grad = place[: sharded.numel()].view(sharded.shape)
+            handle.unsharded.grad = grad
+            self._slots.append(_GradientSlot(handle=handle, grad=grad, chunks=place.view(parts, -1)))
         self._buffer.release(after=None)
 
         # The reduce-scatter writes the chunks of this rank, which lie in the same order.
-        rank = gather.process_group.rank()
-        shard = torch.zeros((sum(widths),), dtype=grad_dtype, device=self._buffer.tensor.device)
+        rank = gather_group.rank()
+        shard = torch.zeros((plan.numel // parts,), dtype=grad_dtype, device=self._buffer.tensor.device)
         local_views, offset = [], 0
-        for handle, sizes, width in zip(handles, gather.shard_sizes, widths, strict=True):
-            local_shape = local_tensor(handle.plan.sharded.data).shape
-            local_views.append(shard[offset : offset + sizes[rank]].view(local_shape))
-            offset += width
+        for handle in handles:
+            sharded = handle.plan.sharded
+            size = shard_sizes(sharded, parts)[rank]
+            local_views.append((handle, shard[offset : offset + size].view(local_tensor(sharded.data).shape)))
+            offset += chunk_width(sharded, parts)
 
         self._gradients = BucketGradients(
-            handles=handles,
-            tensor=shard,
-            local_views=local_views,
-            replica_process_groups=plan.replica_process_groups,
+            tensor=shard, local_views=local_views, replica_process_groups=plan.replica_process_groups
         )
-
-    @property
-    def groups(self) -> tuple[int, ...]:
-        """The groups that hold the parameters of the bucket."""
-        return self._groups
 
     @property
     def gradients(self) -> BucketGradients:
@@ -225,14 +231,14 @@ class ShardedReduction:
         Raises:
             ValueError: If autograd replaced a gradient instead of accumulating it.
         """
-        _check_accumulated(self._handles, self._views)
+        _check_accumulated((slot.handle, slot.grad) for slot in self._slots)
         stream = self._reduce_stream
         stream.wait_event(torch.cuda.current_stream().record_event())
 
         with torch.cuda.stream(stream):
             # The reduce-scatter needs the chunks of each rank next to each other. One collective per bucket, as in
             # the gather.
-            source = torch.cat(self._chunks, dim=1).view(-1)
+            source = torch.cat([slot.chunks for slot in self._slots], dim=1).view(-1)
             # After this copy, the reduce stream reads only its own temporaries.
             self._pending.push(self._buffer, stream.record_event())
             self._reduce_scatter(source)
@@ -243,7 +249,7 @@ class ShardedReduction:
         shard = self._gradients.tensor
         # The first reduction of a step lands on zeros, so it needs neither a temporary nor an addition.
         output = torch.empty_like(shard) if self._shard_written else shard
-        dist.reduce_scatter_single(output, source, op=dist.ReduceOp.SUM, group=self._process_group)
+        dist.reduce_scatter_single(output, source, op=dist.ReduceOp.SUM, group=self._gather_group)
         if self._shard_written:
             shard.add_(output)
         self._shard_written = True
@@ -279,33 +285,24 @@ class ReplicatedReduction:
             handles: The parameters, in buffer order.
             reduce_stream: The stream that reduces gradients.
         """
-        self._groups = plan.groups
-        self._handles = handles
         self._reduce_stream = reduce_stream
 
         device = handles[0].unsharded.device
         # The bucket is trainable, and plan_groups() rejects a trainable parameter without grad_dtype.
         tensor = torch.zeros((plan.numel,), dtype=cast(torch.dtype, plan.grad_dtype), device=device)
-        self._views: list[Tensor] = []
+        # Each parameter with its gradient in the flat buffer, for the unsharded and the sharded parameter alike.
+        self._grads: list[tuple[ParameterHandle, Tensor]] = []
         offset = 0
         for handle in handles:
             size = handle.unsharded.numel()
-            view = tensor[offset : offset + size].view(handle.unsharded.shape)
-            handle.unsharded.grad = view
-            self._views.append(view)
+            grad = tensor[offset : offset + size].view(handle.unsharded.shape)
+            handle.unsharded.grad = grad
+            self._grads.append((handle, grad))
             offset += size
 
         self._gradients = BucketGradients(
-            handles=handles,
-            tensor=tensor,
-            local_views=self._views,
-            replica_process_groups=plan.replica_process_groups,
+            tensor=tensor, local_views=self._grads, replica_process_groups=plan.replica_process_groups
         )
-
-    @property
-    def groups(self) -> tuple[int, ...]:
-        """The groups that hold the parameters of the bucket."""
-        return self._groups
 
     @property
     def gradients(self) -> BucketGradients:
@@ -322,7 +319,7 @@ class ReplicatedReduction:
         Raises:
             ValueError: If autograd replaced a gradient instead of accumulating it.
         """
-        _check_accumulated(self._handles, self._views)
+        _check_accumulated(self._grads)
         if not final:
             return
         stream = self._reduce_stream
@@ -337,7 +334,7 @@ class ReplicatedReduction:
     def close(self):
         """Frees the gradients and sets the gradients of the sharded parameters to ``None``."""
         self._gradients.clear()
-        self._views = []
+        self._grads = []
 
 
 AnyReduction = ShardedReduction | ReplicatedReduction

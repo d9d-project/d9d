@@ -7,7 +7,7 @@ from torch.utils.hooks import RemovableHandle
 from ..plan import ParameterPlan, local_tensor
 
 
-@dataclasses.dataclass(slots=True, eq=False)
+@dataclasses.dataclass(slots=True)
 class ParameterHandle:
     """One parameter while it is bound: its plan and the unsharded parameter that regions compute with.
 
