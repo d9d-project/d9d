@@ -25,7 +25,7 @@ def test_rejects_explicit_mask() -> None:
     backend = FlashAttention2Sdpa(FlashAttention2SdpaBackendConfig(), SdpaParameters(num_sinks=None))
     mask = torch.zeros(batch, num_heads, seq_len, seq_len, device=DEVICE, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="attention mask"):
-        backend(q, k, v, attention_mask=mask, is_causal=True, scale=head_dim**-0.5)
+        backend(q, k, v, attention_mask=mask, varlen=None, is_causal=True, scale=head_dim**-0.5)
 
 
 @pytest.mark.local
@@ -35,7 +35,8 @@ def test_rejects_explicit_mask() -> None:
 )
 @pytest.mark.parametrize("window_size", [(None, None), (64, 0)])
 @pytest.mark.parametrize("is_causal", [True, False])
-def test_matches_eager(num_q_heads, num_kv_heads, window_size, is_causal) -> None:
+@pytest.mark.parametrize("segment_lengths", [None, [40, 24, 64]])
+def test_matches_eager(num_q_heads, num_kv_heads, window_size, is_causal, segment_lengths) -> None:
     dtype = torch.bfloat16
     backend = FlashAttention2Sdpa(
         FlashAttention2SdpaBackendConfig(),
@@ -52,4 +53,5 @@ def test_matches_eager(num_q_heads, num_kv_heads, window_size, is_causal) -> Non
         rtol=5e-2,
         atol=5e-2,
         window_size=window_size,
+        segment_lengths=segment_lengths,
     )

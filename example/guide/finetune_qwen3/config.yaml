@@ -30,7 +30,9 @@ data:
 
 auto_data:
   global_batch_size: 16
-  microbatch_size: 4
+  microbatch:
+    name: samples
+    size: 4
   num_workers: 2
   shuffle: true
 

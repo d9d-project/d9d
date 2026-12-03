@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend
 
+from ...types import VarlenMetadata
 from ..config import SdpaParameters, TorchSdpaBackendConfig, TorchSdpaBackendType
 from ..protocol import SdpaBackend
 
@@ -61,9 +62,16 @@ class TorchSdpa(nn.Module, SdpaBackend):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
+        if varlen is not None:
+            raise ValueError(
+                "The PyTorch SDPA backend does not support varlen. "
+                "Use the FlashAttention 4, FlashAttention 2 or eager backend."
+            )
+
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)

@@ -1,5 +1,5 @@
 import random
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import Dataset
@@ -7,24 +7,26 @@ from torch.utils.data import Dataset
 _T_co = TypeVar("_T_co", covariant=True)
 
 
-class DatasetImplementingSortKeyProtocol(Protocol[_T_co]):
-    """Protocol for datasets that return a sort key for an item without loading it.
+@runtime_checkable
+class DatasetImplementingItemLengthProtocol(Protocol[_T_co]):
+    """Protocol for datasets that return the length of an item without loading it.
 
-    It is typically used for length-based bucketing, where the dataset exposes the length of an item.
+    The length is the size of the item along its sequence dimension, e.g. the number of tokens, audio frames or
+    image patches.
     """
 
     def __len__(self) -> int:
         """Returns the total number of items in the dataset."""
         ...
 
-    def sort_key(self, index: int) -> Any:
-        """Returns a value used for sorting the dataset at the given index.
+    def item_length(self, index: int) -> int:
+        """Returns the length of the item at the given index.
 
         Args:
             index: The index of the item.
 
         Returns:
-            A comparable value used for sorting, e.g. the item length.
+            The length of the item along its sequence dimension.
         """
         ...
 
@@ -34,15 +36,16 @@ class DatasetImplementingSortKeyProtocol(Protocol[_T_co]):
 
 
 class BufferSortedDataset(Dataset[_T_co], Stateful):
-    """Dataset wrapper that serves items sorted within buffers, with local shuffling.
+    """Dataset wrapper that serves items sorted by length within buffers, with local shuffling.
 
     Items of similar length end up in the same pack, which reduces padding in variable-length training.
-    The shuffling keeps enough randomness in the order of updates.
+    The shuffling keeps enough randomness in the order of updates. The wrapper implements
+    ``DatasetImplementingItemLengthProtocol`` itself, so other wrappers can stack on it.
 
     Algorithm:
 
     1.  Select a range of ``buffer_size`` indices.
-    2.  Build sort keys: ``(base_dataset.sort_key(index), random_tie_breaker)``.
+    2.  Build sort keys: ``(base_dataset.item_length(index), random_tie_breaker)``.
     3.  Sort the indices by these keys.
     4.  Split the sorted list into packs of ``pack_size`` items.
     5.  Shuffle the order of the packs.
@@ -52,7 +55,7 @@ class BufferSortedDataset(Dataset[_T_co], Stateful):
 
     def __init__(
         self,
-        base_dataset: DatasetImplementingSortKeyProtocol[_T_co],
+        base_dataset: DatasetImplementingItemLengthProtocol[_T_co],
         buffer_size: int,
         pack_size: int,
         seed: int = 0,
@@ -86,7 +89,7 @@ class BufferSortedDataset(Dataset[_T_co], Stateful):
 
         sort_keys = [
             # The random tie-breaker shuffles items with equal sort keys.
-            (self._base_dataset.sort_key(idx), rng.random())
+            (self._base_dataset.item_length(idx), rng.random())
             for idx in base_idx
         ]
 
@@ -105,13 +108,26 @@ class BufferSortedDataset(Dataset[_T_co], Stateful):
         self._buffer_indices = [base_idx[local_id] for local_id in flat_local_idx]
         self._buffer_idx = buffer_idx
 
-    def __getitem__(self, index: int) -> _T_co:
+    def _base_index(self, index: int) -> int:
         needs_buffer_idx = index // self._buffer_size
         if self._buffer_idx != needs_buffer_idx:
             self._update_buffer_idx(needs_buffer_idx)
 
-        take_id = self._buffer_indices[index % self._buffer_size]
-        return self._base_dataset[take_id]
+        return self._buffer_indices[index % self._buffer_size]
+
+    def __getitem__(self, index: int) -> _T_co:
+        return self._base_dataset[self._base_index(index)]
+
+    def item_length(self, index: int) -> int:
+        """Returns the length of the item served at the given index.
+
+        Args:
+            index: The index of the item.
+
+        Returns:
+            The length of the item along its sequence dimension.
+        """
+        return self._base_dataset.item_length(self._base_index(index))
 
     def __len__(self) -> int:
         return len(self._base_dataset)

@@ -1,8 +1,9 @@
 import torch
 import torch.nn.functional as F
-from flash_attn.cute import flash_attn_func
+from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 from torch import nn
 
+from ...types import VarlenMetadata
 from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 
@@ -37,6 +38,7 @@ class FlashAttention4Sdpa(nn.Module, SdpaBackend):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
@@ -55,15 +57,32 @@ class FlashAttention4Sdpa(nn.Module, SdpaBackend):
             key_states = F.pad(key_states, (0, pad))
             value_states = F.pad(value_states, (0, pad))
 
-        out, *_ = flash_attn_func(
-            query_states,
-            key_states,
-            value_states,
-            softmax_scale=scale,
-            causal=is_causal,
-            window_size=self._window_size,
-            learnable_sink=self.sinks,
-        )
+        if varlen is None:
+            out, *_ = flash_attn_func(
+                query_states,
+                key_states,
+                value_states,
+                softmax_scale=scale,
+                causal=is_causal,
+                window_size=self._window_size,
+                learnable_sink=self.sinks,
+            )
+        else:
+            # The varlen kernel takes the tokens without the batch dimension.
+            out, *_ = flash_attn_varlen_func(
+                query_states.squeeze(0),
+                key_states.squeeze(0),
+                value_states.squeeze(0),
+                cu_seqlens_q=varlen.cu_seqlens,
+                cu_seqlens_k=varlen.cu_seqlens,
+                max_seqlen_q=varlen.max_seqlen,
+                max_seqlen_k=varlen.max_seqlen,
+                softmax_scale=scale,
+                causal=is_causal,
+                window_size=self._window_size,
+                learnable_sink=self.sinks,
+            )
+            out = out.unsqueeze(0)
 
         if pad:
             out = out[..., :head_dim]

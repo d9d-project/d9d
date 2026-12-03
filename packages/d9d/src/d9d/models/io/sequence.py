@@ -4,6 +4,8 @@ from typing import Generic, TypeAlias, TypeVar
 
 import torch
 
+from d9d.nn.attention import VarlenMetadata
+
 TLeaf = TypeVar("TLeaf")
 THeadShared = TypeVar("THeadShared")
 THeadOutput = TypeVar("THeadOutput")
@@ -44,10 +46,13 @@ class SequenceShared:
             Shape: ``(batch, seq_len)``.
         hidden_states_agg_mask: Mask of the tokens to aggregate into hidden state snapshots, or ``None``
             if snapshotting is disabled. Shape: ``(batch, seq_len)``.
+        varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+            attention is block-diagonal over the segments, and ``position_ids`` must restart at every segment.
     """
 
     position_ids: torch.Tensor
     hidden_states_agg_mask: torch.Tensor | None = None
+    varlen: VarlenMetadata | None = None
 
 
 @dataclasses.dataclass

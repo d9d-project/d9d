@@ -7,7 +7,8 @@ from d9d.nn.attention.sdpa.config import (
 )
 from d9d.nn.attention.sdpa.impl.torch_sdpa import TorchSdpa
 
-from d9d_dev.nn.attention.sdpa.helpers import DEVICE, assert_matches_eager
+from d9d_dev.nn.attention.sdpa.helpers import DEVICE, assert_matches_eager, build_qkv
+from d9d_dev.nn.helper import build_varlen
 
 _DTYPE = torch.float32
 
@@ -52,6 +53,14 @@ def test_matches_eager(num_q_heads, num_kv_heads, is_causal, use_mask) -> None:
         use_mask=use_mask,
         check_contiguous=True,
     )
+
+
+@pytest.mark.local
+def test_rejects_varlen() -> None:
+    seq_len, num_heads, head_dim = 8, 2, 64
+    q, k, v = build_qkv(1, seq_len, num_heads, num_heads, head_dim, torch.bfloat16)
+    with pytest.raises(ValueError, match="does not support varlen"):
+        _make_backend()(q, k, v, attention_mask=None, varlen=build_varlen([seq_len]), is_causal=True, scale=1.0)
 
 
 _BACKEND_TO_ATEN_OP = {

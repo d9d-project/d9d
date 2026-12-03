@@ -9,9 +9,10 @@ from .batch_iterator import (
     build_device_pack_stream,
     num_microbatches_for_global_batch,
 )
-from .buffer_sorted import BufferSortedDataset, DatasetImplementingSortKeyProtocol
+from .buffer_sorted import BufferSortedDataset, DatasetImplementingItemLengthProtocol
+from .concat import ConcatenatedSamples, SampleConcatDataset, SampleRow, concat_collate
 from .padding import PaddingSide1D, pad_stack_1d
-from .pooling import TokenPoolingType, token_pooling_mask_from_attention_mask
+from .pooling import TokenPoolingType, token_pooling_mask_from_attention_mask, token_pooling_mask_from_cu_seqlens
 from .protocol import DataLoaderProtocol, MicrobatchPackStream
 from .sharded import ShardedDataset, ShardIndexingMode, shard_dataset_data_parallel
 from .types import CollateFn, MicrobatchPack
@@ -19,8 +20,9 @@ from .types import CollateFn, MicrobatchPack
 __all__ = [
     "BufferSortedDataset",
     "CollateFn",
+    "ConcatenatedSamples",
     "DataLoaderProtocol",
-    "DatasetImplementingSortKeyProtocol",
+    "DatasetImplementingItemLengthProtocol",
     "DevicePackStream",
     "DirectDevicePackStream",
     "FixedCountMicrobatchPacker",
@@ -29,12 +31,16 @@ __all__ = [
     "PaddingSide1D",
     "PinMemoryMicrobatchPackStream",
     "PrefetchingDevicePackStream",
+    "SampleConcatDataset",
+    "SampleRow",
     "ShardIndexingMode",
     "ShardedDataset",
     "TokenPoolingType",
     "build_device_pack_stream",
+    "concat_collate",
     "num_microbatches_for_global_batch",
     "pad_stack_1d",
     "shard_dataset_data_parallel",
     "token_pooling_mask_from_attention_mask",
+    "token_pooling_mask_from_cu_seqlens",
 ]

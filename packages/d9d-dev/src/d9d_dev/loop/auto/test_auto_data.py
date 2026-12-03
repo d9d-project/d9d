@@ -1,13 +1,15 @@
 import pytest
 import torch
 from d9d.data import (
+    ConcatenatedSamples,
     FixedCountMicrobatchPacker,
     PinMemoryMicrobatchPackStream,
     ShardedDataset,
     ShardIndexingMode,
+    concat_collate,
 )
 from d9d.dist_context import DeviceMeshParameters
-from d9d.loop.auto import AutoDataConfig, AutoDataProvider
+from d9d.loop.auto import AutoDataConfig, AutoDataProvider, ConcatMicrobatchConfig, SampleMicrobatchConfig
 from d9d.loop.control import InitializeDataProviderContext
 from d9d.rng import SeedScope
 from torch.utils.data import Dataset, SequentialSampler
@@ -24,6 +26,22 @@ class SimpleDataset(Dataset):
 
     def __getitem__(self, idx):
         return self.data[idx]
+
+
+class LengthDataset(Dataset):
+    """Serves the item ``i`` as ``{"input_ids": [i] * lengths[i]}``."""
+
+    def __init__(self, lengths: list[int]):
+        self.lengths = lengths
+
+    def __len__(self):
+        return len(self.lengths)
+
+    def __getitem__(self, idx):
+        return {"input_ids": torch.full((self.lengths[idx],), idx)}
+
+    def item_length(self, idx):
+        return self.lengths[idx]
 
 
 def simple_collate(batch):
@@ -49,7 +67,9 @@ def test_auto_data_provider_passes_context_to_factory(context):
         seen.append(factory_context)
         return SimpleDataset(12)
 
-    config = AutoDataConfig(global_batch_size=6, microbatch_size=2, num_workers=0, pin_memory=False)
+    config = AutoDataConfig(
+        global_batch_size=6, microbatch=SampleMicrobatchConfig(size=2), num_workers=0, pin_memory=False
+    )
     provider = AutoDataProvider(dataset_factory=dataset_factory, collator=simple_collate, config=config)
 
     provider(context)
@@ -60,7 +80,9 @@ def test_auto_data_provider_passes_context_to_factory(context):
 @pytest.mark.local
 def test_auto_data_provider_shuffles_by_shard_seed_scope(dist_ctx_factory):
     dist_context = dist_ctx_factory(DeviceMeshParameters())
-    config = AutoDataConfig(global_batch_size=32, microbatch_size=32, shuffle=True, num_workers=0, pin_memory=False)
+    config = AutoDataConfig(
+        global_batch_size=32, microbatch=SampleMicrobatchConfig(size=32), shuffle=True, num_workers=0, pin_memory=False
+    )
     provider = AutoDataProvider(dataset_factory=lambda _ctx: SimpleDataset(32), collator=simple_collate, config=config)
 
     def read_order(shard_seed_scope, global_seed):
@@ -80,10 +102,10 @@ def test_auto_data_provider_shuffles_by_shard_seed_scope(dist_ctx_factory):
 @pytest.mark.parametrize(
     "config",
     [
-        AutoDataConfig(global_batch_size=6, microbatch_size=2, num_workers=0, pin_memory=False),
+        AutoDataConfig(global_batch_size=6, microbatch=SampleMicrobatchConfig(size=2), num_workers=0, pin_memory=False),
         AutoDataConfig(
             global_batch_size=8,
-            microbatch_size=4,
+            microbatch=SampleMicrobatchConfig(size=4),
             shuffle=True,
             drop_last=False,
             num_workers=2,
@@ -94,7 +116,7 @@ def test_auto_data_provider_shuffles_by_shard_seed_scope(dist_ctx_factory):
         ),
         AutoDataConfig(
             global_batch_size=12,
-            microbatch_size=3,
+            microbatch=SampleMicrobatchConfig(size=3),
             shuffle=False,
             drop_last=True,
             num_workers=1,
@@ -107,7 +129,7 @@ def test_auto_data_provider_shuffles_by_shard_seed_scope(dist_ctx_factory):
 )
 def test_auto_data_provider_wires_config_into_loader(context, config):
     # The provider maps AutoDataConfig fields onto the underlying StatefulDataLoader kwargs
-    # (microbatch_size becomes batch_size). We assert the loader received the configured values,
+    # (microbatch.size becomes batch_size). We assert the loader received the configured values,
     # not that torch acts on them.
     provider = AutoDataProvider(dataset_factory=lambda _ctx: SimpleDataset(12), collator=simple_collate, config=config)
 
@@ -118,7 +140,7 @@ def test_auto_data_provider_wires_config_into_loader(context, config):
     loader = packer._loader
 
     assert isinstance(loader, StatefulDataLoader)
-    assert loader.batch_size == config.microbatch_size
+    assert loader.batch_size == config.microbatch.size
     assert loader.collate_fn is simple_collate
     assert loader.num_workers == config.num_workers
     assert loader.pin_memory is False
@@ -134,7 +156,7 @@ def test_auto_data_provider_wires_config_into_loader(context, config):
 def test_auto_data_provider_shards_dataset_with_configured_mode(context):
     config = AutoDataConfig(
         global_batch_size=6,
-        microbatch_size=2,
+        microbatch=SampleMicrobatchConfig(size=2),
         shard_indexing_mode=ShardIndexingMode.chunked,
         num_workers=0,
         pin_memory=False,
@@ -153,12 +175,24 @@ def test_auto_data_provider_wires_pack_size_and_drop_last_into_packer(context):
     dropping = AutoDataProvider(
         dataset_factory=lambda _ctx: SimpleDataset(10),
         collator=simple_collate,
-        config=AutoDataConfig(global_batch_size=4, microbatch_size=2, drop_last=True, num_workers=0, pin_memory=False),
+        config=AutoDataConfig(
+            global_batch_size=4,
+            microbatch=SampleMicrobatchConfig(size=2),
+            drop_last=True,
+            num_workers=0,
+            pin_memory=False,
+        ),
     )
     keeping = AutoDataProvider(
         dataset_factory=lambda _ctx: SimpleDataset(10),
         collator=simple_collate,
-        config=AutoDataConfig(global_batch_size=4, microbatch_size=2, drop_last=False, num_workers=0, pin_memory=False),
+        config=AutoDataConfig(
+            global_batch_size=4,
+            microbatch=SampleMicrobatchConfig(size=2),
+            drop_last=False,
+            num_workers=0,
+            pin_memory=False,
+        ),
     )
 
     dropping_stream = dropping(context)
@@ -170,3 +204,22 @@ def test_auto_data_provider_wires_pack_size_and_drop_last_into_packer(context):
 
     assert [len(pack) for pack in dropping_stream] == [2, 2]
     assert [len(pack) for pack in keeping_stream] == [2, 2, 1]
+
+
+@pytest.mark.local
+def test_auto_data_provider_concatenates_samples(context):
+    config = AutoDataConfig(
+        global_batch_size=3, microbatch=ConcatMicrobatchConfig(max_length=6), num_workers=0, pin_memory=False
+    )
+    provider = AutoDataProvider(
+        dataset_factory=lambda _ctx: LengthDataset([3, 3, 2, 2, 2, 3]), collator=concat_collate, config=config
+    )
+
+    (pack,) = provider(context)
+
+    assert all(isinstance(microbatch, ConcatenatedSamples) for microbatch in pack)
+    assert [microbatch.sample["input_ids"].tolist() for microbatch in pack] == [
+        [[0, 0, 0, 1, 1, 1]],
+        [[2, 2, 3, 3, 4, 4]],
+        [[5, 5, 5]],
+    ]

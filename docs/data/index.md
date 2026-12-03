@@ -2,7 +2,7 @@
 
 ## About
 
-The `d9d.data` package provides PyTorch `Dataset` wrappers and helpers for distributed training. It covers length-based bucketing, data-parallel sharding, padding, token pooling masks and the streams of microbatch packs.
+The `d9d.data` package provides PyTorch `Dataset` wrappers and helpers for distributed training. It covers length-based bucketing, sample concatenation, data-parallel sharding, padding, token pooling masks and the streams of microbatch packs.
 
 ## Why d9d Does Not Wrap Datasets Automatically
 
@@ -15,9 +15,19 @@ d9d provides explicit wrappers that you compose yourself. It does not inject sam
 
 In sequence processing, the items of a batch often have different lengths. With random sampling, every batch is padded to its longest sequence, so compute is spent on padding tokens.
 
-`BufferSortedDataset` reads a buffer of items, sorts it by a sort key (usually the length) and splits it into packs. Items in one pack, e.g. one microbatch, have similar lengths, which reduces padding. It then shuffles the packs and the items within each pack, so the data order is not strictly sorted. All ranks must use the same `seed`, so that their shards cover every item exactly once.
+`BufferSortedDataset` reads a buffer of items, sorts it by item length and splits it into packs. Items in one pack, e.g. one microbatch, have similar lengths, which reduces padding. It then shuffles the packs and the items within each pack, so the data order is not strictly sorted. All ranks must use the same `seed`, so that their shards cover every item exactly once.
 
-The underlying dataset must implement `DatasetImplementingSortKeyProtocol`, i.e. it must have a `sort_key(index)` method.
+The underlying dataset must implement `DatasetImplementingItemLengthProtocol`, i.e. it must have an `item_length(index)` method. It returns the length of the item along its sequence dimension, e.g. the number of tokens, audio frames or image patches. `BufferSortedDataset` implements the protocol too, so other wrappers can stack on it.
+
+## Sample Concatenation
+
+Sample concatenation, also known as sequence packing, puts several samples into one row instead of padding each sample to the longest one. Attention stays within each sample: the attention layers take the boundaries of the samples and keep the samples separate. See [Variable-Length Attention](../nn/attention.md#variable-length-attention).
+
+`SampleConcatDataset.from_item_lengths()` groups consecutive samples of a base dataset into rows of at most `max_length`. It adds samples to a row until the next sample does not fit, so it keeps the order of the base dataset. It reads the length of every sample when it builds the dataset. To shuffle the samples or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each sample.
+
+A row is a `SampleRow`: the samples and their boundaries (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch, so load it with a microbatch size of 1. The collator joins the samples of the row. `concat_collate` concatenates every tensor of the samples, so every tensor must have the sample length as its first dimension. To keep a value per sample, e.g. a class label, write a collator that stacks it. `AutoDataProvider` builds the rows and loads them with `microbatch: {name: concat, max_length: ...}`, see [Data Loading](../loop/interfaces/data.md#using-autodataprovider).
+
+The task passes the boundaries to the model in `SequenceShared.varlen`. The `position_ids` must restart at every sample, and the labels must be shifted within each sample before the concatenation. Every attention layer of the model must take `varlen`, which the Qwen3 dense and MoE models of the catalogue do.
 
 ## Sharding
 
@@ -40,6 +50,8 @@ Variable-length sequences must be padded to the same length before they can be s
 ## Token Pooling
 
 `token_pooling_mask_from_attention_mask` builds a mask of the tokens to pool from an attention mask. `TokenPoolingType` selects the first token, the last non-padding token or all non-padding tokens. The `last` mode assumes right padding.
+
+`token_pooling_mask_from_cu_seqlens` builds the mask for every sample of a concatenated row, so a classification or embedding head pools each sample separately.
 
 ## Microbatch Packing
 
@@ -66,7 +78,7 @@ class MyTextDataset(Dataset):
         return self.data[index]
 
     # Required by BufferSortedDataset.
-    def sort_key(self, index):
+    def item_length(self, index):
         return len(self.data[index])
 
 # Shuffle the base dataset globally beforehand if possible.
@@ -81,6 +93,50 @@ sorted_ds = BufferSortedDataset(
     pack_size=4,
     seed=42
 )
+```
+
+### Sample Concatenation
+
+```python
+import torch
+from torch.utils.data import Dataset
+from d9d.data import ConcatenatedSamples, SampleConcatDataset, SampleRow, concat_collate
+from d9d.models.io import SequenceShared
+from d9d.nn.attention import VarlenMetadata
+
+class MyTokenDataset(Dataset):
+    def __init__(self, data: list[list[int]]):
+        self.data = data
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, index):
+        tokens = torch.tensor(self.data[index])
+        # Positions restart in every sample.
+        return {"input_ids": tokens, "position_ids": torch.arange(len(tokens))}
+
+    # Required by SampleConcatDataset.from_item_lengths(). It must be the exact length of the sample.
+    def item_length(self, index):
+        return len(self.data[index])
+
+rows = SampleConcatDataset.from_item_lengths(MyTokenDataset([[1, 2, 3], [4, 5], [6, 7, 8, 9]]), max_length=6)
+batch: ConcatenatedSamples = concat_collate([rows[0]])
+# batch.sample["input_ids"] is [[1, 2, 3, 4, 5]], batch.cu_seqlens is [0, 3, 5].
+
+# In the task, pass the boundaries to the model.
+shared = SequenceShared(
+    position_ids=batch.sample["position_ids"],
+    varlen=VarlenMetadata(cu_seqlens=batch.cu_seqlens, max_seqlen=batch.max_seqlen),
+)
+
+# A collator of your own can stack a value per sample instead of concatenating it.
+def collate_with_labels(rows: list[SampleRow]) -> dict[str, torch.Tensor]:
+    (row,) = rows
+    return {
+        "input_ids": torch.cat([sample["input_ids"] for sample in row.samples])[None],
+        "labels": torch.stack([sample["label"] for sample in row.samples]),
+    }
 ```
 
 ### Sharding for Data Parallelism

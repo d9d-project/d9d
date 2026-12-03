@@ -2,11 +2,11 @@ import random
 from typing import Any
 
 import pytest
-from d9d.data import BufferSortedDataset, DatasetImplementingSortKeyProtocol
+from d9d.data import BufferSortedDataset, DatasetImplementingItemLengthProtocol
 from torch.distributed.checkpoint.stateful import Stateful
 
 
-class MockSortableDataset(DatasetImplementingSortKeyProtocol[int], Stateful):
+class MockLengthDataset(DatasetImplementingItemLengthProtocol[int], Stateful):
     def __init__(self, data: list[int]):
         self.data = data
         self.state_loaded = False
@@ -14,7 +14,7 @@ class MockSortableDataset(DatasetImplementingSortKeyProtocol[int], Stateful):
     def __len__(self) -> int:
         return len(self.data)
 
-    def sort_key(self, index: int) -> int:
+    def item_length(self, index: int) -> int:
         return self.data[index]
 
     def __getitem__(self, index: int) -> int:
@@ -50,7 +50,7 @@ def test_buffer_sorted_dataset_coverage_and_len(dataset_len: int, buffer_size: i
     raw_data = list(range(dataset_len))
     random.shuffle(raw_data)
 
-    base_dataset = MockSortableDataset(raw_data)
+    base_dataset = MockLengthDataset(raw_data)
     dataset = BufferSortedDataset(base_dataset, buffer_size=buffer_size, pack_size=pack_size, seed=42)
 
     assert len(dataset) == dataset_len
@@ -63,12 +63,15 @@ def test_buffer_sorted_dataset_coverage_and_len(dataset_len: int, buffer_size: i
     # Length consistency
     assert len(output_data) == dataset_len
 
+    # The wrapper reports the length of the item it serves at each index.
+    assert [dataset.item_length(i) for i in range(dataset_len)] == output_data
+
 
 @pytest.mark.local
 def test_buffer_sorted_dataset_sorting_logic():
     # We want to verify that items are grouped by magnitude, even if shuffled locally
     raw_data = [100, 10, 200, 20]
-    base_dataset = MockSortableDataset(raw_data)
+    base_dataset = MockLengthDataset(raw_data)
 
     # Buffer=4 covers all data. Pack=2 creates two groups:
     # Sorted Items: [10, 20, 100, 200]
@@ -95,7 +98,7 @@ def test_buffer_sorted_dataset_sorting_logic():
 @pytest.mark.local
 def test_buffer_sorted_dataset_insufficient_last_buffer():
     raw_data = [50, 40, 30, 20, 10]
-    base_dataset = MockSortableDataset(raw_data)
+    base_dataset = MockLengthDataset(raw_data)
 
     dataset = BufferSortedDataset(base_dataset, buffer_size=4, pack_size=2, seed=123)
 
@@ -122,7 +125,7 @@ def test_buffer_sorted_dataset_stateful_checkpointing():
     random.shuffle(raw_data)
 
     # Setup
-    base_dataset = MockSortableDataset(raw_data)
+    base_dataset = MockLengthDataset(raw_data)
     dataset_orig = BufferSortedDataset(base_dataset, buffer_size=10, pack_size=2, seed=999)
 
     # Parameters
@@ -143,7 +146,7 @@ def test_buffer_sorted_dataset_stateful_checkpointing():
         output_part_2_expected.append(dataset_orig[i])
 
     # Restore into new dataset
-    base_dataset_new = MockSortableDataset(raw_data)  # Fresh base
+    base_dataset_new = MockLengthDataset(raw_data)  # Fresh base
     dataset_restored = BufferSortedDataset(base_dataset_new, buffer_size=10, pack_size=2, seed=999)
     dataset_restored.load_state_dict(state_dict)
 
@@ -163,8 +166,8 @@ def test_buffer_sorted_dataset_order_independent_of_access_order():
     raw_data = list(range(100))
     random.shuffle(raw_data)
 
-    forward = BufferSortedDataset(MockSortableDataset(raw_data), buffer_size=10, pack_size=2, seed=7)
-    backward = BufferSortedDataset(MockSortableDataset(raw_data), buffer_size=10, pack_size=2, seed=7)
+    forward = BufferSortedDataset(MockLengthDataset(raw_data), buffer_size=10, pack_size=2, seed=7)
+    backward = BufferSortedDataset(MockLengthDataset(raw_data), buffer_size=10, pack_size=2, seed=7)
 
     # Copies on other ranks or in other workers read the buffers in another order, but must serve the same items.
     expected = [forward[i] for i in range(100)]

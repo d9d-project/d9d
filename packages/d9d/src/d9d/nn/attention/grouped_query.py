@@ -5,6 +5,7 @@ from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
+from .types import VarlenMetadata
 
 
 class GroupedQueryAttention(nn.Module, ModuleLateInit):
@@ -108,6 +109,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
     ) -> torch.Tensor:
         """Computes the attention operation.
 
@@ -116,6 +118,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             attention_mask: Optional attention mask passed to the SDPA backend.
             position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
                 ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+                attention is block-diagonal over the segments.
 
         Returns:
             The attention output tensor. Shape: ``(batch, seq_len, hidden_size)``.
@@ -141,6 +145,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             key_states,
             value_states,
             attention_mask=attention_mask,
+            varlen=varlen,
             is_causal=self._is_causal,
             scale=self._scaling,
         )

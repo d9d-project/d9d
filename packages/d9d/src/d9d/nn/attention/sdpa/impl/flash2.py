@@ -1,7 +1,8 @@
 import torch
-from flash_attn import flash_attn_func
+from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch import nn
 
+from ...types import VarlenMetadata
 from ..config import FlashAttention2SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 
@@ -35,6 +36,7 @@ class FlashAttention2Sdpa(nn.Module, SdpaBackend):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
@@ -48,14 +50,29 @@ class FlashAttention2Sdpa(nn.Module, SdpaBackend):
         right = self._window_size[1] if self._window_size[1] is not None else -1
         window = (left, right)
 
-        out = flash_attn_func(
-            query_states,
-            key_states,
-            value_states,
+        if varlen is None:
+            return flash_attn_func(
+                query_states,
+                key_states,
+                value_states,
+                dropout_p=0.0,
+                softmax_scale=scale,
+                causal=is_causal,
+                window_size=window,
+            )
+
+        # The varlen kernel takes the tokens without the batch dimension.
+        out = flash_attn_varlen_func(
+            query_states.squeeze(0),
+            key_states.squeeze(0),
+            value_states.squeeze(0),
+            cu_seqlens_q=varlen.cu_seqlens,
+            cu_seqlens_k=varlen.cu_seqlens,
+            max_seqlen_q=varlen.max_seqlen,
+            max_seqlen_k=varlen.max_seqlen,
             dropout_p=0.0,
             softmax_scale=scale,
             causal=is_causal,
             window_size=window,
         )
-
-        return out
+        return out.unsqueeze(0)

@@ -13,6 +13,7 @@ from d9d.kernel.silu_mul import silu_mul
 
 from ...late_init import ModuleLateInit
 from ...normalization import RMSNorm
+from ..types import VarlenMetadata
 
 
 class CausalShortDepthwiseConv1d(nn.Module, ModuleLateInit):
@@ -37,13 +38,17 @@ class CausalShortDepthwiseConv1d(nn.Module, ModuleLateInit):
         self._kernel_size = kernel_size
         self.weight = nn.Parameter(torch.empty(hidden_size, kernel_size))
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, mask: torch.Tensor | None = None, varlen: VarlenMetadata | None = None
+    ) -> torch.Tensor:
         """Applies the causal short convolution.
 
         Args:
             x: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
             mask: Optional padding mask. Masked positions are zeroed before the convolution.
                 Shape: ``(batch, seq_len)``.
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+                the convolution restarts at every segment.
 
         Returns:
             Output tensor. Shape: ``(batch, seq_len, hidden_size)``.
@@ -58,6 +63,7 @@ class CausalShortDepthwiseConv1d(nn.Module, ModuleLateInit):
             output_final_state=False,
             activation="silu",
             backend="triton",
+            cu_seqlens=varlen.cu_seqlens if varlen is not None else None,
         )  # ty: ignore[not-callable] - fla-core has wrong type annotations for causal_conv1d
 
         return x
@@ -327,12 +333,15 @@ class GatedDeltaNet(nn.Module, ModuleLateInit):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        varlen: VarlenMetadata | None = None,
     ) -> torch.Tensor:
         """Computes Gated DeltaNet attention.
 
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
             attention_mask: Optional padding mask. Shape: ``(batch, seq_len)``.
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it, the
+                convolution and the recurrent state restart at every segment.
 
         Returns:
             Output tensor. Shape: ``(batch, seq_len, hidden_size)``.
@@ -342,7 +351,7 @@ class GatedDeltaNet(nn.Module, ModuleLateInit):
         if attention_mask is not None:
             hidden_states = hidden_states * attention_mask.unsqueeze(-1)
 
-        qkv = self.qkv_conv1d(self.qkv_proj(hidden_states))
+        qkv = self.qkv_conv1d(self.qkv_proj(hidden_states), varlen=varlen)
 
         q, k, v = torch.split(qkv, self._qkv_split_sizes, dim=-1)
 
@@ -374,6 +383,7 @@ class GatedDeltaNet(nn.Module, ModuleLateInit):
             initial_state=None,
             output_final_state=False,
             use_qk_l2norm_in_kernel=self._use_qk_l2norm,
+            cu_seqlens=varlen.cu_seqlens if varlen is not None else None,
         )
 
         out = self.out_norm(out)

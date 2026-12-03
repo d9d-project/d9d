@@ -14,12 +14,17 @@ You can use the shipped `AutoDataProvider` for the common case, or write your ow
 
 ## Using `AutoDataProvider`
 
-`AutoDataProvider` builds the default data stack for you. You supply the two parts that cannot be serialized: a `dataset_factory` and a `collator`. An `AutoDataConfig` holds the serializable settings: `global_batch_size`, `microbatch_size`, `shard_indexing_mode`, `drop_last` and loader settings. The loader settings include `shuffle`, `num_workers`, `pin_memory` and `prefetch_factor`. A `PinMemoryMicrobatchPackStream` does the pinning. Unlike the `DataLoader` option, it also pins tensors nested in dataclasses.
+`AutoDataProvider` builds the default data stack for you. You supply the two parts that cannot be serialized: a `dataset_factory` and a `collator`. An `AutoDataConfig` holds the serializable settings: `global_batch_size`, `microbatch`, `shard_indexing_mode`, `drop_last` and loader settings. The loader settings include `shuffle`, `num_workers`, `pin_memory` and `prefetch_factor`. A `PinMemoryMicrobatchPackStream` does the pinning. Unlike the `DataLoader` option, it also pins tensors nested in dataclasses.
 
 `AutoDataProvider` shards the dataset across data-parallel ranks for you. It also builds the loader, derives the gradient accumulation factor and returns the stream. So your factory returns the *unsharded* dataset.
 
 *   The `dataset_factory` receives the `InitializeDataProviderContext`. Its `dist_context` can guard data preparation. For example, `context.dist_context.main_process_first()` lets rank 0 fill the cache before the other ranks read it. Its `seed_scope` gives the seeds of a dataset that draws random numbers.
 *   The `collator` collates a list of samples into one microbatch.
+
+`microbatch` selects how the loader forms a microbatch:
+
+*   **`samples`**: A microbatch holds `size` samples. `global_batch_size` counts samples.
+*   **`concat`**: A microbatch is one row of consecutive samples, at most `max_length` long. The provider groups consecutive samples into rows before it shards them, so all ranks build the same rows. `global_batch_size` counts rows. The dataset must implement `DatasetImplementingItemLengthProtocol`. The collator receives a list with one `SampleRow` and concatenates its samples, e.g. `concat_collate`. See [Sample Concatenation](../../data/index.md#sample-concatenation).
 
 The loader takes its own generator, seeded from `shard_seed_scope` of the context. It shuffles with this generator if `shuffle` is set, and seeds its workers from it. So all ranks of one data-parallel shard read the same samples in the same order. See [Random Numbers in the Loop](../determinism.md).
 
@@ -29,7 +34,7 @@ import dataclasses
 import datasets
 import torch
 
-from d9d.loop.auto import AutoDataConfig, AutoDataProvider
+from d9d.loop.auto import AutoDataConfig, AutoDataProvider, SampleMicrobatchConfig
 from d9d.loop.control import InitializeDataProviderContext
 from d9d.loop.run import TrainingConfigurator
 
@@ -60,7 +65,7 @@ provider = AutoDataProvider(
     collator=collate,
     config=AutoDataConfig(
         global_batch_size=256,  # Effective batch across all DP replicas and accumulation
-        microbatch_size=4,  # Samples per microbatch on a single rank
+        microbatch=SampleMicrobatchConfig(size=4),  # Samples per microbatch on a single rank
         num_workers=4,
         shuffle=True,
     ),
@@ -96,7 +101,6 @@ You also own the seeds. Take seeds for code before sharding from `context.seed_s
 ```python
 import dataclasses
 from collections.abc import Sequence
-from typing import Any
 
 import torch
 import datasets
@@ -107,7 +111,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from d9d.data import (
     BufferSortedDataset,
-    DatasetImplementingSortKeyProtocol,
+    DatasetImplementingItemLengthProtocol,
     FixedCountMicrobatchPacker,
     MicrobatchPackStream,
     PinMemoryMicrobatchPackStream,
@@ -124,12 +128,12 @@ class ProjectBatch:
     labels: torch.Tensor
 
 
-class ProjectDataset(Dataset, DatasetImplementingSortKeyProtocol):
+class ProjectDataset(Dataset, DatasetImplementingItemLengthProtocol):
     def __init__(self, dataset: datasets.Dataset, tokenizer: Tokenizer):
         self._dataset = dataset
         self._tokenizer = tokenizer
 
-    def sort_key(self, index: int) -> Any:
+    def item_length(self, index: int) -> int:
         # Used by BufferSortedDataset to group examples of similar length together.
         return self._dataset[index]["token_counts"]
 

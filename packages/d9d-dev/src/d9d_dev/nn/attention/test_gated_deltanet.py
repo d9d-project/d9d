@@ -1,7 +1,10 @@
+import copy
 import dataclasses
+import itertools
 
 import pytest
 import torch
+from d9d.model_state.mapper.adapters import identity_mapper_from_module
 from d9d.model_state.mapper.compose import ModelStateMapperParallel, ModelStateMapperSequential
 from d9d.model_state.mapper.leaf import ModelStateMapperRename, ModelStateMapperSqueeze
 from d9d.nn.attention.linear import GatedDeltaNet, MambaDecayGateParameters
@@ -9,7 +12,14 @@ from torch import nn
 from transformers import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeGatedDeltaNet
 
-from d9d_dev.nn.helper import assert_mapped_gradients_close, clone_module_weights, torch_seed
+from d9d_dev.nn.helper import (
+    assert_mapped_gradients_close,
+    build_varlen,
+    clone_module_weights,
+    grad_tolerance_for,
+    torch_seed,
+)
+from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
 
 _HIDDEN = 512
 _HEAD_QK_DIM = 64
@@ -180,6 +190,39 @@ def test_consistent_to_hf(
     torch.testing.assert_close(out_d9d, out_hf, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(inputs_d9d.pre.grad, inputs_hf.pre.grad, atol=1e-6, rtol=0.01)
     assert_mapped_gradients_close(from_module=module_hf, to_module=module_d9d, map_with=mapper)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("segment_lengths", [[40, 24, 64], [1, 127], [128]])
+def test_varlen_matches_separate_segments(segment_lengths: list[int]) -> None:
+    dtype = torch.bfloat16
+    module_concatenated = build_d9d(dtype, num_qk_heads=4, num_value_heads=8)
+    module_concatenated.reset_parameters()
+    module_separate = copy.deepcopy(module_concatenated)
+    hidden_states = torch.randn(1, sum(segment_lengths), _HIDDEN, device="cuda", dtype=dtype)
+    grad_output = torch.randn_like(hidden_states)
+    varlen = build_varlen(segment_lengths)
+    bounds = varlen.cu_seqlens.tolist()
+
+    inputs_concatenated = hidden_states.clone().requires_grad_(True)
+    concatenated = module_concatenated(inputs_concatenated, varlen=varlen)
+    concatenated.backward(grad_output)
+
+    inputs_separate = hidden_states.clone().requires_grad_(True)
+    separate = torch.cat(
+        [module_separate(inputs_separate[:, start:end]) for start, end in itertools.pairwise(bounds)], dim=1
+    )
+    separate.backward(grad_output)
+
+    # The chunked FLA kernels split a segment at other positions than a separate run does, so the rounding differs
+    # by more than the dtype tolerances. The tolerance is the one of the comparison with HF above.
+    torch.testing.assert_close(concatenated, separate, atol=1e-2, rtol=1e-2)
+    assert_angle_and_norm_close(inputs_concatenated.grad, inputs_separate.grad, tol=grad_tolerance_for(dtype))
+    assert_mapped_gradients_close(
+        from_module=module_concatenated,
+        to_module=module_separate,
+        map_with=identity_mapper_from_module(module_concatenated),
+    )
 
 
 @pytest.mark.local

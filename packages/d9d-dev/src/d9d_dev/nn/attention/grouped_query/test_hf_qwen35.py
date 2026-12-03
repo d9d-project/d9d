@@ -145,6 +145,7 @@ def test_consistent_to_hf(dtype):
         inputs_d9d.hidden_states + inputs_d9d.pre,
         attention_mask=None,
         position_embeddings=inputs_d9d.rope,
+        varlen=None,
     )
     hidden_states_d9d.mean().backward()
 

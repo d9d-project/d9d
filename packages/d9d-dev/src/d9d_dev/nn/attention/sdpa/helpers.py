@@ -4,6 +4,8 @@ from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
 from d9d.nn.attention.sdpa.protocol import SdpaBackend
 from torch.testing import assert_close
 
+from d9d_dev.nn.helper import build_varlen
+
 DEVICE = "cuda"
 
 
@@ -32,6 +34,7 @@ def assert_matches_eager(
     check_contiguous: bool = False,
     batch: int = 2,
     seq_len: int = 128,
+    segment_lengths: list[int] | None = None,
 ) -> None:
     """Asserts a backend matches the eager reference in forward and backward.
 
@@ -53,10 +56,18 @@ def assert_matches_eager(
         window_size: Sliding-window size as ``(left, right)``.
         use_mask: If True, feed a random additive attention mask to both backends.
         check_contiguous: If True, assert the backend output is contiguous.
-        batch: Batch size.
-        seq_len: Sequence length.
+        batch: Batch size. Ignored with ``segment_lengths``.
+        seq_len: Sequence length. Ignored with ``segment_lengths``.
+        segment_lengths: The segment lengths of one row to run with ``varlen``, or ``None``.
     """
     scale = head_dim**-0.5
+
+    varlen = None
+    if segment_lengths is not None:
+        batch = 1
+        seq_len = sum(segment_lengths)
+        varlen = build_varlen(segment_lengths)
+
     q, k, v = build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype)
 
     eager = EagerSdpa(
@@ -82,13 +93,13 @@ def assert_matches_eager(
     q_be = q.clone().requires_grad_(True)
     k_be = k.clone().requires_grad_(True)
     v_be = v.clone().requires_grad_(True)
-    out = backend(q_be, k_be, v_be, attention_mask=mask, is_causal=is_causal, scale=scale)
+    out = backend(q_be, k_be, v_be, attention_mask=mask, varlen=varlen, is_causal=is_causal, scale=scale)
 
     # Eager reference, run in float32 for precision.
     q_ref = q.float().requires_grad_(True)
     k_ref = k.float().requires_grad_(True)
     v_ref = v.float().requires_grad_(True)
-    ref = eager(q_ref, k_ref, v_ref, attention_mask=mask_ref, is_causal=is_causal, scale=scale)
+    ref = eager(q_ref, k_ref, v_ref, attention_mask=mask_ref, varlen=varlen, is_causal=is_causal, scale=scale)
 
     assert out.shape == (batch, seq_len, num_q_heads, head_dim)
     if check_contiguous:

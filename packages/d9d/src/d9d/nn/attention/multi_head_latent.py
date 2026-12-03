@@ -6,6 +6,7 @@ from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
+from .types import VarlenMetadata
 
 
 class LowRankProjection(nn.Module):
@@ -151,6 +152,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
     ) -> torch.Tensor:
         """Computes Multi-Head Latent Attention.
 
@@ -159,6 +161,8 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             attention_mask: Optional attention mask.
             position_embeddings: Tuple ``(cos, sin)`` for the RoPE sub-vectors.
                 Each tensor shape: ``(batch, seq_len, qk_rope_head_dim)``.
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+                attention is block-diagonal over the segments.
 
         Returns:
             Output tensor. Shape: ``(batch, seq_len, hidden_size)``.
@@ -196,6 +200,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             k,
             v,
             attention_mask=attention_mask,
+            varlen=varlen,
             is_causal=self._is_causal,
             scale=self._scaling,
         )

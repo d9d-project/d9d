@@ -27,12 +27,12 @@ The `d9d.nn.attention` package provides softmax and linear attention layers. Sof
 
 Attention layers pass the scaled dot-product computation to a backend. The available backends are:
 
-| `kind`                | Library                                                          | Sliding window | Learnable sinks | Explicit mask | Extra                                 |
-|:----------------------|:-----------------------------------------------------------------|:---------------|:----------------|:--------------|:--------------------------------------|
-| `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | Yes            | Yes             | No            | `d9d[backend-sdpa-flash-attention-4]` |
-| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | Yes            | No              | No            | `d9d[backend-sdpa-flash-attention-2]` |
-| `"torch"`             | PyTorch `scaled_dot_product_attention`                           | No             | No              | Yes           | -                                     |
-| `"eager"`             | Plain PyTorch ops                                                | Yes            | Yes             | Yes           | -                                     |
+| `kind`                | Library                                                          | Sliding window | Learnable sinks | Explicit mask | Variable length    | Extra                                 |
+|:----------------------|:-----------------------------------------------------------------|:---------------|:----------------|:--------------|:-------------------|:--------------------------------------|
+| `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | Yes            | Yes             | No            | Yes                | `d9d[backend-sdpa-flash-attention-4]` |
+| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | Yes            | No              | No            | Yes                | `d9d[backend-sdpa-flash-attention-2]` |
+| `"torch"`             | PyTorch `scaled_dot_product_attention`                           | No             | No              | Yes           | No                 | -                                     |
+| `"eager"`             | Plain PyTorch ops                                                | Yes            | Yes             | Yes           | Yes                | -                                     |
 
 The `"torch"` backend can restrict PyTorch to specific kernels (`MATH`, `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, `CUDNN_ATTENTION`). The `"eager"` backend has no extra dependencies. Use it as a fallback and as a correctness reference for the other backends.
 
@@ -61,6 +61,12 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "torch", "backends": ["FLASH_ATTENTION"]}
 `GatedDeltaNet` implements [Gated DeltaNet (GDN)](https://arxiv.org/abs/2412.06464). It is a linear attention layer. It combines the delta rule with Mamba-style data-dependent gating and short causal convolutions.
 
 It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) and requires the `d9d[linear-attention]` extra.
+
+## Variable-Length Attention
+
+A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every segment.
+
+The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU. Only the eager backend takes an explicit attention mask together with `varlen`.
 
 ## Usage
 
@@ -94,7 +100,7 @@ attention.reset_parameters()
 
 hidden_states = torch.randn(2, 16, 2048, device="cuda")
 position_ids = torch.arange(16, device="cuda").expand(2, -1)
-output = attention(hidden_states, attention_mask=None, position_embeddings=rope(position_ids))
+output = attention(hidden_states, attention_mask=None, position_embeddings=rope(position_ids), varlen=None)
 ```
 
 ## API Reference
