@@ -108,20 +108,36 @@ def concat_collate(rows: Sequence[ConcatenatedSamples[TSample]]) -> Concatenated
 
 
 class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
-    """Dataset wrapper that concatenates consecutive items into rows of at most ``max_length``.
+    """Dataset wrapper that serves rows of concatenated items of its base dataset.
 
-    The wrapper keeps the order of the base dataset. It adds items to a row until the next item does not fit, then
-    starts a new row. To shuffle or group the items by length, wrap the base dataset, e.g. in
-    ``BufferSortedDataset``. The wrapper implements ``DatasetImplementingItemLengthProtocol`` itself, with the
-    length of a row as its item length.
+    Build it with ``from_item_lengths()``, which groups consecutive items into rows of at most ``max_length``.
     """
 
-    def __init__(self, base_dataset: DatasetImplementingItemLengthProtocol[TSample], max_length: int):
+    def __init__(self, base_dataset: DatasetImplementingItemLengthProtocol[TSample], rows: Sequence[Sequence[int]]):
         """Constructs the ``SampleConcatDataset`` object.
+
+        Args:
+            base_dataset: The underlying dataset.
+            rows: The indices of the base items in every row, in order.
+        """
+        self._base_dataset = base_dataset
+        self._rows = rows
+
+    @classmethod
+    def from_item_lengths(
+        cls, base_dataset: DatasetImplementingItemLengthProtocol[TSample], max_length: int
+    ) -> "SampleConcatDataset[TSample]":
+        """Builds the dataset that concatenates consecutive items into rows of at most ``max_length``.
+
+        The rows keep the order of the base dataset. A row takes items until the next item does not fit. To shuffle
+        or group the items by length, wrap the base dataset, e.g. in ``BufferSortedDataset``.
 
         Args:
             base_dataset: The underlying dataset. Its ``item_length()`` must return the exact length of an item.
             max_length: The maximum length of a row.
+
+        Returns:
+            The dataset of the rows.
 
         Raises:
             ValueError: If ``max_length`` is not positive, or an item is longer than ``max_length``.
@@ -129,36 +145,25 @@ class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
         if max_length <= 0:
             raise ValueError(f"max_length ({max_length}) must be positive.")
 
-        self._base_dataset = base_dataset
-
-        self._rows: list[list[int]] = []
-        self._row_lengths: list[int] = []
+        rows: list[list[int]] = []
+        row_length = 0
         for index in range(len(base_dataset)):
             length = base_dataset.item_length(index)
             if length > max_length:
                 raise ValueError(f"The item at index ({index}) has length ({length}) above max_length ({max_length}).")
-            if not self._rows or self._row_lengths[-1] + length > max_length:
-                self._rows.append([])
-                self._row_lengths.append(0)
-            self._rows[-1].append(index)
-            self._row_lengths[-1] += length
+            if not rows or row_length + length > max_length:
+                rows.append([])
+                row_length = 0
+            rows[-1].append(index)
+            row_length += length
+
+        return cls(base_dataset=base_dataset, rows=rows)
 
     def __getitem__(self, index: int) -> ConcatenatedSamples[TSample]:
         return concat_samples([self._base_dataset[base_index] for base_index in self._rows[index]])
 
     def __len__(self) -> int:
         return len(self._rows)
-
-    def item_length(self, index: int) -> int:
-        """Returns the length of the row at the given index.
-
-        Args:
-            index: The index of the row.
-
-        Returns:
-            The total length of the items of the row.
-        """
-        return self._row_lengths[index]
 
     def state_dict(self) -> dict[str, Any]:
         # The rows follow from the base dataset, so only the base dataset has state.

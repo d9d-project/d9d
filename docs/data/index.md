@@ -23,7 +23,7 @@ The underlying dataset must implement `DatasetImplementingItemLengthProtocol`, i
 
 Sample concatenation, also known as sequence packing, puts several samples into one row instead of padding each sample to the longest one. Attention stays within each sample: the attention layers take the boundaries of the samples and keep the samples separate. See [Variable-Length Attention](../nn/attention.md#variable-length-attention).
 
-`SampleConcatDataset` concatenates consecutive items of its base dataset into rows of at most `max_length`. It adds items to a row until the next item does not fit, so it keeps the order of the base dataset. To shuffle the items or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each item.
+`SampleConcatDataset.from_item_lengths()` concatenates consecutive items of a base dataset into rows of at most `max_length`. It adds items to a row until the next item does not fit, so it keeps the order of the base dataset. It reads the length of every item when it builds the dataset. To shuffle the items or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each item.
 
 A row is a `ConcatenatedSamples`: the concatenated sample and the boundaries of its samples (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch. Collate it with `concat_collate` and set the microbatch size to 1, so `global_batch_size` counts rows, not samples.
 
@@ -116,11 +116,11 @@ class MyTokenDataset(Dataset):
         # Positions restart in every sample.
         return {"input_ids": tokens, "position_ids": torch.arange(len(tokens))}
 
-    # Required by SampleConcatDataset. It must be the exact length of the item.
+    # Required by SampleConcatDataset.from_item_lengths(). It must be the exact length of the item.
     def item_length(self, index):
         return len(self.data[index])
 
-rows = SampleConcatDataset(MyTokenDataset([[1, 2, 3], [4, 5], [6, 7, 8, 9]]), max_length=6)
+rows = SampleConcatDataset.from_item_lengths(MyTokenDataset([[1, 2, 3], [4, 5], [6, 7, 8, 9]]), max_length=6)
 batch: ConcatenatedSamples = concat_collate([rows[0]])
 # batch.sample["input_ids"] is [[1, 2, 3, 4, 5]], batch.cu_seqlens is [0, 3, 5].
 

@@ -91,12 +91,11 @@ def test_concat_collate():
     ],
 )
 def test_sample_concat_dataset(lengths, max_length, expected_rows):
-    dataset = SampleConcatDataset(_LengthDataset(lengths), max_length=max_length)
+    dataset = SampleConcatDataset.from_item_lengths(_LengthDataset(lengths), max_length=max_length)
 
     rows = [dataset[i] for i in range(len(dataset))]
 
     assert [_row_items(row) for row in rows] == expected_rows
-    assert [dataset.item_length(i) for i in range(len(dataset))] == [len(row.sample["input_ids"]) for row in rows]
     for row in rows:
         # Positions restart at every sample of the row.
         starts = row.cu_seqlens[:-1].long()
@@ -108,7 +107,7 @@ def test_sample_concat_dataset_keeps_order_of_wrapped_dataset():
     base = BufferSortedDataset(_LengthDataset([5, 1, 4, 2, 3, 6]), buffer_size=6, pack_size=1, seed=0)
     served = [base[i]["input_ids"][0].item() for i in range(len(base))]
 
-    dataset = SampleConcatDataset(base, max_length=7)
+    dataset = SampleConcatDataset.from_item_lengths(base, max_length=7)
 
     items = [item for i in range(len(dataset)) for item in _row_items(dataset[i])]
     assert items == served
@@ -124,13 +123,13 @@ def test_sample_concat_dataset_keeps_order_of_wrapped_dataset():
 )
 def test_sample_concat_dataset_rejects(lengths, max_length, match):
     with pytest.raises(ValueError, match=match):
-        SampleConcatDataset(_LengthDataset(lengths), max_length=max_length)
+        SampleConcatDataset.from_item_lengths(_LengthDataset(lengths), max_length=max_length)
 
 
 @pytest.mark.local
 def test_sample_concat_dataset_state_is_state_of_base():
     base = _LengthDataset([1, 2])
-    dataset = SampleConcatDataset(base, max_length=4)
+    dataset = SampleConcatDataset.from_item_lengths(base, max_length=4)
 
     state = dataset.state_dict()
     dataset.load_state_dict(state)
