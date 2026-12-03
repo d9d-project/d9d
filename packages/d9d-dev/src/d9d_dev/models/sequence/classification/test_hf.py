@@ -4,7 +4,6 @@ import torch.nn.functional as F
 from d9d.models.io import SequenceHeadShared, SequenceInput, SequenceShared
 from d9d.nn.head import SequencePoolingHeadShared
 from d9d.pipelining.api import PipelineStageInfo
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.testing import assert_close
 
 from d9d_dev.models.sequence.catalogue import ModelCatalogue
@@ -37,13 +36,12 @@ def test_consistent_to_hf(model_type: ModelCatalogue, model_factory_d9d):
 
     model_hf = HF_MODEL_FACTORY_CLS[model_type]()
 
-    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-        outputs_hf = model_hf(
-            input_ids=batch.sequence.input_ids,
-            position_ids=batch.sequence.position_ids,
-            labels=batch.labels,
-        )
-        outputs_hf.loss.backward()
+    outputs_hf = model_hf(
+        input_ids=batch.sequence.input_ids,
+        position_ids=batch.sequence.position_ids,
+        labels=batch.labels,
+    )
+    outputs_hf.loss.backward()
 
     model_d9d = model_factory_d9d(stage)
     clone_module_weights(from_module=model_hf, to_module=model_d9d, map_with=HF_TO_D9D_MAPPER_CLS[model_type])

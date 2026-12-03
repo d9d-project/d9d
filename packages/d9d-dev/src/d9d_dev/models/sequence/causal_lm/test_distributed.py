@@ -8,7 +8,7 @@ from d9d.pipelining.factory import PipelineScheduleGPipeConfig, build_program_bu
 from torch import nn
 
 from d9d_dev.models.sequence.catalogue import D9D_MODEL_MESHES, ModelCatalogue, parallelize_decoder
-from d9d_dev.models.sequence.causal_lm.batch import build_causal_lm_batch, shard_causal_lm_batch
+from d9d_dev.models.sequence.causal_lm.batch import CausalLMBatch, build_causal_lm_batch, shard_causal_lm_batch
 from d9d_dev.models.sequence.causal_lm.catalogue import D9D_MODEL_FACTORIES_CAUSAL_LM
 from d9d_dev.nn.helper import (
     all_reduce_over_mesh_groups,
@@ -20,6 +20,18 @@ from d9d_dev.nn.helper import (
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
 _N_MICROBATCHES = 2
+
+
+def _global_loss(model: nn.Module, batch: CausalLMBatch, rows: slice, loss_delimiter: torch.Tensor) -> torch.Tensor:
+    labels = batch.labels[rows]
+    outputs = model(
+        SequenceInput(input_ids=batch.sequence.input_ids[rows]),
+        SequenceHeadShared(
+            sequence=SequenceShared(position_ids=batch.sequence.position_ids[rows], varlen=batch.sequence.varlen),
+            head=SequenceCausalLMHeadShared(labels=labels),
+        ),
+    )
+    return outputs.cross_entropy[labels != -100].sum() / loss_delimiter
 
 
 @pytest.mark.distributed
@@ -37,32 +49,31 @@ _N_MICROBATCHES = 2
         for factory_index, model_factory in enumerate(factories)
     ],
 )
+@pytest.mark.parametrize("varlen", [False, True])
 def test_consistent_to_itself_dist(
-    mesh: DeviceMeshParameters, model_type: ModelCatalogue, model_factory_d9d, dist_ctx_factory
+    mesh: DeviceMeshParameters, model_type: ModelCatalogue, model_factory_d9d, varlen: bool, dist_ctx_factory
 ):
     dist_ctx = dist_ctx_factory(mesh)
     stage_global = PipelineStageInfo(current_stage=0, num_stages=1)
-    batch_global = build_causal_lm_batch()
+    batch_global = build_causal_lm_batch(varlen=varlen)
     batch_dist = shard_causal_lm_batch(batch_global, dist_ctx)
     loss_delimiter = (batch_global.labels != -100).sum().clamp(min=1)
+    # A varlen microbatch must be one row.
+    n_microbatches = batch_dist.labels.shape[0] if varlen else _N_MICROBATCHES
 
     dist_loss_accum: list[torch.Tensor] = []
 
     # Create Global Model and its Outputs
     model_global = model_factory_d9d(stage_global)
-    outputs_global = model_global(
-        SequenceInput(input_ids=batch_global.sequence.input_ids),
-        SequenceHeadShared(
-            sequence=SequenceShared(position_ids=batch_global.sequence.position_ids),
-            head=SequenceCausalLMHeadShared(labels=batch_global.labels),
-        ),
-    )
-    loss_global = outputs_global.cross_entropy[batch_global.labels != -100].sum() / loss_delimiter
+    global_rows = [slice(i, i + 1) for i in range(batch_global.labels.shape[0])] if varlen else [slice(None)]
+    loss_global = torch.stack(
+        [_global_loss(model_global, batch_global, rows, loss_delimiter) for rows in global_rows]
+    ).sum()
     loss_global.backward()
 
     # Create Local Model and PP Schedule
     def _callback(outputs: SequenceCausalLMOutput, microbatch_idx: int) -> torch.Tensor:
-        labels_mb = microbatch_slice(batch_dist.labels, microbatch_idx=microbatch_idx, n_microbatches=_N_MICROBATCHES)
+        labels_mb = microbatch_slice(batch_dist.labels, microbatch_idx=microbatch_idx, n_microbatches=n_microbatches)
         loss_value = outputs.cross_entropy[labels_mb != -100].sum() / loss_delimiter
         dist_loss_accum.append(loss_value.detach())
         return loss_value
@@ -82,22 +93,23 @@ def test_consistent_to_itself_dist(
     # Run Local Model
     inputs_microbatches = tuple(
         SequenceInput(
-            input_ids=microbatch_slice(batch_dist.sequence.input_ids, microbatch_idx=i, n_microbatches=_N_MICROBATCHES)
+            input_ids=microbatch_slice(batch_dist.sequence.input_ids, microbatch_idx=i, n_microbatches=n_microbatches)
         )
-        for i in range(_N_MICROBATCHES)
+        for i in range(n_microbatches)
     )
     shared_microbatches = tuple(
         SequenceHeadShared(
             sequence=SequenceShared(
                 position_ids=microbatch_slice(
-                    batch_dist.sequence.position_ids, microbatch_idx=i, n_microbatches=_N_MICROBATCHES
-                )
+                    batch_dist.sequence.position_ids, microbatch_idx=i, n_microbatches=n_microbatches
+                ),
+                varlen=batch_dist.sequence.varlen,
             ),
             head=SequenceCausalLMHeadShared(
-                labels=microbatch_slice(batch_dist.labels, microbatch_idx=i, n_microbatches=_N_MICROBATCHES)
+                labels=microbatch_slice(batch_dist.labels, microbatch_idx=i, n_microbatches=n_microbatches)
             ),
         )
-        for i in range(_N_MICROBATCHES)
+        for i in range(n_microbatches)
     )
     schedule_info.schedule.step(
         inputs_microbatches=inputs_microbatches,

@@ -31,13 +31,18 @@ def _apply_ignore_prefix(
 
 def build_causal_lm_batch(
     device: torch.device | str = "cuda",
+    varlen: bool = False,
 ) -> CausalLMBatch:
     batch = build_sequence_batch(
         device=device,
+        varlen=varlen,
     )
 
     labels = batch.input_ids.clone()
     labels[batch.attention_mask == 0] = _IGNORE_INDEX
+    if batch.varlen is not None:
+        # The label shift of the HF loss must not cross into the next segment.
+        labels[:, batch.varlen.cu_seqlens[:-1].long()] = _IGNORE_INDEX
     _apply_ignore_prefix(
         labels,
         ignore_index=_IGNORE_INDEX,

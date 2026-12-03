@@ -3,7 +3,6 @@ import torch
 from d9d.models.io import SequenceHeadShared, SequenceInput, SequenceShared
 from d9d.nn.head import SequencePoolingHeadShared
 from d9d.pipelining.api import PipelineStageInfo
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from d9d_dev.models.sequence.catalogue import ModelCatalogue
 from d9d_dev.models.sequence.embedding.batch import build_embedding_batch
@@ -35,18 +34,17 @@ def test_consistent_to_hf(model_type: ModelCatalogue, model_factory_d9d) -> None
 
     model_hf = HF_MODEL_FACTORY_EMBEDDING[model_type]()
 
-    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-        outputs_hf = model_hf(
-            input_ids=batch.sequence.input_ids,
-            position_ids=batch.sequence.position_ids,
-            output_hidden_states=False,
-        )
-        hf_hidden = outputs_hf.last_hidden_state
+    outputs_hf = model_hf(
+        input_ids=batch.sequence.input_ids,
+        position_ids=batch.sequence.position_ids,
+        output_hidden_states=False,
+    )
+    hf_hidden = outputs_hf.last_hidden_state
 
-        hf_embeddings = hf_hidden[batch.pooling_mask == 1].float()
+    hf_embeddings = hf_hidden[batch.pooling_mask == 1].float()
 
-        loss_hf = hf_embeddings.mean()
-        loss_hf.backward()
+    loss_hf = hf_embeddings.mean()
+    loss_hf.backward()
 
     model_d9d = model_factory_d9d(stage)
     clone_module_weights(from_module=model_hf, to_module=model_d9d, map_with=HF_TO_D9D_MAPPER_EMBEDDING[model_type])
