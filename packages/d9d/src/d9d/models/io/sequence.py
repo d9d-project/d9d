@@ -46,7 +46,7 @@ class SequenceShared:
             Shape: ``(batch, seq_len)``.
         hidden_states_agg_mask: Mask of the tokens to aggregate into hidden state snapshots, or ``None``
             if snapshotting is disabled. Shape: ``(batch, seq_len)``.
-        varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+        varlen: The segment boundaries of a concatenated row, or ``None``. With it,
             attention is block-diagonal over the segments, and ``position_ids`` must restart at every segment.
     """
 

@@ -5,6 +5,7 @@ import torch
 from d9d.dist_context import DistributedContext
 from d9d.nn.attention import VarlenMetadata
 
+from d9d_dev.nn.helper import build_varlen
 from d9d_dev.nn.helper.distributed import shard_batch_dim
 
 _VOCAB_SIZE = 90
@@ -47,12 +48,11 @@ def build_sequence_batch(
 
     if varlen:
         position_ids = torch.cat([torch.arange(length, device=device) for length in _VARLEN_SEGMENT_LENGTHS])
-        cu_seqlens = torch.tensor([0, *_VARLEN_SEGMENT_LENGTHS], device=device).cumsum(0).to(torch.int32)
         return SequenceBatch(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids.unsqueeze(0).repeat(_BATCH_SIZE, 1),
-            varlen=VarlenMetadata(cu_seqlens=cu_seqlens, max_seqlen=max(_VARLEN_SEGMENT_LENGTHS)),
+            varlen=build_varlen(_VARLEN_SEGMENT_LENGTHS, device=device),
         )
 
     _apply_padding(

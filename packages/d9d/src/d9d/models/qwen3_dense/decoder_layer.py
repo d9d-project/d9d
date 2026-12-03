@@ -51,7 +51,7 @@ class Qwen3DenseLayer(nn.Module, ModuleLateInit):
         Args:
             hidden_states: Input hidden states. Shape: ``(batch, seq_len, hidden_size)``.
             position_embeddings: Precomputed RoPE embeddings as a ``(cos, sin)`` tuple.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``.
+            varlen: The segment boundaries of a concatenated row, or ``None``.
 
         Returns:
             Output hidden states. Shape: ``(batch, seq_len, hidden_size)``.

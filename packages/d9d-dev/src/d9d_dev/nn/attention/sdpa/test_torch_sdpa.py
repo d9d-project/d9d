@@ -7,7 +7,8 @@ from d9d.nn.attention.sdpa.config import (
 )
 from d9d.nn.attention.sdpa.impl.torch_sdpa import TorchSdpa
 
-from d9d_dev.nn.attention.sdpa.helpers import DEVICE, assert_matches_eager, build_qkv, build_varlen
+from d9d_dev.nn.attention.sdpa.helpers import DEVICE, assert_matches_eager, build_qkv
+from d9d_dev.nn.helper import build_varlen
 
 _DTYPE = torch.float32
 

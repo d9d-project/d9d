@@ -23,7 +23,9 @@ The underlying dataset must implement `DatasetImplementingItemLengthProtocol`, i
 
 Sample concatenation, also known as sequence packing, puts several samples into one row instead of padding each sample to the longest one. Attention stays within each sample: the attention layers take the boundaries of the samples and keep the samples separate. See [Variable-Length Attention](../nn/attention.md#variable-length-attention).
 
-`SampleConcatDataset.from_item_lengths()` concatenates consecutive items of a base dataset into rows of at most `max_length`. It adds items to a row until the next item does not fit, so it keeps the order of the base dataset. It reads the length of every item when it builds the dataset. To shuffle the items or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each item.
+`SampleConcatDataset.from_item_lengths()` concatenates consecutive samples of a base dataset into rows of at most `max_length`. It adds samples to a row until the next sample does not fit, so it keeps the order of the base dataset. It reads the length of every sample when it builds the dataset. To shuffle the samples or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each sample.
+
+Every tensor of a sample has the sample length as its first dimension. Store a per-sample value, e.g. a class label, as a tensor with one value per token, and read it at the pooled positions.
 
 A row is a `ConcatenatedSamples`: the concatenated sample and the boundaries of its samples (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch. Collate it with `concat_collate` and load it with a microbatch size of 1. `AutoDataProvider` does all of this with `microbatch: {name: concat, max_length: ...}`, see [Data Loading](../loop/interfaces/data.md#using-autodataprovider).
 
@@ -116,7 +118,7 @@ class MyTokenDataset(Dataset):
         # Positions restart in every sample.
         return {"input_ids": tokens, "position_ids": torch.arange(len(tokens))}
 
-    # Required by SampleConcatDataset.from_item_lengths(). It must be the exact length of the item.
+    # Required by SampleConcatDataset.from_item_lengths(). It must be the exact length of the sample.
     def item_length(self, index):
         return len(self.data[index])
 

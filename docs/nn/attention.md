@@ -64,7 +64,7 @@ It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-l
 
 ## Variable-Length Attention
 
-A batch can be one row that concatenates several sequences, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the boundaries of the sequences to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the sequences separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every sequence.
+A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every segment.
 
 The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU. Only the eager backend takes an explicit attention mask together with `varlen`.
 

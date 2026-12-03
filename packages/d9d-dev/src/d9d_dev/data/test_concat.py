@@ -59,6 +59,7 @@ def test_concat_samples():
         ([], "at least one sample"),
         ([{}], "at least one tensor"),
         ([{"a": torch.zeros(2), "b": torch.zeros(3)}], "same length"),
+        ([{"a": torch.zeros(2), "label": torch.tensor(1)}], "0 dimensions"),
         ([{"a": torch.zeros(2)}, {"b": torch.zeros(2)}], "same structure"),
     ],
 )
@@ -89,6 +90,7 @@ def test_concat_collate():
         ([4, 4, 1], 5, [[0], [1, 2]]),
         ([5, 5], 5, [[0], [1]]),
         ([1, 1, 1], 10, [[0, 1, 2]]),
+        ([], 10, []),
     ],
 )
 def test_sample_concat_dataset(lengths, max_length, expected_rows):
@@ -120,6 +122,7 @@ def test_sample_concat_dataset_keeps_order_of_wrapped_dataset():
     [
         (_LengthDataset([1, 50, 1]), 10, r"index \(1\) has length \(50\)"),
         (_LengthDataset([1]), 0, r"max_length \(0\) must be positive"),
+        (_LengthDataset([3, 0]), 10, r"index \(1\) has length \(0\), but it must be positive"),
         (TensorDataset(torch.zeros(4)), 10, r"base dataset \(TensorDataset\) has no item_length\(\)"),
     ],
 )

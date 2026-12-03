@@ -5,7 +5,7 @@ import torch
 
 @dataclasses.dataclass
 class VarlenMetadata:
-    """The segment boundaries of a row that concatenates several sequences.
+    """The segment boundaries of a concatenated row.
 
     Attention with this metadata is block-diagonal: a token attends only to tokens of its own segment. The row is
     the only row of the batch, and the segments cover all of it: ``cu_seqlens[-1]`` must equal ``seq_len``.

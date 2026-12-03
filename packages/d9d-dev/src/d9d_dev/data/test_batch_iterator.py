@@ -203,7 +203,7 @@ def test_pin_memory_stream_delegates_total_steps_and_state():
     assert inner.loaded == {"marker": 8}
 
 
-class _SortableDataset(SimpleDataset):
+class _LengthDataset(SimpleDataset):
     def item_length(self, idx):
         return int(idx) % 7
 
@@ -225,7 +225,7 @@ def _freeze(state):
     [
         pytest.param(lambda: SimpleDataset(64), id="plain"),
         pytest.param(
-            lambda: BufferSortedDataset(_SortableDataset(64), buffer_size=16, pack_size=4, seed=0),
+            lambda: BufferSortedDataset(_LengthDataset(64), buffer_size=16, pack_size=4, seed=0),
             id="buffer_sorted",
         ),
         pytest.param(

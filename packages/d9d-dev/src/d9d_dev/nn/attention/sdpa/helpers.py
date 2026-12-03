@@ -1,9 +1,10 @@
 import torch
-from d9d.nn.attention import VarlenMetadata
 from d9d.nn.attention.sdpa.config import EagerSdpaBackendConfig, SdpaParameters
 from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
 from d9d.nn.attention.sdpa.protocol import SdpaBackend
 from torch.testing import assert_close
+
+from d9d_dev.nn.helper import build_varlen
 
 DEVICE = "cuda"
 
@@ -15,12 +16,6 @@ def build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype):
     k = torch.randn(batch, seq_len, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
     v = torch.randn(batch, seq_len, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
     return q, k, v
-
-
-def build_varlen(segment_lengths: list[int]) -> VarlenMetadata:
-    """Builds the ``VarlenMetadata`` of a row with segments of the given lengths."""
-    cu_seqlens = torch.tensor([0, *segment_lengths], device=DEVICE).cumsum(0).to(torch.int32)
-    return VarlenMetadata(cu_seqlens=cu_seqlens, max_seqlen=max(segment_lengths))
 
 
 def assert_matches_eager(

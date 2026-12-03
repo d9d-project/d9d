@@ -118,7 +118,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             attention_mask: Optional attention mask passed to the SDPA backend.
             position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
                 ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
                 attention is block-diagonal over the segments.
 
         Returns:

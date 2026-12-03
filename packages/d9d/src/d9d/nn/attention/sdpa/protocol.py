@@ -28,7 +28,7 @@ class SdpaBackend(Protocol):
             key_states: Key tensor. Shape: ``(batch, seq_len, num_kv_heads, head_dim)``.
             value_states: Value tensor. Shape: ``(batch, seq_len, num_kv_heads, head_dim)``.
             attention_mask: Optional attention mask, or ``None``.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
                 attention is block-diagonal over the segments.
             is_causal: If ``True``, applies a causal mask.
             scale: Softmax scaling factor.

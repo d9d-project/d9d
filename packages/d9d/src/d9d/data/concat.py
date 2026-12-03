@@ -30,7 +30,13 @@ class ConcatenatedSamples(Generic[TSample]):
 
 
 def _sample_length(sample: TensorTree) -> int:
-    lengths = {leaf.shape[0] for leaf in cast(list[torch.Tensor], tree_leaves(sample))}
+    leaves = cast(list[torch.Tensor], tree_leaves(sample))
+    if any(leaf.ndim == 0 for leaf in leaves):
+        raise ValueError(
+            "Every tensor of a sample must have the sample length as its first dimension, but a tensor has 0 "
+            "dimensions. Store a per-sample value, e.g. a label, as a tensor with one value per token."
+        )
+    lengths = {leaf.shape[0] for leaf in leaves}
     if len(lengths) == 0:
         raise ValueError("A sample must contain at least one tensor.")
     if len(lengths) > 1:
@@ -51,8 +57,8 @@ def concat_samples(samples: Sequence[TSample]) -> ConcatenatedSamples[TSample]:
         The concatenated samples and their boundaries.
 
     Raises:
-        ValueError: If ``samples`` is empty, the samples have different structures, or the tensors of a sample have
-            different lengths.
+        ValueError: If ``samples`` is empty, the samples have different structures, a sample has no tensors, or the
+            tensors of a sample have no first dimension or different lengths.
     """
     if len(samples) == 0:
         raise ValueError("Pass at least one sample to concat_samples().")
@@ -108,39 +114,42 @@ def concat_collate(rows: Sequence[ConcatenatedSamples[TSample]]) -> Concatenated
 
 
 class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
-    """Dataset wrapper that serves rows of concatenated items of its base dataset.
+    """Dataset wrapper that serves rows of concatenated samples of its base dataset.
 
-    Build it with ``from_item_lengths()``, which groups consecutive items into rows of at most ``max_length``.
+    Build it with ``from_item_lengths()``, which groups consecutive samples into rows of at most ``max_length``.
     """
 
-    def __init__(self, base_dataset: DatasetImplementingItemLengthProtocol[TSample], rows: Sequence[Sequence[int]]):
+    def __init__(self, base_dataset: DatasetImplementingItemLengthProtocol[TSample], row_starts: torch.Tensor):
         """Constructs the ``SampleConcatDataset`` object.
 
         Args:
             base_dataset: The underlying dataset.
-            rows: The indices of the base items in every row, in order.
+            row_starts: The index of the first base sample of every row, followed by the number of base samples. Row
+                ``i`` concatenates the base samples ``row_starts[i]`` to ``row_starts[i + 1] - 1``.
+                Shape: ``(num_rows + 1,)``.
         """
         self._base_dataset = base_dataset
-        self._rows = rows
+        # One tensor instead of Python lists: the DataLoader workers read it without copying its memory pages.
+        self._row_starts = row_starts
 
     @classmethod
     def from_item_lengths(cls, base_dataset: Dataset[TSample], max_length: int) -> "SampleConcatDataset[TSample]":
-        """Builds the dataset that concatenates consecutive items into rows of at most ``max_length``.
+        """Builds the dataset that concatenates consecutive samples into rows of at most ``max_length``.
 
-        The rows keep the order of the base dataset. A row takes items until the next item does not fit. To shuffle
-        or group the items by length, wrap the base dataset, e.g. in ``BufferSortedDataset``.
+        The rows keep the order of the base dataset. A row takes samples until the next sample does not fit. To
+        shuffle or group the samples by length, wrap the base dataset, e.g. in ``BufferSortedDataset``.
 
         Args:
             base_dataset: The underlying dataset. It must implement ``DatasetImplementingItemLengthProtocol``, and its
-                ``item_length()`` must return the exact length of an item.
+                ``item_length()`` must return the exact length of a sample.
             max_length: The maximum length of a row.
 
         Returns:
             The dataset of the rows.
 
         Raises:
-            ValueError: If ``base_dataset`` has no ``item_length()``, ``max_length`` is not positive, or an item is
-                longer than ``max_length``.
+            ValueError: If ``base_dataset`` has no ``item_length()``, ``max_length`` is not positive, or a sample is
+                empty or longer than ``max_length``.
         """
         if not isinstance(base_dataset, DatasetImplementingItemLengthProtocol):
             raise ValueError(
@@ -150,25 +159,30 @@ class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
         if max_length <= 0:
             raise ValueError(f"max_length ({max_length}) must be positive.")
 
-        rows: list[list[int]] = []
+        row_starts: list[int] = []
         row_length = 0
         for index in range(len(base_dataset)):
             length = base_dataset.item_length(index)
+            if length <= 0:
+                raise ValueError(f"The sample at index ({index}) has length ({length}), but it must be positive.")
             if length > max_length:
-                raise ValueError(f"The item at index ({index}) has length ({length}) above max_length ({max_length}).")
-            if not rows or row_length + length > max_length:
-                rows.append([])
+                raise ValueError(
+                    f"The sample at index ({index}) has length ({length}) above max_length ({max_length})."
+                )
+            if not row_starts or row_length + length > max_length:
+                row_starts.append(index)
                 row_length = 0
-            rows[-1].append(index)
             row_length += length
+        row_starts.append(len(base_dataset))
 
-        return cls(base_dataset=base_dataset, rows=rows)
+        return cls(base_dataset=base_dataset, row_starts=torch.tensor(row_starts, dtype=torch.int64))
 
     def __getitem__(self, index: int) -> ConcatenatedSamples[TSample]:
-        return concat_samples([self._base_dataset[base_index] for base_index in self._rows[index]])
+        start, end = int(self._row_starts[index]), int(self._row_starts[index + 1])
+        return concat_samples([self._base_dataset[base_index] for base_index in range(start, end)])
 
     def __len__(self) -> int:
-        return len(self._rows)
+        return len(self._row_starts) - 1
 
     def state_dict(self) -> dict[str, Any]:
         # The rows follow from the base dataset, so only the base dataset has state.

@@ -47,7 +47,7 @@ class CausalShortDepthwiseConv1d(nn.Module, ModuleLateInit):
             x: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
             mask: Optional padding mask. Masked positions are zeroed before the convolution.
                 Shape: ``(batch, seq_len)``.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
                 the convolution restarts at every segment.
 
         Returns:
@@ -340,7 +340,7 @@ class GatedDeltaNet(nn.Module, ModuleLateInit):
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
             attention_mask: Optional padding mask. Shape: ``(batch, seq_len)``.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it, the
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it, the
                 convolution and the recurrent state restart at every segment.
 
         Returns:

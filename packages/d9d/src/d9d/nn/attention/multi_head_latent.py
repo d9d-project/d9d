@@ -161,7 +161,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             attention_mask: Optional attention mask.
             position_embeddings: Tuple ``(cos, sin)`` for the RoPE sub-vectors.
                 Each tensor shape: ``(batch, seq_len, qk_rope_head_dim)``.
-            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
                 attention is block-diagonal over the segments.
 
         Returns:
