@@ -4,6 +4,7 @@ import pytest
 import torch
 from d9d.data import BufferSortedDataset, SampleConcatDataset, concat_collate, concat_samples
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.utils.data import TensorDataset
 
 
 class _LengthDataset(Stateful):
@@ -115,15 +116,16 @@ def test_sample_concat_dataset_keeps_order_of_wrapped_dataset():
 
 @pytest.mark.local
 @pytest.mark.parametrize(
-    ("lengths", "max_length", "match"),
+    ("base_dataset", "max_length", "match"),
     [
-        ([1, 50, 1], 10, r"index \(1\) has length \(50\)"),
-        ([1], 0, r"max_length \(0\) must be positive"),
+        (_LengthDataset([1, 50, 1]), 10, r"index \(1\) has length \(50\)"),
+        (_LengthDataset([1]), 0, r"max_length \(0\) must be positive"),
+        (TensorDataset(torch.zeros(4)), 10, r"base dataset \(TensorDataset\) has no item_length\(\)"),
     ],
 )
-def test_sample_concat_dataset_rejects(lengths, max_length, match):
+def test_sample_concat_dataset_rejects(base_dataset, max_length, match):
     with pytest.raises(ValueError, match=match):
-        SampleConcatDataset.from_item_lengths(_LengthDataset(lengths), max_length=max_length)
+        SampleConcatDataset.from_item_lengths(base_dataset, max_length=max_length)
 
 
 @pytest.mark.local

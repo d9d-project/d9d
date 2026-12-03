@@ -25,7 +25,7 @@ Sample concatenation, also known as sequence packing, puts several samples into 
 
 `SampleConcatDataset.from_item_lengths()` concatenates consecutive items of a base dataset into rows of at most `max_length`. It adds items to a row until the next item does not fit, so it keeps the order of the base dataset. It reads the length of every item when it builds the dataset. To shuffle the items or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each item.
 
-A row is a `ConcatenatedSamples`: the concatenated sample and the boundaries of its samples (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch. Collate it with `concat_collate` and set the microbatch size to 1, so `global_batch_size` counts rows, not samples.
+A row is a `ConcatenatedSamples`: the concatenated sample and the boundaries of its samples (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch. Collate it with `concat_collate` and load it with a microbatch size of 1. `AutoDataProvider` does all of this with `microbatch: {name: concat, max_length: ...}`, see [Data Loading](../loop/interfaces/data.md#using-autodataprovider).
 
 The task passes the boundaries to the model in `SequenceShared.varlen`. The `position_ids` must restart at every sample, and the labels must be shifted within each sample before the concatenation. Every attention layer of the model must take `varlen`, which the Qwen3 dense and MoE models of the catalogue do.
 

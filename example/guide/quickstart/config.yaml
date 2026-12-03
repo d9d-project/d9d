@@ -3,7 +3,9 @@ mesh: {}
 
 data:
   global_batch_size: 256  # Samples per step.
-  microbatch_size: 64  # Samples per forward and backward pass.
+  microbatch:
+    name: samples
+    size: 64  # Samples per forward and backward pass.
   num_workers: 2
   shuffle: true
 

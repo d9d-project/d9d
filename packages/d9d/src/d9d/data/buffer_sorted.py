@@ -1,5 +1,5 @@
 import random
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import Dataset
@@ -7,6 +7,7 @@ from torch.utils.data import Dataset
 _T_co = TypeVar("_T_co", covariant=True)
 
 
+@runtime_checkable
 class DatasetImplementingItemLengthProtocol(Protocol[_T_co]):
     """Protocol for datasets that return the length of an item without loading it.
 

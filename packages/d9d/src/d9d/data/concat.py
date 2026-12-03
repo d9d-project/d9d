@@ -124,24 +124,29 @@ class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
         self._rows = rows
 
     @classmethod
-    def from_item_lengths(
-        cls, base_dataset: DatasetImplementingItemLengthProtocol[TSample], max_length: int
-    ) -> "SampleConcatDataset[TSample]":
+    def from_item_lengths(cls, base_dataset: Dataset[TSample], max_length: int) -> "SampleConcatDataset[TSample]":
         """Builds the dataset that concatenates consecutive items into rows of at most ``max_length``.
 
         The rows keep the order of the base dataset. A row takes items until the next item does not fit. To shuffle
         or group the items by length, wrap the base dataset, e.g. in ``BufferSortedDataset``.
 
         Args:
-            base_dataset: The underlying dataset. Its ``item_length()`` must return the exact length of an item.
+            base_dataset: The underlying dataset. It must implement ``DatasetImplementingItemLengthProtocol``, and its
+                ``item_length()`` must return the exact length of an item.
             max_length: The maximum length of a row.
 
         Returns:
             The dataset of the rows.
 
         Raises:
-            ValueError: If ``max_length`` is not positive, or an item is longer than ``max_length``.
+            ValueError: If ``base_dataset`` has no ``item_length()``, ``max_length`` is not positive, or an item is
+                longer than ``max_length``.
         """
+        if not isinstance(base_dataset, DatasetImplementingItemLengthProtocol):
+            raise ValueError(
+                f"SampleConcatDataset needs the item lengths, but the base dataset ({type(base_dataset).__name__}) "
+                f"has no item_length(). Implement DatasetImplementingItemLengthProtocol in the dataset."
+            )
         if max_length <= 0:
             raise ValueError(f"max_length ({max_length}) must be positive.")
 
