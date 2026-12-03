@@ -31,10 +31,10 @@ Attention layers pass the scaled dot-product computation to a backend. The avail
 |:----------------------|:-----------------------------------------------------------------|:---------------|:----------------|:--------------|:-------------------|:--------------------------------------|
 | `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | Yes            | Yes             | No            | Yes                | `d9d[backend-sdpa-flash-attention-4]` |
 | `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | Yes            | No              | No            | Yes                | `d9d[backend-sdpa-flash-attention-2]` |
-| `"torch"`             | PyTorch `scaled_dot_product_attention`                           | No             | No              | Yes           | fp16 and bf16 only | -                                     |
+| `"torch"`             | PyTorch `scaled_dot_product_attention`                           | No             | No              | Yes           | No                 | -                                     |
 | `"eager"`             | Plain PyTorch ops                                                | Yes            | Yes             | Yes           | Yes                | -                                     |
 
-The `"torch"` backend can restrict PyTorch to specific kernels (`MATH`, `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, `CUDNN_ATTENTION`). For variable-length attention, it uses PyTorch `varlen_attn` instead and ignores this restriction. The `"eager"` backend has no extra dependencies. Use it as a fallback and as a correctness reference for the other backends.
+The `"torch"` backend can restrict PyTorch to specific kernels (`MATH`, `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, `CUDNN_ATTENTION`). The `"eager"` backend has no extra dependencies. Use it as a fallback and as a correctness reference for the other backends.
 
 ### Backend Selection
 
@@ -65,6 +65,8 @@ It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-l
 ## Variable-Length Attention
 
 A batch can be one row that concatenates several sequences, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the boundaries of the sequences to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the sequences separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every sequence.
+
+The `"torch"` backend does not support variable-length attention. Auto-detection does not take `varlen` into account, so without FlashAttention it can pick `"torch"`. Then select another backend, e.g. with `D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'`.
 
 The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU. Only the eager backend takes an explicit attention mask together with `varlen`.
 

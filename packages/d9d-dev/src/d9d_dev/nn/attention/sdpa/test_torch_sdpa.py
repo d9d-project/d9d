@@ -55,34 +55,11 @@ def test_matches_eager(num_q_heads, num_kv_heads, is_causal, use_mask) -> None:
 
 
 @pytest.mark.local
-@pytest.mark.parametrize(
-    ("num_q_heads", "num_kv_heads"),
-    [(8, 8), (8, 2), (8, 1)],
-)
-@pytest.mark.parametrize("is_causal", [True, False])
-def test_matches_eager_varlen(num_q_heads, num_kv_heads, is_causal) -> None:
-    # The varlen path supports only fp16 and bf16.
-    assert_matches_eager(
-        _make_backend(),
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=128,
-        is_causal=is_causal,
-        dtype=torch.bfloat16,
-        rtol=5e-2,
-        atol=5e-2,
-        check_contiguous=True,
-        segment_lengths=[40, 24, 64],
-    )
-
-
-@pytest.mark.local
-def test_rejects_mask_with_varlen() -> None:
+def test_rejects_varlen() -> None:
     seq_len, num_heads, head_dim = 8, 2, 64
     q, k, v = build_qkv(1, seq_len, num_heads, num_heads, head_dim, torch.bfloat16)
-    mask = torch.zeros(1, num_heads, seq_len, seq_len, device=DEVICE, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="attention mask together with varlen"):
-        _make_backend()(q, k, v, attention_mask=mask, varlen=build_varlen([seq_len]), is_causal=False, scale=1.0)
+    with pytest.raises(ValueError, match="does not support varlen"):
+        _make_backend()(q, k, v, attention_mask=None, varlen=build_varlen([seq_len]), is_causal=True, scale=1.0)
 
 
 _BACKEND_TO_ATEN_OP = {
