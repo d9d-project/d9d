@@ -36,7 +36,12 @@ mesh:
     data_parallel_shard: 2
 ```
 
-With `AutoDataProvider`, as in the Quickstart, `global_batch_size` stays the same when you add data-parallel ranks. `AutoDataProvider` shards the dataset across the ranks and changes the number of microbatches per step, so that each step still processes `global_batch_size` samples. `global_batch_size` must be divisible by the number of data-parallel ranks × `microbatch.size`. A [custom data provider](../loop/interfaces/data.md#writing-a-custom-dataprovider) decides this itself.
+With `AutoDataProvider`, as in the Quickstart, `global_batch_size` stays the same when you add data-parallel ranks. `AutoDataProvider` shards the dataset across the ranks and changes the number of microbatches per step, so that each step still processes `global_batch_size` items. What an item is depends on the `microbatch` setting:
+
+*   **`samples`**: An item is a sample. `global_batch_size` must be divisible by the number of data-parallel ranks × `microbatch.size`.
+*   **`concat`**: An item is a row of concatenated samples, and a microbatch is one row. `global_batch_size` must be divisible by the number of data-parallel ranks. The number of samples and tokens in a step depends on how many samples fit into each row, with at most `global_batch_size` × `microbatch.max_length` tokens.
+
+A [custom data provider](../loop/interfaces/data.md#writing-a-custom-dataprovider) decides this itself.
 
 The model provider decides how each module is distributed. The Quickstart provider calls `parallelize_hsdp`, which works for both meshes above. Pipeline, tensor and expert parallelism need support in the model. See [Horizontal Parallelism](../parallel/index.md) and [Pipeline Parallelism](../pipelining/index.md).
 

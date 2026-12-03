@@ -121,7 +121,12 @@ To add a strategy, write a function that sets the placements you need. [Why the 
 
 A step is one update of the parameters. The data provider returns a data stream that yields one **pack** per step. A pack contains all microbatches of that step on one rank.
 
-The number of microbatches in a pack is the gradient accumulation factor. `AutoDataProvider` computes it as `global_batch_size` / (`microbatch.size` × the number of data-parallel ranks). A custom data provider can change the number from step to step.
+The number of microbatches in a pack is the gradient accumulation factor. `AutoDataProvider` computes it from the `microbatch` setting:
+
+*   **`samples`**: `global_batch_size` / (`microbatch.size` × the number of data-parallel ranks).
+*   **`concat`**: `global_batch_size` / the number of data-parallel ranks, because a microbatch is one row of concatenated samples.
+
+A custom data provider can change the number from step to step.
 
 The loop runs `schedule.total_steps` steps. If the config leaves this setting empty, the loop runs as many steps as the data stream reports.
 
