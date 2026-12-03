@@ -2,11 +2,11 @@
 
 from .grouped_query import GroupedQueryAttention
 from .multi_head_latent import LowRankProjection, MultiHeadLatentAttention
-from .types import SequencePacking
+from .types import VarlenMetadata
 
 __all__ = [
     "GroupedQueryAttention",
     "LowRankProjection",
     "MultiHeadLatentAttention",
-    "SequencePacking",
+    "VarlenMetadata",
 ]

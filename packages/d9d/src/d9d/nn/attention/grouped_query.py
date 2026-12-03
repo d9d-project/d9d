@@ -5,7 +5,7 @@ from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
-from .types import SequencePacking
+from .types import VarlenMetadata
 
 
 class GroupedQueryAttention(nn.Module, ModuleLateInit):
@@ -33,7 +33,6 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         rope_dim: int | None = None,
         enable_output_gate: bool = False,
         qk_norm_zero_centered: bool = False,
-        enable_packing: bool = False,
         sdpa_backend: AnySdpaBackendConfig | None = None,
     ) -> None:
         """Constructs the ``GroupedQueryAttention`` object.
@@ -50,8 +49,6 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             enable_output_gate: If ``True``, enables sigmoid output gating (Qwen 3.5 style).
             qk_norm_zero_centered: If ``True``, uses zero-centered scaling weights for the optional Q and K
                 RMSNorm layers (DeepSeek V3 style).
-            enable_packing: If ``True``, the layer accepts a ``SequencePacking`` at runtime, and auto-detection
-                picks a backend that supports variable-length (block-diagonal) attention.
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
         """
@@ -88,9 +85,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend = build_sdpa_backend(
-            params=SdpaParameters(
-                num_sinks=None, window_size=(None, None), needs_attention_mask=False, needs_varlen=enable_packing
-            ),
+            params=SdpaParameters(num_sinks=None, window_size=(None, None), needs_attention_mask=False),
             backend_config=sdpa_backend,
         )
         self._is_causal = is_causal
@@ -114,7 +109,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        packing: SequencePacking | None = None,
+        varlen: VarlenMetadata | None,
     ) -> torch.Tensor:
         """Computes the attention operation.
 
@@ -123,8 +118,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             attention_mask: Optional attention mask passed to the SDPA backend.
             position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
                 ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
-            packing: Optional block-diagonal segmentation for sequence packing. When set, the input is one
-                packed row, and attention is block-diagonal over its segments.
+            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+                attention is block-diagonal over the segments.
 
         Returns:
             The attention output tensor. Shape: ``(batch, seq_len, hidden_size)``.
@@ -150,7 +145,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             key_states,
             value_states,
             attention_mask=attention_mask,
-            packing=packing,
+            varlen=varlen,
             is_causal=self._is_causal,
             scale=self._scaling,
         )

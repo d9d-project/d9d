@@ -2,7 +2,7 @@ from typing import Protocol
 
 import torch
 
-from ..types import SequencePacking
+from ..types import VarlenMetadata
 
 
 class SdpaBackend(Protocol):
@@ -17,7 +17,7 @@ class SdpaBackend(Protocol):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        packing: SequencePacking | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
@@ -28,7 +28,8 @@ class SdpaBackend(Protocol):
             key_states: Key tensor. Shape: ``(batch, seq_len, num_kv_heads, head_dim)``.
             value_states: Value tensor. Shape: ``(batch, seq_len, num_kv_heads, head_dim)``.
             attention_mask: Optional attention mask, or ``None``.
-            packing: Block-diagonal segmentation for sequence packing, or ``None``.
+            varlen: The segment boundaries of a row that concatenates several sequences, or ``None``. With it,
+                attention is block-diagonal over the segments.
             is_causal: If ``True``, applies a causal mask.
             scale: Softmax scaling factor.
 

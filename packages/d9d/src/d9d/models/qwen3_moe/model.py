@@ -178,9 +178,9 @@ class Qwen3MoEModel(
             layer = self.layers[name]
             hidden, snapshot, collected = await steps.enter(layer, (hidden, snapshot, collected))
             if self._enable_checkpointing:
-                hidden = cast(torch.Tensor, checkpoint(layer, hidden, rope, shared.packing, use_reentrant=False))
+                hidden = cast(torch.Tensor, checkpoint(layer, hidden, rope, shared.varlen, use_reentrant=False))
             else:
-                hidden = layer(hidden, rope, shared.packing)
+                hidden = layer(hidden, rope, shared.varlen)
             collected = collected + aggregator.collect(hidden)
 
         if self._stage.is_current_stage_last:

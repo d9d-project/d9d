@@ -1,9 +1,11 @@
 import dataclasses
+import itertools
 
 import pytest
 import torch
 from d9d.model_state.mapper.compose import ModelStateMapperParallel, ModelStateMapperSequential
 from d9d.model_state.mapper.leaf import ModelStateMapperRename, ModelStateMapperSqueeze
+from d9d.nn.attention import VarlenMetadata
 from d9d.nn.attention.linear import GatedDeltaNet, MambaDecayGateParameters
 from torch import nn
 from transformers import Qwen3_5MoeTextConfig
@@ -180,6 +182,23 @@ def test_consistent_to_hf(
     torch.testing.assert_close(out_d9d, out_hf, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(inputs_d9d.pre.grad, inputs_hf.pre.grad, atol=1e-6, rtol=0.01)
     assert_mapped_gradients_close(from_module=module_hf, to_module=module_d9d, map_with=mapper)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("segment_lengths", [[40, 24, 64], [1, 127], [128]])
+def test_varlen_matches_separate_segments(segment_lengths: list[int]) -> None:
+    module = build_d9d(torch.bfloat16, num_qk_heads=4, num_value_heads=8)
+    module.reset_parameters()
+    hidden_states = torch.randn(1, sum(segment_lengths), _HIDDEN, device="cuda", dtype=torch.bfloat16)
+    bounds = [0, *torch.tensor(segment_lengths).cumsum(0).tolist()]
+    varlen = VarlenMetadata(
+        cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32), max_seqlen=max(segment_lengths)
+    )
+
+    concatenated = module(hidden_states, varlen=varlen)
+    separate = torch.cat([module(hidden_states[:, start:end]) for start, end in itertools.pairwise(bounds)], dim=1)
+
+    torch.testing.assert_close(concatenated, separate, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.local

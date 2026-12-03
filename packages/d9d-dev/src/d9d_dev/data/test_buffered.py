@@ -2,11 +2,11 @@ import random
 from typing import Any
 
 import pytest
-from d9d.data import BufferSortedDataset, DatasetImplementingSortKeyProtocol
+from d9d.data import BufferSortedDataset, DatasetImplementingItemLengthProtocol
 from torch.distributed.checkpoint.stateful import Stateful
 
 
-class MockSortableDataset(DatasetImplementingSortKeyProtocol[int], Stateful):
+class MockSortableDataset(DatasetImplementingItemLengthProtocol[int], Stateful):
     def __init__(self, data: list[int]):
         self.data = data
         self.state_loaded = False
@@ -14,7 +14,7 @@ class MockSortableDataset(DatasetImplementingSortKeyProtocol[int], Stateful):
     def __len__(self) -> int:
         return len(self.data)
 
-    def sort_key(self, index: int) -> int:
+    def item_length(self, index: int) -> int:
         return self.data[index]
 
     def __getitem__(self, index: int) -> int:
@@ -62,6 +62,9 @@ def test_buffer_sorted_dataset_coverage_and_len(dataset_len: int, buffer_size: i
 
     # Length consistency
     assert len(output_data) == dataset_len
+
+    # The wrapper reports the length of the item it serves at each index.
+    assert [dataset.item_length(i) for i in range(dataset_len)] == output_data
 
 
 @pytest.mark.local

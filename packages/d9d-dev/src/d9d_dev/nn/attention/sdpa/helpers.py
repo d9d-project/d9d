@@ -1,5 +1,5 @@
 import torch
-from d9d.nn.attention import SequencePacking
+from d9d.nn.attention import VarlenMetadata
 from d9d.nn.attention.sdpa.config import EagerSdpaBackendConfig, SdpaParameters
 from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
 from d9d.nn.attention.sdpa.protocol import SdpaBackend
@@ -17,10 +17,10 @@ def build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype):
     return q, k, v
 
 
-def build_packing(segment_lengths: list[int]) -> SequencePacking:
-    """Builds a ``SequencePacking`` descriptor from a list of per-segment lengths."""
-    cu_seqlens = torch.tensor([0, *segment_lengths], device=DEVICE, dtype=torch.int32).cumsum(0).to(torch.int32)
-    return SequencePacking(cu_seqlens=cu_seqlens, max_seqlen=max(segment_lengths))
+def build_varlen(segment_lengths: list[int]) -> VarlenMetadata:
+    """Builds the ``VarlenMetadata`` of a row with segments of the given lengths."""
+    cu_seqlens = torch.tensor([0, *segment_lengths], device=DEVICE).cumsum(0).to(torch.int32)
+    return VarlenMetadata(cu_seqlens=cu_seqlens, max_seqlen=max(segment_lengths))
 
 
 def assert_matches_eager(
@@ -47,10 +47,6 @@ def assert_matches_eager(
     reference (run in float32), then compares the forward output and the
     gradients of query, key, value, and the learnable sink (when present).
 
-    When ``segment_lengths`` is given, a single packed row of shape ``(1, total, heads, dim)`` is
-    built instead (``total`` being the sum of the segment lengths) and the matching
-    ``SequencePacking`` descriptor is fed to both backends, exercising the block-diagonal varlen path.
-
     Args:
         backend: The backend under test. Must already be on ``DEVICE`` with the
             structural parameters (sinks/window) matching the keyword arguments.
@@ -65,18 +61,17 @@ def assert_matches_eager(
         window_size: Sliding-window size as ``(left, right)``.
         use_mask: If True, feed a random additive attention mask to both backends.
         check_contiguous: If True, assert the backend output is contiguous.
-        batch: Batch size. Forced to 1 when ``segment_lengths`` is given.
-        seq_len: Sequence length. Overridden by the packed total when ``segment_lengths`` is given.
-        segment_lengths: Per-segment token counts for the packed (varlen) path, or ``None`` for a
-            dense row.
+        batch: Batch size. Ignored with ``segment_lengths``.
+        seq_len: Sequence length. Ignored with ``segment_lengths``.
+        segment_lengths: The segment lengths of one row to run with ``varlen``, or ``None``.
     """
     scale = head_dim**-0.5
 
-    packing = None
+    varlen = None
     if segment_lengths is not None:
         batch = 1
         seq_len = sum(segment_lengths)
-        packing = build_packing(segment_lengths)
+        varlen = build_varlen(segment_lengths)
 
     q, k, v = build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype)
 
@@ -103,13 +98,13 @@ def assert_matches_eager(
     q_be = q.clone().requires_grad_(True)
     k_be = k.clone().requires_grad_(True)
     v_be = v.clone().requires_grad_(True)
-    out = backend(q_be, k_be, v_be, attention_mask=mask, packing=packing, is_causal=is_causal, scale=scale)
+    out = backend(q_be, k_be, v_be, attention_mask=mask, varlen=varlen, is_causal=is_causal, scale=scale)
 
     # Eager reference, run in float32 for precision.
     q_ref = q.float().requires_grad_(True)
     k_ref = k.float().requires_grad_(True)
     v_ref = v.float().requires_grad_(True)
-    ref = eager(q_ref, k_ref, v_ref, attention_mask=mask_ref, packing=packing, is_causal=is_causal, scale=scale)
+    ref = eager(q_ref, k_ref, v_ref, attention_mask=mask_ref, varlen=varlen, is_causal=is_causal, scale=scale)
 
     assert out.shape == (batch, seq_len, num_q_heads, head_dim)
     if check_contiguous:

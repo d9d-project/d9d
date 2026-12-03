@@ -100,11 +100,8 @@ class SdpaParameters:
             ``(None, None)`` disables the window and uses full attention.
         needs_attention_mask: Whether the layer passes an explicit attention mask to the backend at runtime.
             When ``True``, auto-detection excludes backends that cannot accept explicit masks.
-        needs_varlen: Whether the layer passes a ``SequencePacking`` to the backend at runtime. When ``True``,
-            auto-detection excludes backends that cannot compute variable-length (block-diagonal) attention.
     """
 
     num_sinks: int | None
     window_size: tuple[int | None, int | None] = (None, None)
     needs_attention_mask: bool = False
-    needs_varlen: bool = False

@@ -50,3 +50,32 @@ def token_pooling_mask_from_attention_mask(
             return attention_mask
         case _:
             raise ValueError(f"Unknown pooling type ({pooling_type}).")
+
+
+def token_pooling_mask_from_cu_seqlens(cu_seqlens: torch.Tensor, pooling_type: TokenPoolingType) -> torch.Tensor:
+    """Builds a binary mask of the tokens to pool for every sample of a concatenated row.
+
+    Args:
+        cu_seqlens: The start of each sample followed by the length of the row, as in ``ConcatenatedSamples``.
+            Shape: ``(num_samples + 1,)``.
+        pooling_type: The strategy for selecting tokens.
+
+    Returns:
+        A ``torch.long`` mask with 1 at the positions to pool and 0 elsewhere. Shape: ``(1, seq_len)``.
+
+    Raises:
+        ValueError: If ``pooling_type`` is not supported.
+    """
+    seq_len = int(cu_seqlens[-1])
+    match pooling_type:
+        case TokenPoolingType.first:
+            positions = cu_seqlens[:-1]
+        case TokenPoolingType.last:
+            positions = cu_seqlens[1:] - 1
+        case TokenPoolingType.all:
+            return torch.ones(1, seq_len, dtype=torch.long, device=cu_seqlens.device)
+        case _:
+            raise ValueError(f"Unknown pooling type ({pooling_type}).")
+    mask = torch.zeros(1, seq_len, dtype=torch.long, device=cu_seqlens.device)
+    mask[0, positions.long()] = 1
+    return mask

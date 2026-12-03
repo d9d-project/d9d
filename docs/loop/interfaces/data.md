@@ -96,7 +96,6 @@ You also own the seeds. Take seeds for code before sharding from `context.seed_s
 ```python
 import dataclasses
 from collections.abc import Sequence
-from typing import Any
 
 import torch
 import datasets
@@ -107,7 +106,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from d9d.data import (
     BufferSortedDataset,
-    DatasetImplementingSortKeyProtocol,
+    DatasetImplementingItemLengthProtocol,
     FixedCountMicrobatchPacker,
     MicrobatchPackStream,
     PinMemoryMicrobatchPackStream,
@@ -124,12 +123,12 @@ class ProjectBatch:
     labels: torch.Tensor
 
 
-class ProjectDataset(Dataset, DatasetImplementingSortKeyProtocol):
+class ProjectDataset(Dataset, DatasetImplementingItemLengthProtocol):
     def __init__(self, dataset: datasets.Dataset, tokenizer: Tokenizer):
         self._dataset = dataset
         self._tokenizer = tokenizer
 
-    def sort_key(self, index: int) -> Any:
+    def item_length(self, index: int) -> int:
         # Used by BufferSortedDataset to group examples of similar length together.
         return self._dataset[index]["token_counts"]
 

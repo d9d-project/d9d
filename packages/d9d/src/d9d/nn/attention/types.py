@@ -4,18 +4,17 @@ import torch
 
 
 @dataclasses.dataclass
-class SequencePacking:
-    """Block-diagonal attention segmentation for a packed sequence.
+class VarlenMetadata:
+    """The segment boundaries of a row that concatenates several sequences.
 
-    Several variable-length documents are concatenated into a single ``(1, total, ...)`` row and
-    attended block-diagonally, so a token only attends within its own segment. This descriptor
-    carries the segment boundaries that a variable-length attention implementation consumes.
+    Attention with this metadata is block-diagonal: a token attends only to tokens of its own segment. The row is
+    the only row of the batch, and the segments cover all of it: ``cu_seqlens[-1]`` must equal ``seq_len``.
 
     Attributes:
-        cu_seqlens: Cumulative segment lengths, shape ``[num_segments + 1]``, ``int32``. Starts at 0
-            and ends at ``total``; segment ``i`` spans the half-open range
-            ``[cu_seqlens[i], cu_seqlens[i + 1])``.
-        max_seqlen: The longest segment length in this row.
+        cu_seqlens: The start of each segment followed by ``seq_len``, in ``torch.int32``. Segment ``i`` spans the
+            positions ``cu_seqlens[i]`` to ``cu_seqlens[i + 1] - 1``. It is on the device of the inputs.
+            Shape: ``(num_segments + 1,)``.
+        max_seqlen: The length of the longest segment.
     """
 
     cu_seqlens: torch.Tensor

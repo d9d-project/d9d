@@ -38,7 +38,7 @@ How to configure and run jobs.
 ## 💾 Data
 Datasets and the streams of microbatches that a job consumes.
 
-*   **[Data](./data/index.md)**: Dataset wrappers for bucketing, sharding and padding, and the streams of microbatch packs.
+*   **[Data](./data/index.md)**: Dataset wrappers for bucketing, sample concatenation, sharding and padding, and the streams of microbatch packs.
 
 ## 🧠 Modeling
 Models, their building blocks and parameter-efficient fine-tuning.

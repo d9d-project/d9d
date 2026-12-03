@@ -1,6 +1,6 @@
 import pytest
 import torch
-from d9d.data import TokenPoolingType, token_pooling_mask_from_attention_mask
+from d9d.data import TokenPoolingType, token_pooling_mask_from_attention_mask, token_pooling_mask_from_cu_seqlens
 
 
 @pytest.mark.local
@@ -57,3 +57,19 @@ def test_token_pooling_invalid_type():
     mask = torch.ones((2, 2), dtype=torch.long)
     with pytest.raises(ValueError, match="Unknown pooling type"):
         token_pooling_mask_from_attention_mask(mask, "invalid_type")
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(
+    ("pooling_type", "cu_seqlens", "expected_mask"),
+    [
+        (TokenPoolingType.first, [0, 2, 3, 6], [[1, 0, 1, 1, 0, 0]]),
+        (TokenPoolingType.last, [0, 2, 3, 6], [[0, 1, 1, 0, 0, 1]]),
+        (TokenPoolingType.last, [0, 4], [[0, 0, 0, 1]]),
+        (TokenPoolingType.all, [0, 2, 3, 6], [[1, 1, 1, 1, 1, 1]]),
+    ],
+)
+def test_token_pooling_from_cu_seqlens(pooling_type, cu_seqlens, expected_mask):
+    result = token_pooling_mask_from_cu_seqlens(torch.tensor(cu_seqlens, dtype=torch.int32), pooling_type)
+
+    assert torch.equal(result, torch.tensor(expected_mask, dtype=torch.long))

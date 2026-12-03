@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ...types import SequencePacking
+from ...types import VarlenMetadata
 from ..config import EagerSdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 
@@ -29,13 +29,13 @@ class EagerSdpa(nn.Module, SdpaBackend):
         self,
         seq_len: int,
         is_causal: bool,
-        packing: SequencePacking | None,
+        varlen: VarlenMetadata | None,
         device: torch.device,
     ) -> torch.Tensor | None:
         """Builds a boolean mask of disallowed positions.
 
         The mask covers future positions when ``is_causal`` is set, positions outside the sliding window, and keys
-        in another packed segment when ``packing`` is set.
+        in another segment when ``varlen`` is set.
 
         Returns:
             A boolean mask where ``True`` marks masked-out positions, or ``None`` if no masking is requested.
@@ -44,7 +44,7 @@ class EagerSdpa(nn.Module, SdpaBackend):
         left, right = self._window_size
         has_window = left is not None or right is not None
 
-        if not is_causal and not has_window and packing is None:
+        if not is_causal and not has_window and varlen is None:
             return None
 
         positions = torch.arange(seq_len, device=device)
@@ -63,8 +63,8 @@ class EagerSdpa(nn.Module, SdpaBackend):
         if right is not None:
             mask = mask | (-diff > right)
 
-        if packing is not None:
-            boundaries = packing.cu_seqlens[1:-1].to(device)
+        if varlen is not None:
+            boundaries = varlen.cu_seqlens[1:-1]
             segment_id = torch.bucketize(positions, boundaries, right=True)
             mask = mask | (segment_id.unsqueeze(1) != segment_id.unsqueeze(0))
 
@@ -76,7 +76,7 @@ class EagerSdpa(nn.Module, SdpaBackend):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        packing: SequencePacking | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
@@ -91,7 +91,7 @@ class EagerSdpa(nn.Module, SdpaBackend):
 
         logits = torch.matmul(query, key.transpose(2, 3)) * scale
 
-        mask = self._build_mask(seq_len, is_causal, packing, query.device)
+        mask = self._build_mask(seq_len, is_causal, varlen, query.device)
         if mask is not None:
             logits = logits.masked_fill(mask[None, None, :], float("-inf"))
 

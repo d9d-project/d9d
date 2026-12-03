@@ -204,7 +204,7 @@ def test_pin_memory_stream_delegates_total_steps_and_state():
 
 
 class _SortableDataset(SimpleDataset):
-    def sort_key(self, idx):
+    def item_length(self, idx):
         return int(idx) % 7
 
 

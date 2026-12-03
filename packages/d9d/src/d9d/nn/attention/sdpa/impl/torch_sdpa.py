@@ -1,11 +1,13 @@
 import contextlib
+from typing import cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend
+from torch.nn.attention.varlen import varlen_attn
 
-from ...types import SequencePacking
+from ...types import VarlenMetadata
 from ..config import SdpaParameters, TorchSdpaBackendConfig, TorchSdpaBackendType
 from ..protocol import SdpaBackend
 
@@ -25,7 +27,11 @@ def _backend_type_to_torch(backend: TorchSdpaBackendType) -> SDPBackend:
 
 
 class TorchSdpa(nn.Module, SdpaBackend):
-    """Scaled dot-product attention that uses ``torch.nn.functional.scaled_dot_product_attention``."""
+    """Scaled dot-product attention that uses ``torch.nn.functional.scaled_dot_product_attention``.
+
+    With ``varlen``, the backend uses ``torch.nn.attention.varlen.varlen_attn`` instead, which supports only fp16 and
+    bf16 inputs and ignores ``backends`` of the config.
+    """
 
     def __init__(self, config: TorchSdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``TorchSdpa`` object.
@@ -62,12 +68,14 @@ class TorchSdpa(nn.Module, SdpaBackend):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        packing: SequencePacking | None,
+        varlen: VarlenMetadata | None,
         is_causal: bool,
         scale: float,
     ) -> torch.Tensor:
-        if packing is not None:
-            raise ValueError("PyTorch SDPA backend does not support sequence packing.")
+        if varlen is not None:
+            return self._varlen_forward(
+                query_states, key_states, value_states, attention_mask, varlen, is_causal, scale
+            )
 
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
@@ -90,3 +98,34 @@ class TorchSdpa(nn.Module, SdpaBackend):
         out = out.transpose(1, 2).contiguous()
 
         return out
+
+    @staticmethod
+    def _varlen_forward(
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        varlen: VarlenMetadata,
+        is_causal: bool,
+        scale: float,
+    ) -> torch.Tensor:
+        if attention_mask is not None:
+            raise ValueError(
+                "The PyTorch SDPA backend does not support an explicit attention mask together with varlen. "
+                "Pass attention_mask=None or use the eager backend."
+            )
+
+        # The varlen kernel takes the tokens without the batch dimension and expresses causality as a window.
+        out = varlen_attn(
+            query_states.squeeze(0),
+            key_states.squeeze(0),
+            value_states.squeeze(0),
+            cu_seq_q=varlen.cu_seqlens,
+            cu_seq_k=varlen.cu_seqlens,
+            max_q=varlen.max_seqlen,
+            max_k=varlen.max_seqlen,
+            scale=scale,
+            window_size=(-1, 0) if is_causal else (-1, -1),
+            enable_gqa=query_states.shape[2] != key_states.shape[2],
+        )
+        return cast(torch.Tensor, out).unsqueeze(0)
