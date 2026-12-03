@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 import torch
-from d9d.data import BufferSortedDataset, SampleConcatDataset, concat_collate, concat_samples
+from d9d.data import BufferSortedDataset, SampleConcatDataset, SampleRow, concat_collate
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import TensorDataset
 
@@ -33,52 +33,47 @@ class _LengthDataset(Stateful):
         self.loaded_state = state_dict
 
 
-def _row_items(row) -> list[int]:
-    return row.sample["input_ids"][row.cu_seqlens[:-1].long()].tolist()
+def _row_items(row: SampleRow) -> list[int]:
+    return [int(sample["input_ids"][0]) for sample in row.samples]
 
 
-@pytest.mark.local
-def test_concat_samples():
-    samples = [
-        {"input_ids": torch.tensor([1, 2]), "nested": (torch.tensor([[1.0], [2.0]]),)},
-        {"input_ids": torch.tensor([3, 4, 5]), "nested": (torch.tensor([[3.0], [4.0], [5.0]]),)},
-    ]
-
-    row = concat_samples(samples)
-
-    assert torch.equal(row.sample["input_ids"], torch.tensor([1, 2, 3, 4, 5]))
-    assert torch.equal(row.sample["nested"][0], torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]]))
-    assert torch.equal(row.cu_seqlens, torch.tensor([0, 2, 5], dtype=torch.int32))
-    assert row.max_seqlen == 3
-
-
-@pytest.mark.local
-@pytest.mark.parametrize(
-    ("samples", "match"),
-    [
-        ([], "at least one sample"),
-        ([{}], "at least one tensor"),
-        ([{"a": torch.zeros(2), "b": torch.zeros(3)}], "same length"),
-        ([{"a": torch.zeros(2), "label": torch.tensor(1)}], "0 dimensions"),
-        ([{"a": torch.zeros(2)}, {"b": torch.zeros(2)}], "same structure"),
-    ],
-)
-def test_concat_samples_rejects(samples, match):
-    with pytest.raises(ValueError, match=match):
-        concat_samples(samples)
+def _row(samples: list[dict[str, torch.Tensor]], lengths: list[int]) -> SampleRow:
+    cu_seqlens = torch.tensor([0, *lengths]).cumsum(0).to(torch.int32)
+    return SampleRow(samples=samples, cu_seqlens=cu_seqlens, max_seqlen=max(lengths))
 
 
 @pytest.mark.local
 def test_concat_collate():
-    row = concat_samples([{"input_ids": torch.tensor([1, 2])}, {"input_ids": torch.tensor([3])}])
+    row = _row(
+        [
+            {"input_ids": torch.tensor([1, 2]), "nested": (torch.tensor([[1.0], [2.0]]),)},
+            {"input_ids": torch.tensor([3, 4, 5]), "nested": (torch.tensor([[3.0], [4.0], [5.0]]),)},
+        ],
+        lengths=[2, 3],
+    )
 
     batch = concat_collate([row])
 
-    assert torch.equal(batch.sample["input_ids"], torch.tensor([[1, 2, 3]]))
+    assert torch.equal(batch.sample["input_ids"], torch.tensor([[1, 2, 3, 4, 5]]))
+    assert torch.equal(batch.sample["nested"][0], torch.tensor([[[1.0], [2.0], [3.0], [4.0], [5.0]]]))
     assert torch.equal(batch.cu_seqlens, row.cu_seqlens)
+    assert batch.max_seqlen == 3
 
-    with pytest.raises(ValueError, match="Set the microbatch size to 1"):
-        concat_collate([row, row])
+
+@pytest.mark.local
+@pytest.mark.parametrize(
+    ("rows", "match"),
+    [
+        ([], r"one concatenated row, but got \(0\)"),
+        ([_row([{"a": torch.zeros(2)}], [2])] * 2, r"one concatenated row, but got \(2\)"),
+        ([_row([{"a": torch.zeros(2)}, {"b": torch.zeros(2)}], [2, 2])], r"index \(1\) of the row has the structure"),
+        ([_row([{"a": torch.zeros(2), "b": torch.zeros(3)}], [2])], r"sample length \(2\).*shape \(\(3,\)\)"),
+        ([_row([{"a": torch.zeros(2), "label": torch.tensor(1)}], [2])], r"shape \(\(\)\)"),
+    ],
+)
+def test_concat_collate_rejects(rows, match):
+    with pytest.raises(ValueError, match=match):
+        concat_collate(rows)
 
 
 @pytest.mark.local
@@ -99,10 +94,11 @@ def test_sample_concat_dataset(lengths, max_length, expected_rows):
     rows = [dataset[i] for i in range(len(dataset))]
 
     assert [_row_items(row) for row in rows] == expected_rows
-    for row in rows:
-        # Positions restart at every sample of the row.
-        starts = row.cu_seqlens[:-1].long()
-        assert torch.equal(row.sample["position_ids"][starts], torch.zeros_like(starts))
+    for row, items in zip(rows, expected_rows, strict=True):
+        row_lengths = [lengths[item] for item in items]
+        assert row.cu_seqlens.diff().tolist() == row_lengths
+        assert row.cu_seqlens.dtype == torch.int32
+        assert row.max_seqlen == max(row_lengths)
 
 
 @pytest.mark.local

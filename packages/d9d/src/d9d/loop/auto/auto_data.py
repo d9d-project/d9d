@@ -46,8 +46,9 @@ class SampleMicrobatchConfig(BaseModel):
 class ConcatMicrobatchConfig(BaseModel):
     """Configuration for microbatches that are one row of concatenated samples.
 
-    The dataset must implement ``DatasetImplementingItemLengthProtocol``. The collator receives one
-    ``ConcatenatedSamples``, e.g. use ``concat_collate``. See ``SampleConcatDataset.from_item_lengths()``.
+    The dataset must implement ``DatasetImplementingItemLengthProtocol``. The collator receives a list with one
+    ``SampleRow`` and concatenates its samples, e.g. ``concat_collate``. See
+    ``SampleConcatDataset.from_item_lengths()``.
 
     Attributes:
         name: Discriminator field. Always ``"concat"``.

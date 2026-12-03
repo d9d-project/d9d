@@ -23,11 +23,9 @@ The underlying dataset must implement `DatasetImplementingItemLengthProtocol`, i
 
 Sample concatenation, also known as sequence packing, puts several samples into one row instead of padding each sample to the longest one. Attention stays within each sample: the attention layers take the boundaries of the samples and keep the samples separate. See [Variable-Length Attention](../nn/attention.md#variable-length-attention).
 
-`SampleConcatDataset.from_item_lengths()` concatenates consecutive samples of a base dataset into rows of at most `max_length`. It adds samples to a row until the next sample does not fit, so it keeps the order of the base dataset. It reads the length of every sample when it builds the dataset. To shuffle the samples or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each sample.
+`SampleConcatDataset.from_item_lengths()` groups consecutive samples of a base dataset into rows of at most `max_length`. It adds samples to a row until the next sample does not fit, so it keeps the order of the base dataset. It reads the length of every sample when it builds the dataset. To shuffle the samples or group them by length, wrap the base dataset first, e.g. in `BufferSortedDataset`. The base dataset must implement `DatasetImplementingItemLengthProtocol` with the exact length of each sample.
 
-Every tensor of a sample has the sample length as its first dimension. Store a per-sample value, e.g. a class label, as a tensor with one value per token, and read it at the pooled positions.
-
-A row is a `ConcatenatedSamples`: the concatenated sample and the boundaries of its samples (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch. Collate it with `concat_collate` and load it with a microbatch size of 1. `AutoDataProvider` does all of this with `microbatch: {name: concat, max_length: ...}`, see [Data Loading](../loop/interfaces/data.md#using-autodataprovider).
+A row is a `SampleRow`: the samples and their boundaries (`cu_seqlens` and `max_seqlen`). A row is a whole microbatch, so load it with a microbatch size of 1. The collator joins the samples of the row. `concat_collate` concatenates every tensor of the samples, so every tensor must have the sample length as its first dimension. To keep a value per sample, e.g. a class label, write a collator that stacks it. `AutoDataProvider` builds the rows and loads them with `microbatch: {name: concat, max_length: ...}`, see [Data Loading](../loop/interfaces/data.md#using-autodataprovider).
 
 The task passes the boundaries to the model in `SequenceShared.varlen`. The `position_ids` must restart at every sample, and the labels must be shifted within each sample before the concatenation. Every attention layer of the model must take `varlen`, which the Qwen3 dense and MoE models of the catalogue do.
 
@@ -102,7 +100,7 @@ sorted_ds = BufferSortedDataset(
 ```python
 import torch
 from torch.utils.data import Dataset
-from d9d.data import ConcatenatedSamples, SampleConcatDataset, concat_collate
+from d9d.data import ConcatenatedSamples, SampleConcatDataset, SampleRow, concat_collate
 from d9d.models.io import SequenceShared
 from d9d.nn.attention import VarlenMetadata
 
@@ -131,6 +129,14 @@ shared = SequenceShared(
     position_ids=batch.sample["position_ids"],
     varlen=VarlenMetadata(cu_seqlens=batch.cu_seqlens, max_seqlen=batch.max_seqlen),
 )
+
+# A collator of your own can stack a value per sample instead of concatenating it.
+def collate_with_labels(rows: list[SampleRow]) -> dict[str, torch.Tensor]:
+    (row,) = rows
+    return {
+        "input_ids": torch.cat([sample["input_ids"] for sample in row.samples])[None],
+        "labels": torch.stack([sample["label"] for sample in row.samples]),
+    }
 ```
 
 ### Sharding for Data Parallelism

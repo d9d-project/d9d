@@ -24,7 +24,7 @@ You can use the shipped `AutoDataProvider` for the common case, or write your ow
 `microbatch` selects how the loader forms a microbatch:
 
 *   **`samples`**: A microbatch holds `size` samples. `global_batch_size` counts samples.
-*   **`concat`**: A microbatch is one row of consecutive samples, at most `max_length` long. The provider concatenates the samples into rows before it shards them, so all ranks get the same rows. `global_batch_size` counts rows. The dataset must implement `DatasetImplementingItemLengthProtocol`, and the collator receives one `ConcatenatedSamples`, e.g. use `concat_collate`. See [Sample Concatenation](../../data/index.md#sample-concatenation).
+*   **`concat`**: A microbatch is one row of consecutive samples, at most `max_length` long. The provider groups consecutive samples into rows before it shards them, so all ranks build the same rows. `global_batch_size` counts rows. The dataset must implement `DatasetImplementingItemLengthProtocol`. The collator receives a list with one `SampleRow` and concatenates its samples, e.g. `concat_collate`. See [Sample Concatenation](../../data/index.md#sample-concatenation).
 
 The loader takes its own generator, seeded from `shard_seed_scope` of the context. It shuffles with this generator if `shuffle` is set, and seeds its workers from it. So all ranks of one data-parallel shard read the same samples in the same order. See [Random Numbers in the Loop](../determinism.md).
 

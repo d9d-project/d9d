@@ -10,7 +10,7 @@ from .batch_iterator import (
     num_microbatches_for_global_batch,
 )
 from .buffer_sorted import BufferSortedDataset, DatasetImplementingItemLengthProtocol
-from .concat import ConcatenatedSamples, SampleConcatDataset, concat_collate, concat_samples
+from .concat import ConcatenatedSamples, SampleConcatDataset, SampleRow, concat_collate
 from .padding import PaddingSide1D, pad_stack_1d
 from .pooling import TokenPoolingType, token_pooling_mask_from_attention_mask, token_pooling_mask_from_cu_seqlens
 from .protocol import DataLoaderProtocol, MicrobatchPackStream
@@ -32,12 +32,12 @@ __all__ = [
     "PinMemoryMicrobatchPackStream",
     "PrefetchingDevicePackStream",
     "SampleConcatDataset",
+    "SampleRow",
     "ShardIndexingMode",
     "ShardedDataset",
     "TokenPoolingType",
     "build_device_pack_stream",
     "concat_collate",
-    "concat_samples",
     "num_microbatches_for_global_batch",
     "pad_stack_1d",
     "shard_dataset_data_parallel",

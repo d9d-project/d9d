@@ -6,7 +6,7 @@ import torch
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import Dataset
 
-from d9d.pytree import TensorTree, tree_flatten, tree_leaves, tree_map_only, tree_unflatten
+from d9d.pytree import TensorTree, tree_flatten, tree_unflatten
 
 from .buffer_sorted import DatasetImplementingItemLengthProtocol
 
@@ -14,11 +14,31 @@ TSample = TypeVar("TSample", bound=TensorTree)
 
 
 @dataclasses.dataclass
-class ConcatenatedSamples(Generic[TSample]):
-    """A row that concatenates several samples, with the boundaries of the samples.
+class SampleRow(Generic[TSample]):
+    """Consecutive samples that form one concatenated row, with the boundaries of the samples.
+
+    A collator turns the row into a microbatch. ``concat_collate`` concatenates every tensor of the samples. A
+    collator of your own can also stack some tensors, e.g. one class label per sample.
 
     Attributes:
-        sample: The samples concatenated along dim 0. It has the structure of one sample.
+        samples: The samples of the row, in order.
+        cu_seqlens: The start of each sample followed by the length of the row, in ``torch.int32``.
+            Shape: ``(num_samples + 1,)``.
+        max_seqlen: The length of the longest sample.
+    """
+
+    samples: list[TSample]
+    cu_seqlens: torch.Tensor
+    max_seqlen: int
+
+
+@dataclasses.dataclass
+class ConcatenatedSamples(Generic[TSample]):
+    """A microbatch of one row that concatenates its samples, with the boundaries of the samples.
+
+    Attributes:
+        sample: The samples concatenated along their first dimension, with a batch dimension of size 1 in front. It
+            has the structure of one sample.
         cu_seqlens: The start of each sample followed by the length of the row, in ``torch.int32``.
             Shape: ``(num_samples + 1,)``.
         max_seqlen: The length of the longest sample.
@@ -29,76 +49,22 @@ class ConcatenatedSamples(Generic[TSample]):
     max_seqlen: int
 
 
-def _sample_length(sample: TensorTree) -> int:
-    leaves = cast(list[torch.Tensor], tree_leaves(sample))
-    if any(leaf.ndim == 0 for leaf in leaves):
-        raise ValueError(
-            "Every tensor of a sample must have the sample length as its first dimension, but a tensor has 0 "
-            "dimensions. Store a per-sample value, e.g. a label, as a tensor with one value per token."
-        )
-    lengths = {leaf.shape[0] for leaf in leaves}
-    if len(lengths) == 0:
-        raise ValueError("A sample must contain at least one tensor.")
-    if len(lengths) > 1:
-        raise ValueError(f"All tensors of a sample must have the same length, but the lengths are ({lengths}).")
-    return lengths.pop()
+def concat_collate(rows: Sequence[SampleRow[TSample]]) -> ConcatenatedSamples[TSample]:
+    """Collates one row into a microbatch that concatenates every tensor of its samples.
 
-
-def concat_samples(samples: Sequence[TSample]) -> ConcatenatedSamples[TSample]:
-    """Concatenates samples into one row.
-
-    Every tensor of a sample has the sample length as its first dimension. A tensor that restarts in every sample,
-    such as ``position_ids``, restarts at every sample of the row.
-
-    Args:
-        samples: The samples to concatenate. They must have the same structure.
-
-    Returns:
-        The concatenated samples and their boundaries.
-
-    Raises:
-        ValueError: If ``samples`` is empty, the samples have different structures, a sample has no tensors, or the
-            tensors of a sample have no first dimension or different lengths.
-    """
-    if len(samples) == 0:
-        raise ValueError("Pass at least one sample to concat_samples().")
-
-    lengths = [_sample_length(sample) for sample in samples]
-
-    leaves, spec = tree_flatten(samples[0])
-    all_leaves = [leaves]
-    for sample in samples[1:]:
-        sample_leaves, sample_spec = tree_flatten(sample)
-        if sample_spec != spec:
-            raise ValueError(f"All samples must have the same structure, but got ({sample_spec}) and ({spec}).")
-        all_leaves.append(sample_leaves)
-
-    concatenated = [torch.cat(leaves, dim=0) for leaves in zip(*all_leaves, strict=True)]
-
-    cu_seqlens = torch.zeros(len(samples) + 1, dtype=torch.int32)
-    cu_seqlens[1:] = torch.tensor(lengths, dtype=torch.int32).cumsum(0)
-
-    return ConcatenatedSamples(
-        sample=cast(TSample, tree_unflatten(spec, concatenated)),
-        cu_seqlens=cu_seqlens,
-        max_seqlen=max(lengths),
-    )
-
-
-def concat_collate(rows: Sequence[ConcatenatedSamples[TSample]]) -> ConcatenatedSamples[TSample]:
-    """Collates one concatenated row into a microbatch.
-
-    Use it with a microbatch size of 1: the row is the microbatch. Every tensor of the row gets a batch dimension
-    of size 1.
+    Use it with a microbatch size of 1: the row is the microbatch. Every tensor of a sample must have the sample
+    length as its first dimension. A tensor that restarts in every sample, such as ``position_ids``, restarts at
+    every sample of the row.
 
     Args:
         rows: The rows of the microbatch.
 
     Returns:
-        The row with a batch dimension.
+        The concatenated samples and their boundaries.
 
     Raises:
-        ValueError: If ``rows`` does not contain exactly one row.
+        ValueError: If ``rows`` does not contain exactly one row, the samples have different structures, or the first
+            dimension of a tensor is not the length of its sample.
     """
     if len(rows) != 1:
         raise ValueError(
@@ -106,17 +72,38 @@ def concat_collate(rows: Sequence[ConcatenatedSamples[TSample]]) -> Concatenated
         )
 
     row = rows[0]
+    lengths = row.cu_seqlens.diff().tolist()
+    _, spec = tree_flatten(row.samples[0])
+    all_leaves = []
+    for index, (sample, length) in enumerate(zip(row.samples, lengths, strict=True)):
+        leaves, sample_spec = tree_flatten(sample)
+        if sample_spec != spec:
+            raise ValueError(
+                f"The sample at index ({index}) of the row has the structure ({sample_spec}), but the first sample "
+                f"has ({spec})."
+            )
+        for leaf in cast(list[torch.Tensor], leaves):
+            if leaf.ndim == 0 or leaf.shape[0] != length:
+                raise ValueError(
+                    f"Every tensor of the sample at index ({index}) of the row must have the sample length ({length}) "
+                    f"as its first dimension, but a tensor has shape ({tuple(leaf.shape)}). To stack tensors of the "
+                    f"samples, write your own collator."
+                )
+        all_leaves.append(leaves)
+
+    concatenated = [torch.cat(leaves, dim=0).unsqueeze(0) for leaves in zip(*all_leaves, strict=True)]
     return ConcatenatedSamples(
-        sample=tree_map_only(torch.Tensor, lambda leaf: leaf.unsqueeze(0), row.sample),
+        sample=cast(TSample, tree_unflatten(spec, concatenated)),
         cu_seqlens=row.cu_seqlens,
         max_seqlen=row.max_seqlen,
     )
 
 
-class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
-    """Dataset wrapper that serves rows of concatenated samples of its base dataset.
+class SampleConcatDataset(Dataset[SampleRow[TSample]], Stateful):
+    """Dataset wrapper that serves rows of consecutive samples of its base dataset.
 
-    Build it with ``from_item_lengths()``, which groups consecutive samples into rows of at most ``max_length``.
+    Build it with ``from_item_lengths()``, which groups consecutive samples into rows of at most ``max_length``. A
+    collator concatenates the samples of a row, e.g. ``concat_collate``.
     """
 
     def __init__(self, base_dataset: DatasetImplementingItemLengthProtocol[TSample], row_starts: torch.Tensor):
@@ -177,9 +164,16 @@ class SampleConcatDataset(Dataset[ConcatenatedSamples[TSample]], Stateful):
 
         return cls(base_dataset=base_dataset, row_starts=torch.tensor(row_starts, dtype=torch.int64))
 
-    def __getitem__(self, index: int) -> ConcatenatedSamples[TSample]:
-        start, end = int(self._row_starts[index]), int(self._row_starts[index + 1])
-        return concat_samples([self._base_dataset[base_index] for base_index in range(start, end)])
+    def __getitem__(self, index: int) -> SampleRow[TSample]:
+        base_indices = range(int(self._row_starts[index]), int(self._row_starts[index + 1]))
+        lengths = [self._base_dataset.item_length(base_index) for base_index in base_indices]
+        cu_seqlens = torch.zeros(len(lengths) + 1, dtype=torch.int32)
+        cu_seqlens[1:] = torch.tensor(lengths, dtype=torch.int32).cumsum(0)
+        return SampleRow(
+            samples=[self._base_dataset[base_index] for base_index in base_indices],
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max(lengths),
+        )
 
     def __len__(self) -> int:
         return len(self._row_starts) - 1

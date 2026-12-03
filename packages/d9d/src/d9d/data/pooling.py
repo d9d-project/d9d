@@ -56,7 +56,7 @@ def token_pooling_mask_from_cu_seqlens(cu_seqlens: torch.Tensor, pooling_type: T
     """Builds a binary mask of the tokens to pool for every sample of a concatenated row.
 
     Args:
-        cu_seqlens: The start of each sample followed by the length of the row, as in ``ConcatenatedSamples``.
+        cu_seqlens: The start of each sample followed by the length of the row, as in ``SampleRow``.
             Shape: ``(num_samples + 1,)``.
         pooling_type: The strategy for selecting tokens.
 
