@@ -2,6 +2,42 @@
 
 <!-- version list -->
 
+## v0.27.0 (2026-12-03)
+
+### Bug Fixes
+
+- Bump ruff to 0.17.5 and ty to 0.0.104 and fix their new findings
+  ([#174](https://github.com/d9d-project/d9d/pull/174),
+  [`59fdffe`](https://github.com/d9d-project/d9d/commit/59fdffec2b47807a5263a1f7fafa40f8ab04ee82))
+
+- **data**: Reject empty samples and store concatenated rows as one tensor
+  ([#42](https://github.com/d9d-project/d9d/pull/42),
+  [`dcb7a60`](https://github.com/d9d-project/d9d/commit/dcb7a60eb78d102f73a5e734a8162eaa803c182a))
+
+### Documentation
+
+- Describe the batch math of concatenated microbatches
+  ([#42](https://github.com/d9d-project/d9d/pull/42),
+  [`dcb7a60`](https://github.com/d9d-project/d9d/commit/dcb7a60eb78d102f73a5e734a8162eaa803c182a))
+
+### Features
+
+- Add variable-length attention and sample concatenation
+  ([#42](https://github.com/d9d-project/d9d/pull/42),
+  [`dcb7a60`](https://github.com/d9d-project/d9d/commit/dcb7a60eb78d102f73a5e734a8162eaa803c182a))
+
+- Rework sequence packing after review ([#42](https://github.com/d9d-project/d9d/pull/42),
+  [`dcb7a60`](https://github.com/d9d-project/d9d/commit/dcb7a60eb78d102f73a5e734a8162eaa803c182a))
+
+- **loop**: Add concatenated microbatches to AutoDataProvider
+  ([#42](https://github.com/d9d-project/d9d/pull/42),
+  [`dcb7a60`](https://github.com/d9d-project/d9d/commit/dcb7a60eb78d102f73a5e734a8162eaa803c182a))
+
+- **pipelining**: Describe stage execution with resumable forwards
+  ([#150](https://github.com/d9d-project/d9d/pull/150),
+  [`0a9a7a6`](https://github.com/d9d-project/d9d/commit/0a9a7a627dc0a66ecfcd47120c8fd8bf04324a73))
+
+
 ## v0.26.0 (2026-11-11)
 
 ### Bug Fixes
