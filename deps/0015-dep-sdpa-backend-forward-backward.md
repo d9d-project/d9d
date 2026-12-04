@@ -170,7 +170,7 @@ def sdpa(
 *   **FlashAttention 2 and PyTorch**: The FA2 kernel and the aten flash kernel run a window only if `-right <= keys_behind <= left`. Otherwise they would read a negative window side as unbounded. The kernel also replaces a right side of at least `max_seqlen_k`, so a call with more queries than keys runs only if the replacement still reaches the first key of every query. No `grad_lse`.
 *   **Eager**: Every window and `grad_lse`, in any dtype on any device. It pads the segments to `max_seqlen` on the device, without a loop or a sync. The tests compare the other backends with it.
 
-The FlashAttention backends call internal functions, because only these take a merged result in the backward pass. TransformerEngine does the same for FA4. These functions can change between releases, so d9d pins the exact version of FA4.
+The FlashAttention backends call internal functions, because only these take a merged result in the backward pass. TransformerEngine does the same for FA4.
 
 `SdpaParameters` becomes `window_sizes` and `needs_lse_gradient`. A backend raises at construction if it cannot serve them at `keys_behind` 0. `build_sdpa_backend()` picks the first installed backend that serves them: FA4, FA2, PyTorch on a GPU of compute capability 8.0 or higher, eager (DEP-0008).
 
@@ -201,7 +201,7 @@ class NearFarAttention(nn.Module):
 *   **Layers**: `is_causal=True` becomes `window_size=(None, 0)`. Drop `attention_mask`, and describe padding as segments.
 *   **`SdpaParameters`**: `num_sinks` and `needs_attention_mask` are removed, and `window_size` becomes `window_sizes`, one per key block. The FA4 and eager backends lose `sinks`, which no layer of d9d sets.
 *   **PyTorch backend**: `TorchSdpaBackendConfig.backends` and `TorchSdpaBackendType` are removed, so a `D9D_BACKEND_AUTO_SDPA` value with `backends` fails validation. For `torch.float32` or GPUs below compute capability 8.0, use eager.
-*   **FA4**: The extra pins one version of `flash-attn-4`.
+*   **FA4**: The extra needs `flash-attn-4` 4.0.0b42 or newer.
 
 ## Alternatives Considered
 
