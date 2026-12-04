@@ -1,93 +1,49 @@
+import dataclasses
+
 import pytest
 import torch
-from d9d.nn.attention.sdpa.config import (
-    SdpaParameters,
-    TorchSdpaBackendConfig,
-    TorchSdpaBackendType,
-)
+from d9d.nn.attention.sdpa import SdpaParameters, TorchSdpaBackendConfig
 from d9d.nn.attention.sdpa.impl.torch_sdpa import TorchSdpa
 
-from d9d_dev.nn.attention.sdpa.helpers import DEVICE, assert_matches_eager, build_qkv
-from d9d_dev.nn.helper import build_varlen
-
-_DTYPE = torch.float32
-
-
-def _make_backend(backends=None):
-    return TorchSdpa(TorchSdpaBackendConfig(backends=backends), SdpaParameters(num_sinks=None)).to(DEVICE)
-
-
-@pytest.mark.local
-def test_rejects_sinks() -> None:
-    with pytest.raises(ValueError, match="learnable sinks"):
-        TorchSdpa(TorchSdpaBackendConfig(), SdpaParameters(num_sinks=4))
-
-
-@pytest.mark.local
-def test_rejects_window() -> None:
-    with pytest.raises(ValueError, match="sliding window"):
-        TorchSdpa(TorchSdpaBackendConfig(), SdpaParameters(num_sinks=None, window_size=(8, 0)))
-
-
-@pytest.mark.local
-@pytest.mark.parametrize(
-    ("num_q_heads", "num_kv_heads"),
-    [(8, 8), (8, 2), (8, 1)],
+from d9d_dev.nn.attention.sdpa.helpers import (
+    FEW_KEYS,
+    FLASH2_CASES,
+    RAGGED,
+    assert_matches_eager,
+    build_inputs,
+    run_sdpa,
 )
-# PyTorch SDPA forbids an explicit mask together with is_causal=True, so that
-# combination is excluded.
-@pytest.mark.parametrize(
-    ("is_causal", "use_mask"),
-    [(True, False), (False, False), (False, True)],
-)
-def test_matches_eager(num_q_heads, num_kv_heads, is_causal, use_mask) -> None:
-    assert_matches_eager(
-        _make_backend(),
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=128,
-        is_causal=is_causal,
-        dtype=_DTYPE,
-        rtol=1e-4,
-        atol=1e-4,
-        use_mask=use_mask,
-        check_contiguous=True,
+
+
+def _backend(window_size, needs_lse_gradient=False) -> TorchSdpa:
+    return TorchSdpa(
+        TorchSdpaBackendConfig(),
+        SdpaParameters(window_sizes=(window_size,), needs_lse_gradient=needs_lse_gradient),
     )
 
 
 @pytest.mark.local
-def test_rejects_varlen() -> None:
-    seq_len, num_heads, head_dim = 8, 2, 64
-    q, k, v = build_qkv(1, seq_len, num_heads, num_heads, head_dim, torch.bfloat16)
-    with pytest.raises(ValueError, match="does not support varlen"):
-        _make_backend()(q, k, v, attention_mask=None, varlen=build_varlen([seq_len]), is_causal=True, scale=1.0)
-
-
-_BACKEND_TO_ATEN_OP = {
-    TorchSdpaBackendType.MATH: "aten::_scaled_dot_product_attention_math",
-    TorchSdpaBackendType.FLASH_ATTENTION: "aten::_scaled_dot_product_flash_attention",
-    TorchSdpaBackendType.EFFICIENT_ATTENTION: "aten::_scaled_dot_product_efficient_attention",
-    TorchSdpaBackendType.CUDNN_ATTENTION: "aten::_scaled_dot_product_cudnn_attention",
-}
+@pytest.mark.parametrize("case", FLASH2_CASES)
+def test_matches_eager(case) -> None:
+    assert_matches_eager(_backend(case.window_size), case, read_lse=False)
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("backend_type", list(TorchSdpaBackendType))
-def test_backends(backend_type) -> None:
-    backend = _make_backend(backends=[backend_type])
+@pytest.mark.parametrize(("window_size", "needs_lse_gradient"), [((None, -4), False), ((None, 0), True)])
+def test_rejects_layer_it_cannot_serve(window_size, needs_lse_gradient) -> None:
+    with pytest.raises(ValueError, match="cannot serve"):
+        _backend(window_size, needs_lse_gradient)
 
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
-        assert_matches_eager(
-            backend.to(DEVICE),
-            num_q_heads=8,
-            num_kv_heads=8,
-            head_dim=128,
-            is_causal=True,
-            dtype=torch.bfloat16,
-            rtol=5e-2,
-            atol=5e-2,
-            check_contiguous=True,
-        )
 
-    op_names = {event.name for event in prof.events()}
-    assert _BACKEND_TO_ATEN_OP[backend_type] in op_names
+@pytest.mark.local
+@pytest.mark.parametrize(
+    "case",
+    [
+        dataclasses.replace(RAGGED, window_size=(3, 0), end_distance=4),
+        # The kernel would replace the right side and let early queries see later keys.
+        FEW_KEYS,
+    ],
+)
+def test_rejects_window_it_cannot_run(case) -> None:
+    with pytest.raises(ValueError, match="cannot run"):
+        run_sdpa(_backend(case.window_size), case, build_inputs(case, torch.bfloat16), read_lse=False)

@@ -1,5 +1,4 @@
 import dataclasses
-from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -47,37 +46,19 @@ class FlashAttention2SdpaBackendConfig(BaseModel):
     kind: Literal["flash_attention_2"] = "flash_attention_2"
 
 
-class TorchSdpaBackendType(StrEnum):
-    """SDPA kernels available in PyTorch.
-
-    Each member maps to the ``torch.nn.attention.SDPBackend`` member of the same name.
-
-    Attributes:
-        MATH: Reference implementation in plain PyTorch ops.
-        FLASH_ATTENTION: FlashAttention kernel.
-        EFFICIENT_ATTENTION: Memory-efficient attention kernel.
-        CUDNN_ATTENTION: cuDNN attention kernel.
-    """
-
-    MATH = "MATH"
-    FLASH_ATTENTION = "FLASH_ATTENTION"
-    EFFICIENT_ATTENTION = "EFFICIENT_ATTENTION"
-    CUDNN_ATTENTION = "CUDNN_ATTENTION"
-
-
 class TorchSdpaBackendConfig(BaseModel):
-    """Configuration for the PyTorch SDPA backend.
+    """Configuration for the PyTorch backend.
+
+    The backend runs the FlashAttention kernel built into PyTorch. It needs a GPU of compute capability 8.0 or
+    higher and ``torch.float16`` or ``torch.bfloat16`` inputs.
 
     Attributes:
         kind: Discriminator field. Always ``"torch"``.
-        backends: PyTorch SDPA kernels to enable. PyTorch picks one of the enabled kernels that supports the
-            inputs. If ``None``, PyTorch uses its default kernel selection.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["torch"] = "torch"
-    backends: list[TorchSdpaBackendType] | None = None
 
 
 AnySdpaBackendConfig = Annotated[
@@ -94,14 +75,9 @@ class SdpaParameters:
     """Structural parameters of an attention layer that an SDPA backend must support.
 
     Attributes:
-        num_sinks: Number of learnable sink scalars (one per query head).
-            ``None`` disables sinks and gives plain attention.
-        window_size: Sliding-window size for local attention as a tuple ``(left, right)``.
-            ``(None, None)`` disables the window and uses full attention.
-        needs_attention_mask: Whether the layer passes an explicit attention mask to the backend at runtime.
-            When ``True``, auto-detection excludes backends that cannot accept explicit masks.
+        window_sizes: The window of each key block of the layer, as ``(left, right)``.
+        needs_lse_gradient: Whether the layer reads the log-sum-exp, so the backward pass gets its gradient.
     """
 
-    num_sinks: int | None
-    window_size: tuple[int | None, int | None] = (None, None)
-    needs_attention_mask: bool = False
+    window_sizes: tuple[tuple[int | None, int | None], ...]
+    needs_lse_gradient: bool = False

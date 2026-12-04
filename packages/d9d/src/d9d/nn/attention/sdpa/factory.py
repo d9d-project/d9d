@@ -1,6 +1,7 @@
 import importlib.util
 import os
 
+import torch
 from pydantic import TypeAdapter
 
 from .config import (
@@ -12,8 +13,20 @@ from .config import (
     TorchSdpaBackendConfig,
 )
 from .protocol import SdpaBackend
+from .window import flash2_serves
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
+
+
+def _has_torch_flash_kernel() -> bool:
+    # The FlashAttention kernel of PyTorch runs on CUDA GPUs from compute capability 8.0.
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+
+
+def _is_installed(name: str) -> bool:
+    # find_spec() of a submodule imports its parent package and raises if the parent is not installed.
+    parent = name.split(".", maxsplit=1)[0]
+    return importlib.util.find_spec(parent) is not None and importlib.util.find_spec(name) is not None
 
 
 def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
@@ -22,18 +35,14 @@ def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
     if forced is not None:
         return TypeAdapter(AnySdpaBackendConfig).validate_json(forced)
 
-    has_sinks = params.num_sinks is not None
-    has_window = params.window_size[0] is not None or params.window_size[1] is not None
-    needs_mask = params.needs_attention_mask
-
-    if not needs_mask and importlib.util.find_spec("flash_attn.cute") is not None:
+    if _is_installed("flash_attn.cute"):
         return FlashAttention4SdpaBackendConfig()
 
-    if not needs_mask and not has_sinks and importlib.util.find_spec("flash_attn") is not None:
-        return FlashAttention2SdpaBackendConfig()
-
-    if not has_sinks and not has_window:
-        return TorchSdpaBackendConfig()
+    if flash2_serves(params.window_sizes, params.needs_lse_gradient):
+        if _is_installed("flash_attn"):
+            return FlashAttention2SdpaBackendConfig()
+        if _has_torch_flash_kernel():
+            return TorchSdpaBackendConfig()
 
     return EagerSdpaBackendConfig()
 
@@ -42,22 +51,21 @@ def build_sdpa_backend(
     params: SdpaParameters,
     backend_config: AnySdpaBackendConfig | None,
 ) -> SdpaBackend:
-    """Builds the SDPA backend module for the given configuration.
+    """Builds the SDPA backend for the given configuration.
 
     If ``backend_config`` is ``None``, the backend config is read from the ``D9D_BACKEND_AUTO_SDPA``
     environment variable (a JSON backend config). If the variable is not set, the factory picks the first
-    installed backend that supports ``params``, in this order: FlashAttention 4, FlashAttention 2, PyTorch SDPA,
-    eager.
+    installed backend that serves ``params``, in this order: FlashAttention 4, FlashAttention 2, PyTorch, eager.
 
     Args:
         params: Structural layer parameters the backend must support.
         backend_config: Explicit SDPA backend configuration, or ``None`` to auto-detect.
 
     Returns:
-        The SDPA backend module.
+        The SDPA backend.
 
     Raises:
-        ValueError: If the backend configuration type is unknown.
+        ValueError: If the backend configuration type is unknown, or the backend cannot serve ``params``.
     """
     resolved = backend_config if backend_config is not None else _auto_detect_sdpa_backend(params)
 

@@ -4,8 +4,16 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
-from .types import VarlenMetadata
+from .sdpa import (
+    AnySdpaBackendConfig,
+    SdpaBackend,
+    SdpaKeyBlock,
+    SdpaParameters,
+    SdpaQueries,
+    build_sdpa_backend,
+    sdpa,
+)
+from .types import VarlenMetadata, row_segments
 
 
 class GroupedQueryAttention(nn.Module, ModuleLateInit):
@@ -28,7 +36,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         num_key_value_heads: int,
         head_dim: int,
         qk_norm_eps: float | None,
-        is_causal: bool,
+        window_size: tuple[int | None, int | None],
         rope_style: RotaryEmbeddingStyle,
         rope_dim: int | None = None,
         enable_output_gate: bool = False,
@@ -43,7 +51,9 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             num_key_value_heads: Number of key/value heads. If less than ``num_attention_heads``, GQA/MQA is enabled.
             head_dim: Dimensionality of a single attention head.
             qk_norm_eps: Epsilon for the RMSNorm applied to Q and K. If ``None``, normalization is disabled.
-            is_causal: Whether to apply a causal mask.
+            window_size: The keys that a query sees, as ``(left, right)``: at most ``left`` positions before it
+                and at most ``right`` positions after it. ``None`` leaves a side unbounded, e.g. ``(None, 0)`` is
+                causal attention.
             rope_style: Rotary embedding layout style.
             rope_dim: Dimension of the RoPE sub-vector. If ``None``, RoPE is applied to the full ``head_dim``.
             enable_output_gate: If ``True``, enables sigmoid output gating (Qwen 3.5 style).
@@ -85,10 +95,10 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend = build_sdpa_backend(
-            params=SdpaParameters(num_sinks=None, window_size=(None, None), needs_attention_mask=False),
+            params=SdpaParameters(window_sizes=(window_size,)),
             backend_config=sdpa_backend,
         )
-        self._is_causal = is_causal
+        self._window_size = window_size
 
     def _apply_rope(
         self,
@@ -107,7 +117,6 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
     ) -> torch.Tensor:
@@ -115,10 +124,9 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
-            attention_mask: Optional attention mask passed to the SDPA backend.
             position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
                 ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
-            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
                 attention is block-diagonal over the segments.
 
         Returns:
@@ -140,17 +148,23 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         cos, sin = position_embeddings
         query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
 
-        outputs = self.kernel(
-            query_states,
-            key_states,
-            value_states,
-            attention_mask=attention_mask,
-            varlen=varlen,
-            is_causal=self._is_causal,
+        batch, seq_len = input_shape
+        segments = varlen if varlen is not None else row_segments(batch, seq_len, hidden_states.device)
+        queries = SdpaQueries(
+            query=query_states.flatten(0, 1),
+            cu_seqlens_q=segments.cu_seqlens,
+            max_seqlen_q=segments.max_seqlen,
             scale=self._scaling,
         )
-
-        outputs = outputs.reshape(*input_shape, -1)
+        keys = SdpaKeyBlock(
+            key=key_states.flatten(0, 1),
+            value=value_states.flatten(0, 1),
+            cu_seqlens_k=segments.cu_seqlens,
+            max_seqlen_k=segments.max_seqlen,
+            end_distance=0,
+            window_size=self._window_size,
+        )
+        outputs = sdpa(queries, [keys], self.kernel).out.reshape(*input_shape, -1)
 
         if self.gate_proj is not None:
             outputs = outputs * torch.sigmoid(self.gate_proj(hidden_states))

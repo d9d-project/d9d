@@ -1,43 +1,53 @@
-import itertools
+import dataclasses
 
 import pytest
 import torch
-from d9d.nn.attention.sdpa.config import EagerSdpaBackendConfig, SdpaParameters
+from d9d.nn.attention.sdpa import EagerSdpaBackendConfig, SdpaParameters
 from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
 
-from d9d_dev.nn.attention.sdpa.helpers import DEVICE, build_qkv
-from d9d_dev.nn.helper import build_varlen, forward_tolerance_for
+from d9d_dev.nn.attention.sdpa.helpers import (
+    CAUSAL,
+    FEW_KEYS,
+    RAGGED,
+    assert_results_close,
+    build_inputs,
+    dense_attention,
+    run_sdpa,
+)
+from d9d_dev.nn.helper import forward_tolerance_for
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("is_causal", [True, False])
-@pytest.mark.parametrize("window_size", [(None, None), (3, 0)])
-@pytest.mark.parametrize("segment_lengths", [[5, 3, 8], [1, 15], [16]])
-def test_varlen_matches_separate_segments(segment_lengths, window_size, is_causal) -> None:
-    num_heads, head_dim = 4, 64
-    scale = head_dim**-0.5
-    backend = EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(num_sinks=None, window_size=window_size)).to(DEVICE)
-    q, k, v = build_qkv(1, sum(segment_lengths), num_heads, num_heads, head_dim, torch.float32)
-    varlen = build_varlen(segment_lengths)
-
-    concatenated = backend(q, k, v, attention_mask=None, varlen=varlen, is_causal=is_causal, scale=scale)
-
-    bounds = varlen.cu_seqlens.tolist()
-    separate = torch.cat(
-        [
-            backend(
-                q[:, start:end],
-                k[:, start:end],
-                v[:, start:end],
-                attention_mask=None,
-                varlen=None,
-                is_causal=is_causal,
-                scale=scale,
-            )
-            for start, end in itertools.pairwise(bounds)
-        ],
-        dim=1,
-    )
+@pytest.mark.parametrize(
+    "case",
+    [
+        CAUSAL,
+        RAGGED,
+        dataclasses.replace(RAGGED, window_size=(None, None)),
+        dataclasses.replace(RAGGED, window_size=(3, 2)),
+        # Only the keys at least 4 positions back.
+        dataclasses.replace(RAGGED, window_size=(None, -4)),
+        dataclasses.replace(RAGGED, window_size=(6, -2), end_distance=3),
+        dataclasses.replace(RAGGED, end_distance=4),
+        FEW_KEYS,
+        dataclasses.replace(FEW_KEYS, window_size=(6, None)),
+    ],
+)
+@pytest.mark.parametrize("read_lse", [False, True])
+def test_matches_dense_attention(case, read_lse) -> None:
+    backend = EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=(case.window_size,)))
+    inputs = build_inputs(case, torch.float32)
 
     tolerance = forward_tolerance_for(torch.float32)
-    torch.testing.assert_close(concatenated, separate, atol=tolerance.atol, rtol=tolerance.rtol)
+    assert_results_close(
+        run_sdpa(backend, case, inputs, read_lse),
+        dense_attention(case, inputs, read_lse),
+        atol=tolerance.atol,
+        rtol=tolerance.rtol,
+    )
+
+
+@pytest.mark.local
+def test_rejects_empty_window() -> None:
+    with pytest.raises(ValueError, match="is empty"):
+        EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=((2, -3),)))

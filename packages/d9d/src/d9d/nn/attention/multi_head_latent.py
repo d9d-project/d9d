@@ -1,12 +1,19 @@
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
-from .types import VarlenMetadata
+from .sdpa import (
+    AnySdpaBackendConfig,
+    SdpaBackend,
+    SdpaKeyBlock,
+    SdpaParameters,
+    SdpaQueries,
+    build_sdpa_backend,
+    sdpa,
+)
+from .types import VarlenMetadata, row_segments
 
 
 class LowRankProjection(nn.Module):
@@ -69,7 +76,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         kv_lora_rank: int,
         q_lora_rank: int | None,
         qk_down_norm_eps: float,
-        is_causal: bool,
+        window_size: tuple[int | None, int | None],
         rope_style: RotaryEmbeddingStyle,
         sdpa_backend: AnySdpaBackendConfig | None = None,
     ):
@@ -84,13 +91,12 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             kv_lora_rank: Rank of the KV latent compression.
             q_lora_rank: Rank of the Q low-rank path. If ``None``, Q is projected directly.
             qk_down_norm_eps: Epsilon for the RMSNorm applied to the KV and Q latent representations.
-            is_causal: Whether to apply a causal mask.
+            window_size: The keys that a query sees, as ``(left, right)``: at most ``left`` positions before it
+                and at most ``right`` positions after it. ``None`` leaves a side unbounded, e.g. ``(None, 0)`` is
+                causal attention.
             rope_style: Rotary embedding layout style.
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
-
-        Raises:
-            ValueError: If ``v_head_dim`` exceeds ``qk_nope_head_dim + qk_rope_head_dim``.
         """
         super().__init__()
 
@@ -102,13 +108,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         self._kv_lora_rank = kv_lora_rank
         self._q_lora_rank = q_lora_rank
         self._scaling = self._qk_head_dim**-0.5
-        self._is_causal = is_causal
-
-        if v_head_dim > self._qk_head_dim:
-            raise ValueError(
-                f"v_head_dim ({v_head_dim}) must not exceed qk_head_dim ({self._qk_head_dim}). "
-                f"V is zero-padded to the Q and K head size, so a larger V head size is not supported."
-            )
+        self._window_size = window_size
 
         self.q_proj: LowRankProjection | nn.Linear
         if q_lora_rank is not None:
@@ -134,11 +134,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend = build_sdpa_backend(
-            SdpaParameters(
-                num_sinks=None,
-                window_size=(None, None),
-                needs_attention_mask=False,
-            ),
+            SdpaParameters(window_sizes=(window_size,)),
             backend_config=sdpa_backend,
         )
 
@@ -150,7 +146,6 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
     ) -> torch.Tensor:
@@ -158,10 +153,9 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
 
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
-            attention_mask: Optional attention mask.
             position_embeddings: Tuple ``(cos, sin)`` for the RoPE sub-vectors.
                 Each tensor shape: ``(batch, seq_len, qk_rope_head_dim)``.
-            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
+            varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
                 attention is block-diagonal over the segments.
 
         Returns:
@@ -189,24 +183,22 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         _, k_rope = self.rope(k_rope, k_rope, cos, sin)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        # Some SDPA backends (FlashAttention) require Q, K and V to share head_dim, but v_head_dim can be smaller.
-        # Zero-padding V does not change the result: softmax(QK^T) · [V|0] = [result|0].
-        pad_size = self._qk_head_dim - self._v_head_dim
-        if pad_size > 0:
-            v = F.pad(v, (0, pad_size))
-
-        out = self.kernel(
-            q,
-            k,
-            v,
-            attention_mask=attention_mask,
-            varlen=varlen,
-            is_causal=self._is_causal,
+        segments = varlen if varlen is not None else row_segments(b, s, hidden_states.device)
+        queries = SdpaQueries(
+            query=q.flatten(0, 1),
+            cu_seqlens_q=segments.cu_seqlens,
+            max_seqlen_q=segments.max_seqlen,
             scale=self._scaling,
         )
-        if pad_size > 0:
-            out = out[..., : self._v_head_dim]
-
+        keys = SdpaKeyBlock(
+            key=k.flatten(0, 1),
+            value=v.flatten(0, 1),
+            cu_seqlens_k=segments.cu_seqlens,
+            max_seqlen_k=segments.max_seqlen,
+            end_distance=0,
+            window_size=self._window_size,
+        )
+        out = sdpa(queries, [keys], self.kernel).out
         out = out.reshape(b, s, self._n_heads * self._v_head_dim)
         return self.o_proj(out)
 

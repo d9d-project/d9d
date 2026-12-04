@@ -1,119 +1,185 @@
-import torch
-from d9d.nn.attention.sdpa.config import EagerSdpaBackendConfig, SdpaParameters
-from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
-from d9d.nn.attention.sdpa.protocol import SdpaBackend
-from torch.testing import assert_close
+import dataclasses
 
-from d9d_dev.nn.helper import build_varlen
+import torch
+from d9d.nn.attention.sdpa import (
+    EagerSdpaBackendConfig,
+    SdpaBackend,
+    SdpaKeyBlock,
+    SdpaParameters,
+    SdpaQueries,
+    sdpa,
+)
+from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
 
 DEVICE = "cuda"
 
 
-def build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype):
-    """Builds deterministic ``(query, key, value)`` tensors in BSHD layout."""
-    torch.manual_seed(42)
-    q = torch.randn(batch, seq_len, num_q_heads, head_dim, device=DEVICE, dtype=dtype)
-    k = torch.randn(batch, seq_len, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
-    v = torch.randn(batch, seq_len, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
-    return q, k, v
+@dataclasses.dataclass(frozen=True)
+class SdpaCase:
+    """The shapes and the mask of one attention computation over one key block."""
+
+    lengths_q: tuple[int, ...]
+    lengths_k: tuple[int, ...]
+    window_size: tuple[int | None, int | None]
+    end_distance: int = 0
+    num_heads: int = 8
+    num_kv_heads: int = 2
+    head_dim: int = 72
+    v_head_dim: int = 40
+
+    @property
+    def cu_seqlens_q(self) -> torch.Tensor:
+        return torch.tensor([0, *self.lengths_q], device=DEVICE).cumsum(0).to(torch.int32)
+
+    @property
+    def cu_seqlens_k(self) -> torch.Tensor:
+        return torch.tensor([0, *self.lengths_k], device=DEVICE).cumsum(0).to(torch.int32)
 
 
-def assert_matches_eager(
+# Every segment has as many queries as keys, causal.
+CAUSAL = SdpaCase(lengths_q=(40, 24, 64), lengths_k=(40, 24, 64), window_size=(None, 0))
+# Fewer queries than keys, a segment without queries and a segment without keys.
+RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window_size=(None, 0))
+# More queries than keys, with the keys before the queries.
+FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window_size=(None, 0), end_distance=6)
+
+
+@dataclasses.dataclass
+class SdpaInputs:
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    sink: torch.Tensor | None
+
+    def leaves(self) -> list[torch.Tensor]:
+        return [t for t in (self.query, self.key, self.value, self.sink) if t is not None]
+
+
+@dataclasses.dataclass
+class SdpaResults:
+    out: torch.Tensor
+    lse: torch.Tensor
+    grads: list[torch.Tensor]
+
+
+def build_inputs(case: SdpaCase, dtype: torch.dtype, sink_shape: tuple[int, ...] | None = None) -> SdpaInputs:
+    """Builds leaf tensors that require gradients."""
+    total_q, total_k = sum(case.lengths_q), sum(case.lengths_k)
+    tensors = [
+        torch.randn(total_q, case.num_heads, case.head_dim, device=DEVICE),
+        torch.randn(total_k, case.num_kv_heads, case.head_dim, device=DEVICE),
+        torch.randn(total_k, case.num_kv_heads, case.v_head_dim, device=DEVICE),
+    ]
+    if sink_shape is not None:
+        tensors.append(torch.randn(sink_shape, device=DEVICE))
+    tensors = [t.to(dtype).requires_grad_() for t in tensors]
+    return SdpaInputs(*tensors[:3], sink=tensors[3] if sink_shape is not None else None)
+
+
+def to_float(inputs: SdpaInputs) -> SdpaInputs:
+    """Copies the inputs to new ``torch.float32`` leaves."""
+    leaves = [t.detach().float().requires_grad_() for t in inputs.leaves()]
+    return SdpaInputs(*leaves[:3], sink=leaves[3] if inputs.sink is not None else None)
+
+
+def key_block(case: SdpaCase, inputs: SdpaInputs, window_size: tuple[int | None, int | None]) -> SdpaKeyBlock:
+    return SdpaKeyBlock(
+        key=inputs.key,
+        value=inputs.value,
+        cu_seqlens_k=case.cu_seqlens_k,
+        max_seqlen_k=max(case.lengths_k),
+        end_distance=case.end_distance,
+        window_size=window_size,
+    )
+
+
+def run_sdpa(
     backend: SdpaBackend,
-    *,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    is_causal: bool,
-    dtype: torch.dtype,
-    rtol: float,
-    atol: float,
-    num_sinks: int | None = None,
-    window_size: tuple[int | None, int | None] = (None, None),
-    use_mask: bool = False,
-    check_contiguous: bool = False,
-    batch: int = 2,
-    seq_len: int = 128,
-    segment_lengths: list[int] | None = None,
-) -> None:
-    """Asserts a backend matches the eager reference in forward and backward.
+    case: SdpaCase,
+    inputs: SdpaInputs,
+    read_lse: bool,
+    window_sizes: tuple[tuple[int | None, int | None], ...] | None = None,
+) -> SdpaResults:
+    """Runs ``sdpa()`` with one key block per window and backpropagates a fixed random gradient."""
+    queries = SdpaQueries(
+        query=inputs.query,
+        cu_seqlens_q=case.cu_seqlens_q,
+        max_seqlen_q=max(case.lengths_q),
+        scale=case.head_dim**-0.5,
+    )
+    blocks = [key_block(case, inputs, window) for window in window_sizes or (case.window_size,)]
+    result = sdpa(queries, blocks, backend, sink=inputs.sink)
+    return _backpropagate(result.out, result.lse, inputs, read_lse)
 
-    Builds matching inputs for ``backend`` (run in ``dtype``) and an `EagerSdpa`
-    reference (run in float32), then compares the forward output and the
-    gradients of query, key, value, and the learnable sink (when present).
 
-    Args:
-        backend: The backend under test. Must already be on ``DEVICE`` with the
-            structural parameters (sinks/window) matching the keyword arguments.
-        num_q_heads: Number of query heads.
-        num_kv_heads: Number of key/value heads.
-        head_dim: Per-head dimension.
-        is_causal: Whether to apply causal masking.
-        dtype: Dtype the backend under test runs in.
-        rtol: Relative tolerance for all comparisons.
-        atol: Absolute tolerance for all comparisons.
-        num_sinks: Number of learnable sinks, or ``None`` to disable.
-        window_size: Sliding-window size as ``(left, right)``.
-        use_mask: If True, feed a random additive attention mask to both backends.
-        check_contiguous: If True, assert the backend output is contiguous.
-        batch: Batch size. Ignored with ``segment_lengths``.
-        seq_len: Sequence length. Ignored with ``segment_lengths``.
-        segment_lengths: The segment lengths of one row to run with ``varlen``, or ``None``.
-    """
-    scale = head_dim**-0.5
+def dense_attention(case: SdpaCase, inputs: SdpaInputs, read_lse: bool) -> SdpaResults:
+    """Computes attention over a full mask of all queries and keys with PyTorch autograd."""
+    total_q, total_k = inputs.query.shape[0], inputs.key.shape[0]
+    groups = case.num_heads // case.num_kv_heads
 
-    varlen = None
-    if segment_lengths is not None:
-        batch = 1
-        seq_len = sum(segment_lengths)
-        varlen = build_varlen(segment_lengths)
+    def positions(cu_seqlens: torch.Tensor, total: int) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = torch.arange(total, device=DEVICE)
+        segment = torch.bucketize(tokens, cu_seqlens[1:], right=True)
+        return segment, tokens - cu_seqlens[1:][segment] + 1
 
-    q, k, v = build_qkv(batch, seq_len, num_q_heads, num_kv_heads, head_dim, dtype)
+    segment_q, position_q = positions(case.cu_seqlens_q, total_q)
+    segment_k, position_k = positions(case.cu_seqlens_k, total_k)
+    distance = (position_q + case.end_distance)[:, None] - position_k[None, :]
+    visible = segment_q[:, None] == segment_k[None, :]
+    left, right = case.window_size
+    if left is not None:
+        visible &= distance <= left
+    if right is not None:
+        visible &= distance >= -right
 
-    eager = EagerSdpa(
-        EagerSdpaBackendConfig(),
-        SdpaParameters(num_sinks=num_sinks, window_size=window_size),
-    ).to(DEVICE)
+    key = inputs.key.float().repeat_interleave(groups, dim=1)
+    value = inputs.value.float().repeat_interleave(groups, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", inputs.query.float(), key) * case.head_dim**-0.5
+    scores = scores.masked_fill(~visible, float("-inf"))
+    if inputs.sink is not None:
+        scores = torch.cat([scores, inputs.sink.float().expand(case.num_heads, total_q)[..., None]], dim=-1)
+        value = torch.cat([value, value.new_zeros(1, *value.shape[1:])])
+    lse = torch.logsumexp(scores, dim=-1)
+    probs = torch.softmax(scores, dim=-1).nan_to_num(0.0)
+    out = torch.einsum("hqk,khd->qhd", probs, value)
+    return _backpropagate(out, lse, inputs, read_lse)
 
-    if num_sinks is not None:
-        torch.manual_seed(99)
-        sink_init = torch.randn(num_sinks, device=DEVICE, dtype=dtype)
-        with torch.no_grad():
-            backend.sinks.copy_(sink_init)
-            eager.sinks.copy_(sink_init.float())
 
-    mask = None
-    mask_ref = None
-    if use_mask:
-        torch.manual_seed(7)
-        mask = torch.randn(batch, num_q_heads, seq_len, seq_len, device=DEVICE, dtype=dtype)
-        mask_ref = mask.float()
+def _backpropagate(out: torch.Tensor, lse: torch.Tensor, inputs: SdpaInputs, read_lse: bool) -> SdpaResults:
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    grad_out = torch.randn(out.shape, device=DEVICE, generator=generator)
+    loss = (out.float() * grad_out).sum()
+    if read_lse:
+        grad_lse = torch.randn(lse.shape, device=DEVICE, generator=generator)
+        # A query that sees nothing has lse = -inf. Leave it out of the loss.
+        loss = loss + (torch.where(lse.isfinite(), lse, 0.0) * grad_lse).sum()
+    grads = torch.autograd.grad(loss, inputs.leaves())
+    return SdpaResults(out=out.detach(), lse=lse.detach(), grads=list(grads))
 
-    # Backend under test, run in its native dtype.
-    q_be = q.clone().requires_grad_(True)
-    k_be = k.clone().requires_grad_(True)
-    v_be = v.clone().requires_grad_(True)
-    out = backend(q_be, k_be, v_be, attention_mask=mask, varlen=varlen, is_causal=is_causal, scale=scale)
 
-    # Eager reference, run in float32 for precision.
-    q_ref = q.float().requires_grad_(True)
-    k_ref = k.float().requires_grad_(True)
-    v_ref = v.float().requires_grad_(True)
-    ref = eager(q_ref, k_ref, v_ref, attention_mask=mask_ref, varlen=varlen, is_causal=is_causal, scale=scale)
+def assert_results_close(actual: SdpaResults, expected: SdpaResults, atol: float, rtol: float) -> None:
+    torch.testing.assert_close(actual.out.float(), expected.out.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(actual.lse, expected.lse, atol=atol, rtol=rtol)
+    for grad, expected_grad in zip(actual.grads, expected.grads, strict=True):
+        torch.testing.assert_close(grad.float(), expected_grad.float(), atol=atol, rtol=rtol)
 
-    assert out.shape == (batch, seq_len, num_q_heads, head_dim)
-    if check_contiguous:
-        assert out.is_contiguous()
-    assert_close(out.float(), ref, rtol=rtol, atol=atol)
 
-    grad_output = torch.randn_like(ref)
-    out.backward(grad_output.to(dtype))
-    ref.backward(grad_output)
+# Cases that a FlashAttention 2 kernel runs: -right <= end_distance <= left.
+FLASH2_CASES = [
+    CAUSAL,
+    RAGGED,
+    dataclasses.replace(CAUSAL, window_size=(None, None)),
+    dataclasses.replace(CAUSAL, window_size=(15, 0)),
+    dataclasses.replace(RAGGED, window_size=(8, 3)),
+    dataclasses.replace(RAGGED, end_distance=4),
+    dataclasses.replace(RAGGED, window_size=(10, 0), end_distance=3),
+]
 
-    assert_close(q_be.grad.float(), q_ref.grad, rtol=rtol, atol=atol)
-    assert_close(k_be.grad.float(), k_ref.grad, rtol=rtol, atol=atol)
-    assert_close(v_be.grad.float(), v_ref.grad, rtol=rtol, atol=atol)
 
-    if num_sinks is not None:
-        assert backend.sinks.grad is not None
-        assert_close(backend.sinks.grad.float(), eager.sinks.grad, rtol=rtol, atol=atol)
+def assert_matches_eager(backend: SdpaBackend, case: SdpaCase, read_lse: bool) -> None:
+    """Asserts that a backend in ``torch.bfloat16`` matches the eager backend in ``torch.float32``."""
+    eager = EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=(case.window_size,)))
+    inputs = build_inputs(case, torch.bfloat16)
+    actual = run_sdpa(backend, case, inputs, read_lse)
+    expected = run_sdpa(eager, case, to_float(inputs), read_lse)
+    assert_results_close(actual, expected, atol=5e-2, rtol=5e-2)

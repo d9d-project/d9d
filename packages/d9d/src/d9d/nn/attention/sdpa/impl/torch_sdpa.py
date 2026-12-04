@@ -1,31 +1,33 @@
-import contextlib
-
 import torch
-import torch.nn.functional as F
-from torch import nn
-from torch.nn.attention import SDPBackend
 
-from ...types import VarlenMetadata
-from ..config import SdpaParameters, TorchSdpaBackendConfig, TorchSdpaBackendType
+from ..config import SdpaParameters, TorchSdpaBackendConfig
 from ..protocol import SdpaBackend
+from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from .kernel_inputs import (
+    check_flash2_params,
+    flash2_args_for,
+    kernel_head_dim,
+    lse_from_flash2,
+    lse_to_flash2,
+    pad_head_dim,
+    reject_extra_inputs,
+    reject_lse_gradient,
+    unpad_head_dim,
+)
+
+_NAME = "PyTorch"
+# The kernel needs a head dimension that is a multiple of 8.
+_HEAD_DIM_MULTIPLE = 8
 
 
-def _backend_type_to_torch(backend: TorchSdpaBackendType) -> SDPBackend:
-    match backend:
-        case TorchSdpaBackendType.MATH:
-            return SDPBackend.MATH
-        case TorchSdpaBackendType.FLASH_ATTENTION:
-            return SDPBackend.FLASH_ATTENTION
-        case TorchSdpaBackendType.EFFICIENT_ATTENTION:
-            return SDPBackend.EFFICIENT_ATTENTION
-        case TorchSdpaBackendType.CUDNN_ATTENTION:
-            return SDPBackend.CUDNN_ATTENTION
-        case _:
-            raise ValueError(f"Unknown torch SDPA backend type ({backend}).")
+class TorchSdpa(SdpaBackend):
+    """Scaled dot-product attention that uses the FlashAttention 2 kernel built into PyTorch.
 
-
-class TorchSdpa(nn.Module, SdpaBackend):
-    """Scaled dot-product attention that uses ``torch.nn.functional.scaled_dot_product_attention``."""
+    The backend calls the aten operators directly, because ``torch.nn.attention.varlen_attn()`` takes no merged
+    output in its backward pass. The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or
+    ``torch.bfloat16`` inputs. It runs a window only if ``-right <= end_distance <= left`` and takes no gradient of
+    the log-sum-exp.
+    """
 
     def __init__(self, config: TorchSdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``TorchSdpa`` object.
@@ -35,61 +37,77 @@ class TorchSdpa(nn.Module, SdpaBackend):
             params: Structural layer parameters.
 
         Raises:
-            ValueError: If ``params`` enables learnable sinks or a sliding window.
+            ValueError: If the backend cannot serve ``params`` at ``end_distance`` 0.
         """
-        super().__init__()
+        check_flash2_params(params, _NAME)
 
-        if params.num_sinks is not None:
+    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
+        reject_extra_inputs(queries, _NAME)
+        if queries.query.dtype not in {torch.float16, torch.bfloat16}:
             raise ValueError(
-                f"The PyTorch SDPA backend does not support learnable sinks, but num_sinks ({params.num_sinks}) "
-                f"is set. Use the FlashAttention 4 or eager backend."
+                f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
+                f"{queries.query.dtype}. Use the eager backend."
             )
+        args = flash2_args_for(queries, keys, _NAME)
+        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
-        if params.window_size != (None, None):
-            raise ValueError(
-                f"The PyTorch SDPA backend does not support sliding window attention, but window_size "
-                f"({params.window_size}) is set. Use the FlashAttention 4, FlashAttention 2 or eager backend."
-            )
+        # ruff: ignore[private-member-access] - varlen_attn() takes no merged output in its backward pass
+        out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
+            pad_head_dim(queries.query, head_dim),
+            pad_head_dim(keys.key, head_dim),
+            pad_head_dim(keys.value, head_dim),
+            queries.cu_seqlens_q,
+            keys.cu_seqlens_k,
+            queries.max_seqlen_q,
+            keys.max_seqlen_k,
+            dropout_p=0.0,
+            is_causal=args.causal,
+            return_debug_mask=False,
+            scale=queries.scale,
+            window_size_left=args.left,
+            window_size_right=args.right,
+        )
+        return SdpaOutput(out=unpad_head_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
 
-        if config.backends is not None:
-            self._backends = [_backend_type_to_torch(backend) for backend in config.backends]
-        else:
-            self._backends = None
-
-    def forward(
+    def backward(
         self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
-        value_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        varlen: VarlenMetadata | None,
-        is_causal: bool,
-        scale: float,
-    ) -> torch.Tensor:
-        if varlen is not None:
-            raise ValueError(
-                "The PyTorch SDPA backend does not support varlen. "
-                "Use the FlashAttention 4, FlashAttention 2 or eager backend."
-            )
+        queries: SdpaQueries,
+        keys: SdpaKeyBlock,
+        merged: SdpaOutput,
+        grad_out: torch.Tensor,
+        grad_lse: torch.Tensor | None,
+    ) -> SdpaGradients:
+        reject_extra_inputs(queries, _NAME)
+        reject_lse_gradient(grad_lse, _NAME)
+        args = flash2_args_for(queries, keys, _NAME)
+        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        ctx = torch.nn.attention.sdpa_kernel(self._backends) if self._backends is not None else contextlib.nullcontext()
-        is_gqa = query_states.shape[1] != key_states.shape[1]
-
-        with ctx:
-            out = F.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                is_causal=is_causal,
-                scale=scale,
-                enable_gqa=is_gqa,
-                attn_mask=attention_mask,
-            )
-
-        out = out.transpose(1, 2).contiguous()
-
-        return out
+        dtype = queries.query.dtype
+        # Without dropout the kernel reads no random state, so the state is zeros, as in varlen_attn().
+        rng_state = torch.zeros(2, dtype=torch.uint64, device=queries.query.device)
+        unused = torch.empty(0, device=queries.query.device)
+        # ruff: ignore[private-member-access] - varlen_attn() takes no merged output in its backward pass
+        grad_query, grad_key, grad_value = torch.ops.aten._flash_attention_backward(
+            pad_head_dim(grad_out.to(dtype), head_dim),
+            pad_head_dim(queries.query, head_dim),
+            pad_head_dim(keys.key, head_dim),
+            pad_head_dim(keys.value, head_dim),
+            pad_head_dim(merged.out.to(dtype), head_dim),
+            lse_to_flash2(merged.lse),
+            queries.cu_seqlens_q,
+            keys.cu_seqlens_k,
+            queries.max_seqlen_q,
+            keys.max_seqlen_k,
+            dropout_p=0.0,
+            is_causal=args.causal,
+            rng_state=rng_state,
+            unused=unused,
+            scale=queries.scale,
+            window_size_left=args.left,
+            window_size_right=args.right,
+        )
+        return SdpaGradients(
+            query=grad_query[..., : queries.query.shape[-1]],
+            key=grad_key[..., : keys.key.shape[-1]],
+            value=grad_value[..., : keys.value.shape[-1]],
+        )

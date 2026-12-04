@@ -10,14 +10,18 @@ from d9d.nn.attention.sdpa import (
 from d9d.nn.attention.sdpa import factory as factory_mod
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
+_CAUSAL = SdpaParameters(window_sizes=((None, 0),))
 
 
 def _patch_specs(monkeypatch: pytest.MonkeyPatch, available: set[str]) -> None:
-    monkeypatch.setattr(
-        factory_mod.importlib.util,
-        "find_spec",
-        lambda name: object() if name in available else None,
-    )
+    def find_spec(name: str) -> object | None:
+        # Like the real find_spec(), a submodule of a missing package raises.
+        parent = name.split(".", maxsplit=1)[0]
+        if parent != name and parent not in available:
+            raise ModuleNotFoundError(name)
+        return object() if name in available else None
+
+    monkeypatch.setattr(factory_mod.importlib.util, "find_spec", find_spec)
 
 
 def _eager_cls() -> type:
@@ -57,8 +61,9 @@ def _flash4_cls() -> type:
     ],
 )
 def test_explicit_dispatch(config, expected_cls) -> None:
-    backend = build_sdpa_backend(SdpaParameters(num_sinks=None), config)
-    assert isinstance(backend, expected_cls())
+    expected = expected_cls()
+    backend = build_sdpa_backend(_CAUSAL, config)
+    assert isinstance(backend, expected)
 
 
 @pytest.mark.local
@@ -67,42 +72,36 @@ def test_explicit_dispatch(config, expected_cls) -> None:
     [
         ('{"kind": "eager"}', _eager_cls),
         ('{"kind": "torch"}', _torch_cls),
-        ('{"kind": "torch", "backends": ["MATH"]}', _torch_cls),
         ('{"kind": "flash_attention_2"}', _flash2_cls),
         ('{"kind": "flash_attention_4"}', _flash4_cls),
     ],
 )
 def test_env_var_override(monkeypatch: pytest.MonkeyPatch, payload: str, expected_cls) -> None:
     # With no explicit config, auto-detection reads the env var and builds it.
+    expected = expected_cls()
     monkeypatch.setenv(_ENV_VAR, payload)
-    backend = build_sdpa_backend(SdpaParameters(num_sinks=None), backend_config=None)
-    assert isinstance(backend, expected_cls())
+    backend = build_sdpa_backend(_CAUSAL, backend_config=None)
+    assert isinstance(backend, expected)
 
 
 @pytest.mark.local
 @pytest.mark.parametrize(
-    ("available", "num_sinks", "window_size", "needs_attention_mask", "expected_cls"),
+    ("available", "window_sizes", "needs_lse_gradient", "expected_cls"),
     [
         # Flash 4 wins whenever its kernel is present.
-        ({"flash_attn", "flash_attn.cute"}, 4, (8, 0), False, _flash4_cls),
-        # Flash 2 handles windows but not sinks.
-        ({"flash_attn"}, None, (8, 0), False, _flash2_cls),
-        # Plain torch when nothing special is requested and no flash is present.
-        (set(), None, (None, None), False, _torch_cls),
-        # Eager fallback: sinks requested but only flash 2 (no sink support) is present.
-        ({"flash_attn"}, 4, (None, None), False, _eager_cls),
-        # Eager fallback: window requested with no flash kernel at all.
-        (set(), None, (8, 0), False, _eager_cls),
-        # Explicit masks disqualify Flash 4/2 even when their kernels exist: torch wins.
-        ({"flash_attn", "flash_attn.cute"}, None, (None, None), True, _torch_cls),
-        # Explicit masks + sinks: only eager can satisfy both.
-        ({"flash_attn", "flash_attn.cute"}, 4, (None, None), True, _eager_cls),
-        # Explicit masks + window: torch cannot do windows, so eager is the fallback.
-        ({"flash_attn", "flash_attn.cute"}, None, (8, 0), True, _eager_cls),
+        ({"flash_attn", "flash_attn.cute"}, ((None, -4),), True, _flash4_cls),
+        # Flash 2 serves windows that do not skip keys next to the diagonal.
+        ({"flash_attn"}, ((8, 0), (None, None)), False, _flash2_cls),
+        # The PyTorch kernel when no flash package is present.
+        (set(), ((8, 0),), False, _torch_cls),
+        # Eager when a window skips keys next to the diagonal and only FA2 kernels are present.
+        ({"flash_attn"}, ((3, 0), (None, -4)), False, _eager_cls),
+        # Eager when the layer reads the log-sum-exp and only FA2 kernels are present.
+        ({"flash_attn"}, ((None, 0),), True, _eager_cls),
     ],
 )
 def test_auto_detect_priority(
-    monkeypatch: pytest.MonkeyPatch, available, num_sinks, window_size, needs_attention_mask, expected_cls
+    monkeypatch: pytest.MonkeyPatch, available, window_sizes, needs_lse_gradient, expected_cls
 ) -> None:
     # Auto-detection only probes flash module availability, which we fake here;
     # the chosen backend is then built through the public factory.
@@ -110,11 +109,7 @@ def test_auto_detect_priority(
     expected = expected_cls()
     _patch_specs(monkeypatch, available)
     backend = build_sdpa_backend(
-        SdpaParameters(
-            num_sinks=num_sinks,
-            window_size=window_size,
-            needs_attention_mask=needs_attention_mask,
-        ),
+        SdpaParameters(window_sizes=window_sizes, needs_lse_gradient=needs_lse_gradient),
         backend_config=None,
     )
     assert isinstance(backend, expected)

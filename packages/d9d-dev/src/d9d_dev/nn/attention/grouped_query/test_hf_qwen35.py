@@ -86,7 +86,7 @@ def build_d9d(dtype: torch.dtype):
                 num_key_value_heads=4,
                 qk_norm_eps=1e-6,
                 head_dim=HEAD_DIM,
-                is_causal=True,
+                window_size=(None, 0),
                 rope_style=RotaryEmbeddingStyle.HALF,
                 rope_dim=ROPE_DIM,
                 enable_output_gate=True,
@@ -143,7 +143,6 @@ def test_consistent_to_hf(dtype):
 
     hidden_states_d9d = module_d9d(
         inputs_d9d.hidden_states + inputs_d9d.pre,
-        attention_mask=None,
         position_embeddings=inputs_d9d.rope,
         varlen=None,
     )

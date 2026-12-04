@@ -60,7 +60,7 @@ backend-sdpa-flash-attention-2 = [
     "flash-attn>=2.0.0",  # SDPA Backend, https://github.com/Dao-AILab/flash-attention
 ]
 backend-sdpa-flash-attention-4 = [
-    "flash-attn-4>=4.0.0b32",  # SDPA Backend, https://github.com/Dao-AILab/flash-attention
+    "flash-attn-4==4.0.0b42",  # SDPA Backend, pinned because d9d calls its internal functions, https://github.com/Dao-AILab/flash-attention
 ]
 backend-grouped-mm-quack = [
     "quack-kernels>=0.6.5",  # Grouped GEMM Backend, https://github.com/Dao-AILab/quack

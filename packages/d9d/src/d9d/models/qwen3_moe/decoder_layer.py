@@ -29,7 +29,7 @@ class Qwen3MoELayer(nn.Module, ModuleLateInit):
             hidden_size=params.hidden_size,
             num_attention_heads=params.num_attention_heads,
             num_key_value_heads=params.num_key_value_heads,
-            is_causal=True,
+            window_size=(None, 0),
             qk_norm_eps=params.rms_norm_eps,
             head_dim=params.head_dim,
             rope_style=RotaryEmbeddingStyle.HALF,
@@ -69,7 +69,6 @@ class Qwen3MoELayer(nn.Module, ModuleLateInit):
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
-            attention_mask=None,
             varlen=varlen,
         )
         hidden_states = residual + hidden_states

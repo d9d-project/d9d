@@ -6,6 +6,19 @@ The `d9d.nn.attention` package provides softmax and linear attention layers. Sof
 
 ## Softmax Attention
 
+### Windows
+
+A softmax attention layer takes a `window_size=(left, right)`, as in FlashAttention and Hugging Face. A query sees the keys of its segment at most `left` positions before it and at most `right` positions after it. `None` leaves a side unbounded, and a negative `right` makes the query skip its last `-right` keys.
+
+| Attention                       | `window_size`  |
+|:--------------------------------|:---------------|
+| Causal                          | `(None, 0)`    |
+| Bidirectional                   | `(None, None)` |
+| Causal window of 1024 keys      | `(1023, 0)`    |
+| All but the last 1024 keys      | `(None, -1024)` |
+
+A window must not be empty, so `-right` must not exceed `left`.
+
 ### Grouped-Query Attention
 
 `GroupedQueryAttention` implements [Grouped-Query Attention](https://arxiv.org/abs/2305.13245). If `num_key_value_heads` equals `num_attention_heads`, it works as Multi-Head Attention. If `num_key_value_heads` is 1, it works as Multi-Query Attention.
@@ -21,20 +34,23 @@ The `d9d.nn.attention` package provides softmax and linear attention layers. Sof
 
 *   Uses a pluggable [SDPA backend](#scaled-dot-product-attention-backends).
 *   Uses [rotary position embedding](./positional.md).
-*   `v_head_dim` must not exceed `qk_nope_head_dim + qk_rope_head_dim`.
 
 ### Scaled Dot-Product Attention Backends
 
-Attention layers pass the scaled dot-product computation to a backend. The available backends are:
+Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one block of keys with one window and returns the output and the log-sum-exp. The available backends are:
 
-| `kind`                | Library                                                          | Sliding window | Learnable sinks | Explicit mask | Variable length    | Extra                                 |
-|:----------------------|:-----------------------------------------------------------------|:---------------|:----------------|:--------------|:-------------------|:--------------------------------------|
-| `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | Yes            | Yes             | No            | Yes                | `d9d[backend-sdpa-flash-attention-4]` |
-| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | Yes            | No              | No            | Yes                | `d9d[backend-sdpa-flash-attention-2]` |
-| `"torch"`             | PyTorch `scaled_dot_product_attention`                           | No             | No              | Yes           | No                 | -                                     |
-| `"eager"`             | Plain PyTorch ops                                                | Yes            | Yes             | Yes           | Yes                | -                                     |
+| `kind`                | Library                                                          | Windows                         | Gradient of the log-sum-exp | Extra                                 |
+|:----------------------|:-----------------------------------------------------------------|:--------------------------------|:----------------------------|:--------------------------------------|
+| `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | All                             | Yes                         | `d9d[backend-sdpa-flash-attention-4]` |
+| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | `-right <= end_distance <= left` | No                          | `d9d[backend-sdpa-flash-attention-2]` |
+| `"torch"`             | The FlashAttention 2 kernel built into PyTorch                   | `-right <= end_distance <= left` | No                          | -                                     |
+| `"eager"`             | Plain PyTorch ops                                                | All                             | Yes                         | -                                     |
 
-The `"torch"` backend can restrict PyTorch to specific kernels (`MATH`, `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, `CUDNN_ATTENTION`). The `"eager"` backend has no extra dependencies. Use it as a fallback and as a correctness reference for the other backends.
+`end_distance` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the FlashAttention 2 kernels run every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The FlashAttention 2 kernels raise if they cannot run it.
+
+The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and pads the segments to the longest one, so use it as a fallback and as a correctness reference for the other backends.
+
+The FlashAttention backends call internal functions of FlashAttention, because only they take a merged result in the backward pass. These functions can change between releases, so `d9d[backend-sdpa-flash-attention-4]` pins one version of `flash-attn-4`.
 
 ### Backend Selection
 
@@ -42,17 +58,26 @@ A layer picks its backend in this order:
 
 1.  The `sdpa_backend` configuration passed to the layer.
 2.  The `D9D_BACKEND_AUTO_SDPA` environment variable.
-3.  Auto-detection: the first installed backend that supports the layer, in the order of the table above.
+3.  Auto-detection: the first installed backend that serves the windows of the layer, in the order of the table above.
 
 `D9D_BACKEND_AUTO_SDPA` holds a backend configuration as JSON, keyed by the `kind` field:
 
 ```bash
 # Force the eager backend.
 export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
-
-# Force the PyTorch backend and restrict it to the FlashAttention kernel.
-export D9D_BACKEND_AUTO_SDPA='{"kind": "torch", "backends": ["FLASH_ATTENTION"]}'
 ```
+
+### Key Blocks and Sinks
+
+`sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `end_distance`: the position of the last query minus the position of the last key. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance, and context parallelism can merge the keys of other ranks.
+
+`sdpa()` merges the blocks with their log-sum-exp and saves only the merged result for the backward pass. No query may see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
+
+The sink is a key with a zero value and a scaled score that you pass, so the layer holds it. Pass a tensor of shape `(num_heads, 1)` for a sink per head, or `(num_heads, total_q)` for a sink per query.
+
+`merge_sdpa_outputs()` and `sdpa_sink_gradient()` are the merge and the sink gradient without autograd, for schedules that call `SdpaBackend.forward()` and `SdpaBackend.backward()` themselves.
+
+A kernel of your own can take extra inputs, e.g. a learned bias per query and head. Pass them in `SdpaQueries.query_inputs` and `SdpaQueries.common_inputs`, and implement `SdpaBackend` with your kernel. The built-in backends raise if they get any.
 
 ## Linear Attention
 
@@ -66,9 +91,13 @@ It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-l
 
 A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every segment.
 
-The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU. Only the eager backend takes an explicit attention mask together with `varlen`.
+The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU.
+
+Softmax attention layers take no attention mask. Without `varlen`, every row is one segment. Right padding with causal attention needs no mask, because no real token sees the padding after it.
 
 ## Usage
+
+### Attention Layer
 
 `GroupedQueryAttention` takes RoPE embeddings from a `RotaryEmbeddingProvider`. Modules use late initialization, so call `reset_parameters()` before use.
 
@@ -84,23 +113,54 @@ rope = RotaryEmbeddingProvider(
     head_dim=128,
     max_position_ids=4096,
     style=RotaryEmbeddingStyle.HALF,
-).cuda()
+).cuda().bfloat16()
 attention = GroupedQueryAttention(
     hidden_size=2048,
     num_attention_heads=32,
     num_key_value_heads=4,
     head_dim=128,
     qk_norm_eps=1e-6,
-    is_causal=True,
+    window_size=(None, 0),
     rope_style=RotaryEmbeddingStyle.HALF,
     sdpa_backend=TorchSdpaBackendConfig(),  # Omit to auto-detect
-).cuda()
+).cuda().bfloat16()
 rope.reset_parameters()
 attention.reset_parameters()
 
-hidden_states = torch.randn(2, 16, 2048, device="cuda")
+hidden_states = torch.randn(2, 16, 2048, device="cuda", dtype=torch.bfloat16)
 position_ids = torch.arange(16, device="cuda").expand(2, -1)
-output = attention(hidden_states, attention_mask=None, position_embeddings=rope(position_ids), varlen=None)
+output = attention(hidden_states, position_embeddings=rope(position_ids), varlen=None)
+```
+
+### Near and Far Keys with a Sink
+
+This layer computes causal attention as two key blocks: the last 1024 keys and all keys before them. It adds a sink per query.
+
+```python
+import torch
+from torch import nn
+
+from d9d.nn.attention import VarlenMetadata
+from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaParameters, SdpaQueries, build_sdpa_backend, sdpa
+
+_WINDOWS = ((1023, 0), (None, -1024))
+
+
+class NearFarAttention(nn.Module):
+    def __init__(self, hidden_size: int, num_heads: int, head_dim: int):
+        super().__init__()
+        self.sink_proj = nn.Linear(hidden_size, num_heads)
+        self.kernel = build_sdpa_backend(SdpaParameters(window_sizes=_WINDOWS), backend_config=None)
+        self._scale = head_dim**-0.5
+
+    def forward(self, hidden, query, key, value, varlen: VarlenMetadata) -> torch.Tensor:
+        # query, key, value: (total, num_heads, head_dim), hidden: (total, hidden_size)
+        queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale)
+        blocks = [
+            SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, end_distance=0, window_size=window)
+            for window in _WINDOWS
+        ]
+        return sdpa(queries, blocks, self.kernel, sink=self.sink_proj(hidden).T).out
 ```
 
 ## API Reference

@@ -1,14 +1,35 @@
 import torch
-from flash_attn import flash_attn_func, flash_attn_varlen_func
-from torch import nn
 
-from ...types import VarlenMetadata
+# The public autograd functions of FlashAttention 2 save their own output for the backward pass. Only the internal
+# functions take the merged output and log-sum-exp.
+# ruff: ignore[import-private-name] - only the internal functions take a merged result in the backward pass
+from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
+
 from ..config import FlashAttention2SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
+from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from .kernel_inputs import (
+    check_flash2_params,
+    flash2_args_for,
+    kernel_head_dim,
+    lse_from_flash2,
+    lse_to_flash2,
+    pad_head_dim,
+    reject_extra_inputs,
+    reject_lse_gradient,
+    unpad_head_dim,
+)
+
+_NAME = "FlashAttention 2"
+# The kernel needs a head dimension that is a multiple of 8.
+_HEAD_DIM_MULTIPLE = 8
 
 
-class FlashAttention2Sdpa(nn.Module, SdpaBackend):
-    """Scaled dot-product attention that uses FlashAttention 2."""
+class FlashAttention2Sdpa(SdpaBackend):
+    """Scaled dot-product attention that uses FlashAttention 2.
+
+    The kernel runs a window only if ``-right <= end_distance <= left`` and takes no gradient of the log-sum-exp.
+    """
 
     def __init__(self, config: FlashAttention2SdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``FlashAttention2Sdpa`` object.
@@ -18,61 +39,76 @@ class FlashAttention2Sdpa(nn.Module, SdpaBackend):
             params: Structural layer parameters.
 
         Raises:
-            ValueError: If ``params`` enables learnable sinks.
+            ValueError: If the backend cannot serve ``params`` at ``end_distance`` 0.
         """
-        super().__init__()
+        check_flash2_params(params, _NAME)
 
-        if params.num_sinks is not None:
-            raise ValueError(
-                f"The FlashAttention 2 backend does not support learnable sinks, but num_sinks ({params.num_sinks}) "
-                f"is set. Use the FlashAttention 4 or eager backend."
-            )
+    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
+        reject_extra_inputs(queries, _NAME)
+        args = flash2_args_for(queries, keys, _NAME)
+        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
-        self._window_size = params.window_size
-
-    def forward(
-        self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
-        value_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        varlen: VarlenMetadata | None,
-        is_causal: bool,
-        scale: float,
-    ) -> torch.Tensor:
-        if attention_mask is not None:
-            raise ValueError(
-                "The FlashAttention 2 backend does not support an explicit attention mask. "
-                "Pass attention_mask=None or use the PyTorch SDPA or eager backend."
-            )
-
-        left = self._window_size[0] if self._window_size[0] is not None else -1
-        right = self._window_size[1] if self._window_size[1] is not None else -1
-        window = (left, right)
-
-        if varlen is None:
-            return flash_attn_func(
-                query_states,
-                key_states,
-                value_states,
-                dropout_p=0.0,
-                softmax_scale=scale,
-                causal=is_causal,
-                window_size=window,
-            )
-
-        # The varlen kernel takes the tokens without the batch dimension.
-        out = flash_attn_varlen_func(
-            query_states.squeeze(0),
-            key_states.squeeze(0),
-            value_states.squeeze(0),
-            cu_seqlens_q=varlen.cu_seqlens,
-            cu_seqlens_k=varlen.cu_seqlens,
-            max_seqlen_q=varlen.max_seqlen,
-            max_seqlen_k=varlen.max_seqlen,
+        out, lse, _, _ = _flash_attn_varlen_forward(
+            pad_head_dim(queries.query, head_dim),
+            pad_head_dim(keys.key, head_dim),
+            pad_head_dim(keys.value, head_dim),
+            queries.cu_seqlens_q,
+            keys.cu_seqlens_k,
+            queries.max_seqlen_q,
+            keys.max_seqlen_k,
             dropout_p=0.0,
-            softmax_scale=scale,
-            causal=is_causal,
-            window_size=window,
+            softmax_scale=queries.scale,
+            causal=args.causal,
+            window_size_left=args.left,
+            window_size_right=args.right,
         )
-        return out.unsqueeze(0)
+        return SdpaOutput(out=unpad_head_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
+
+    def backward(
+        self,
+        queries: SdpaQueries,
+        keys: SdpaKeyBlock,
+        merged: SdpaOutput,
+        grad_out: torch.Tensor,
+        grad_lse: torch.Tensor | None,
+    ) -> SdpaGradients:
+        reject_extra_inputs(queries, _NAME)
+        reject_lse_gradient(grad_lse, _NAME)
+        args = flash2_args_for(queries, keys, _NAME)
+        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
+
+        dtype = queries.query.dtype
+        query = pad_head_dim(queries.query, head_dim)
+        key = pad_head_dim(keys.key, head_dim)
+        value = pad_head_dim(keys.value, head_dim)
+        grad_query = torch.empty_like(query)
+        grad_key = torch.empty_like(key)
+        grad_value = torch.empty_like(value)
+        _flash_attn_varlen_backward(
+            pad_head_dim(grad_out.to(dtype), head_dim),
+            query,
+            key,
+            value,
+            pad_head_dim(merged.out.to(dtype), head_dim),
+            lse_to_flash2(merged.lse),
+            grad_query,
+            grad_key,
+            grad_value,
+            queries.cu_seqlens_q,
+            keys.cu_seqlens_k,
+            queries.max_seqlen_q,
+            keys.max_seqlen_k,
+            dropout_p=0.0,
+            softmax_scale=queries.scale,
+            causal=args.causal,
+            window_size_left=args.left,
+            window_size_right=args.right,
+            softcap=0.0,
+            alibi_slopes=None,
+            deterministic=False,
+        )
+        return SdpaGradients(
+            query=grad_query[..., : queries.query.shape[-1]],
+            key=grad_key[..., : keys.key.shape[-1]],
+            value=grad_value[..., : keys.value.shape[-1]],
+        )
