@@ -1,6 +1,5 @@
-from collections.abc import Sequence
-
 from ...window import AttentionWindow
+from ..config import SdpaParameters
 
 
 def flash2_window_fits(window: AttentionWindow, keys_behind: int) -> bool:
@@ -43,7 +42,7 @@ def flash2_window_args(
     return (-1 if left is None else left, -1 if right is None else right)
 
 
-def flash2_serves(windows: Sequence[AttentionWindow], needs_lse_gradient: bool) -> bool:
+def flash2_serves(params: SdpaParameters) -> bool:
     """Checks whether a FlashAttention 2 kernel can serve a layer at ``keys_behind`` 0.
 
     A layer has as many queries as keys in each segment, so only the signs of the window sides matter. The kernel
@@ -52,4 +51,4 @@ def flash2_serves(windows: Sequence[AttentionWindow], needs_lse_gradient: bool) 
     Returns:
         Whether the kernel runs every window and the layer needs no gradient of the log-sum-exp.
     """
-    return not needs_lse_gradient and all(flash2_window_fits(window, 0) for window in windows)
+    return not params.needs_lse_gradient and all(flash2_window_fits(window, 0) for window in params.windows)

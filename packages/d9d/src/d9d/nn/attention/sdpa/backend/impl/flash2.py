@@ -8,6 +8,7 @@ from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import FlashAttention2SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
+from .flash_window import flash2_serves
 from .kernel_inputs import (
     check_flash2_params,
     flash2_args_for,
@@ -29,6 +30,10 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
 
     The kernel runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
     """
+
+    @classmethod
+    def serves(cls, params: SdpaParameters) -> bool:
+        return flash2_serves(params)
 
     def __init__(self, config: FlashAttention2SdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``FlashAttention2Sdpa`` object.

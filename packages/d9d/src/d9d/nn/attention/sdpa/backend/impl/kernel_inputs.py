@@ -67,7 +67,7 @@ def check_flash2_params(params: SdpaParameters, backend_name: str) -> None:
         ValueError: If the kernel cannot run a window at ``keys_behind`` 0, or the layer needs the gradient of the
             log-sum-exp.
     """
-    if not flash2_serves(params.windows, params.needs_lse_gradient):
+    if not flash2_serves(params):
         raise ValueError(
             f"The {backend_name} backend cannot serve windows ({params.windows}) with needs_lse_gradient "
             f"({params.needs_lse_gradient}). It needs -right <= 0 <= left and no gradient of the log-sum-exp. "

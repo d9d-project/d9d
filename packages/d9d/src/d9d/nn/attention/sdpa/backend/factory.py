@@ -12,7 +12,6 @@ from .config import (
     SdpaParameters,
     TorchSdpaBackendConfig,
 )
-from .impl.flash_window import flash2_serves
 from .protocol import SdpaBackend
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
@@ -35,10 +34,16 @@ def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
     if has_flash_attn and importlib.util.find_spec("flash_attn.cute") is not None:
         return FlashAttention4SdpaBackendConfig()
 
-    if flash2_serves(params.windows, params.needs_lse_gradient):
-        if has_flash_attn:
+    if has_flash_attn:
+        from .impl.flash2 import FlashAttention2Sdpa  # ruff: ignore[import-outside-top-level]
+
+        if FlashAttention2Sdpa.serves(params):
             return FlashAttention2SdpaBackendConfig()
-        if _has_torch_flash_kernel():
+
+    if _has_torch_flash_kernel():
+        from .impl.torch_sdpa import TorchSdpa  # ruff: ignore[import-outside-top-level]
+
+        if TorchSdpa.serves(params):
             return TorchSdpaBackendConfig()
 
     return EagerSdpaBackendConfig()

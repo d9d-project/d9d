@@ -1,3 +1,5 @@
+import importlib.util
+
 import pytest
 import torch
 from d9d.nn.attention.sdpa import AttentionWindow
@@ -12,6 +14,10 @@ from d9d.nn.attention.sdpa.backend import (
 from d9d.nn.attention.sdpa.backend import factory as factory_mod
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
+# Auto-detection asks the FA2 backend whether it serves the layer, so it imports flash_attn.
+_NEEDS_FLASH_ATTN = pytest.mark.skipif(
+    importlib.util.find_spec("flash_attn") is None, reason="flash_attn is not installed"
+)
 _CAUSAL = SdpaParameters(windows=(AttentionWindow(None, 0),))
 
 
@@ -99,9 +105,16 @@ def test_env_var_override(monkeypatch: pytest.MonkeyPatch, payload: str, expecte
         # Eager when the GPU is too old for the PyTorch kernel.
         (set(), (7, 5), (AttentionWindow(8, 0),), False, _eager_cls),
         # Eager when a window skips keys next to the diagonal and only FA2 kernels are present.
-        ({"flash_attn"}, (8, 0), (AttentionWindow(3, 0), AttentionWindow(None, -4)), False, _eager_cls),
+        pytest.param(
+            {"flash_attn"},
+            (8, 0),
+            (AttentionWindow(3, 0), AttentionWindow(None, -4)),
+            False,
+            _eager_cls,
+            marks=_NEEDS_FLASH_ATTN,
+        ),
         # Eager when the layer reads the log-sum-exp and only FA2 kernels are present.
-        ({"flash_attn"}, (8, 0), (AttentionWindow(None, 0),), True, _eager_cls),
+        pytest.param({"flash_attn"}, (8, 0), (AttentionWindow(None, 0),), True, _eager_cls, marks=_NEEDS_FLASH_ATTN),
     ],
 )
 def test_auto_detect_priority(

@@ -79,6 +79,10 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
     The backend serves every window and the gradient of the log-sum-exp.
     """
 
+    @classmethod
+    def serves(cls, params: SdpaParameters) -> bool:
+        return True
+
     def __init__(self, config: FlashAttention4SdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``FlashAttention4Sdpa`` object.
 

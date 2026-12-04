@@ -3,6 +3,7 @@ import torch
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import SdpaParameters, TorchSdpaBackendConfig
 from ..protocol import SdpaBackend
+from .flash_window import flash2_serves
 from .kernel_inputs import (
     check_flash2_params,
     flash2_args_for,
@@ -27,6 +28,10 @@ class TorchSdpa(SdpaBackend[None, None]):
     ``torch.bfloat16`` inputs. It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of
     the log-sum-exp.
     """
+
+    @classmethod
+    def serves(cls, params: SdpaParameters) -> bool:
+        return flash2_serves(params)
 
     def __init__(self, config: TorchSdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``TorchSdpa`` object.

@@ -123,6 +123,10 @@ class EagerSdpa(SdpaBackend[None, None]):
     in ``torch.float32`` and pads the segments to the longest one, so it is a reference, not a fast path.
     """
 
+    @classmethod
+    def serves(cls, params: SdpaParameters) -> bool:
+        return True
+
     def __init__(self, config: EagerSdpaBackendConfig, params: SdpaParameters) -> None:
         """Constructs the ``EagerSdpa`` object.
 

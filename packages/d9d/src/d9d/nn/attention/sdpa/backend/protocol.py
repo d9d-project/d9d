@@ -3,6 +3,7 @@ from typing import Protocol
 import torch
 
 from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
+from .config import SdpaParameters
 
 
 class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
@@ -14,6 +15,18 @@ class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
     The type parameters are the types of ``SdpaQueries.query_inputs`` and ``SdpaQueries.common_inputs`` that the
     kernel takes, ``None`` for a kernel without extra inputs.
     """
+
+    @classmethod
+    def serves(cls, params: SdpaParameters) -> bool:
+        """Checks whether the backend computes every key block of a layer with these parameters.
+
+        Args:
+            params: Structural layer parameters.
+
+        Returns:
+            Whether the backend serves ``params`` at ``keys_behind`` 0.
+        """
+        ...
 
     def forward(self, queries: SdpaQueries[TQueryInputs, TCommonInputs], keys: SdpaKeyBlock) -> SdpaOutput:
         """Computes attention over one key block, with the output in the dtype of the values.
