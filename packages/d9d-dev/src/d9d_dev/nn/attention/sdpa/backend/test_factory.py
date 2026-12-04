@@ -1,5 +1,5 @@
 import pytest
-from d9d.nn.attention.sdpa import (
+from d9d.nn.attention.sdpa.backend import (
     EagerSdpaBackendConfig,
     FlashAttention2SdpaBackendConfig,
     FlashAttention4SdpaBackendConfig,
@@ -7,7 +7,7 @@ from d9d.nn.attention.sdpa import (
     TorchSdpaBackendConfig,
     build_sdpa_backend,
 )
-from d9d.nn.attention.sdpa import factory as factory_mod
+from d9d.nn.attention.sdpa.backend import factory as factory_mod
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
 _CAUSAL = SdpaParameters(window_sizes=((None, 0),))
@@ -25,27 +25,27 @@ def _patch_specs(monkeypatch: pytest.MonkeyPatch, available: set[str]) -> None:
 
 
 def _eager_cls() -> type:
-    from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
+    from d9d.nn.attention.sdpa.backend.impl.eager import EagerSdpa
 
     return EagerSdpa
 
 
 def _torch_cls() -> type:
-    from d9d.nn.attention.sdpa.impl.torch_sdpa import TorchSdpa
+    from d9d.nn.attention.sdpa.backend.impl.torch_sdpa import TorchSdpa
 
     return TorchSdpa
 
 
 def _flash2_cls() -> type:
     pytest.importorskip("flash_attn")
-    from d9d.nn.attention.sdpa.impl.flash2 import FlashAttention2Sdpa
+    from d9d.nn.attention.sdpa.backend.impl.flash2 import FlashAttention2Sdpa
 
     return FlashAttention2Sdpa
 
 
 def _flash4_cls() -> type:
     pytest.importorskip("flash_attn.cute")
-    from d9d.nn.attention.sdpa.impl.flash4 import FlashAttention4Sdpa
+    from d9d.nn.attention.sdpa.backend.impl.flash4 import FlashAttention4Sdpa
 
     return FlashAttention4Sdpa
 

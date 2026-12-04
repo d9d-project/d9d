@@ -1,13 +1,13 @@
 import dataclasses
 
 import pytest
-from d9d.nn.attention.sdpa import FlashAttention4SdpaBackendConfig, SdpaParameters
+from d9d.nn.attention.sdpa.backend import FlashAttention4SdpaBackendConfig, SdpaParameters
 
 from d9d_dev.nn.attention.sdpa.helpers import FEW_KEYS, FLASH2_CASES, RAGGED, assert_matches_eager
 
 pytest.importorskip("flash_attn.cute")
 
-from d9d.nn.attention.sdpa.impl.flash4 import FlashAttention4Sdpa
+from d9d.nn.attention.sdpa.backend.impl.flash4 import FlashAttention4Sdpa
 
 
 @pytest.mark.local

@@ -3,9 +3,9 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ...types import SdpaKeyBlock, SdpaQueries
 from ..config import SdpaParameters
-from ..types import SdpaKeyBlock, SdpaQueries
-from ..window import Flash2WindowArgs, flash2_serves, flash2_window_args, validate_window_size
+from .window import Flash2WindowArgs, flash2_serves, flash2_window_args, validate_window_size
 
 
 def kernel_head_dim(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, multiple: int) -> int:

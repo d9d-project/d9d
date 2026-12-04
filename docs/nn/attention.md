@@ -103,7 +103,7 @@ Softmax attention layers take no attention mask. Without `varlen`, every row is 
 import torch
 
 from d9d.nn.attention import GroupedQueryAttention
-from d9d.nn.attention.sdpa import TorchSdpaBackendConfig
+from d9d.nn.attention.sdpa.backend import TorchSdpaBackendConfig
 from d9d.nn.positional import RotaryEmbeddingProvider, RotaryEmbeddingStyle
 
 rope = RotaryEmbeddingProvider(
@@ -139,7 +139,8 @@ import torch
 from torch import nn
 
 from d9d.nn.attention import VarlenMetadata
-from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaParameters, SdpaQueries, build_sdpa_backend, sdpa
+from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from d9d.nn.attention.sdpa.backend import SdpaParameters, build_sdpa_backend
 
 _WINDOWS = ((1023, 0), (None, -1024))
 
@@ -166,5 +167,7 @@ class NearFarAttention(nn.Module):
 ::: d9d.nn.attention
 
 ::: d9d.nn.attention.sdpa
+
+::: d9d.nn.attention.sdpa.backend
 
 ::: d9d.nn.attention.linear

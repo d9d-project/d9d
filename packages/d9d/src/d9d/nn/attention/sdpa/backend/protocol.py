@@ -2,7 +2,7 @@ from typing import Protocol
 
 import torch
 
-from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
+from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
 
 
 class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):

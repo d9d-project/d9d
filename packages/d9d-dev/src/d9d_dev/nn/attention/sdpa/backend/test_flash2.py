@@ -2,7 +2,7 @@ import dataclasses
 
 import pytest
 import torch
-from d9d.nn.attention.sdpa import FlashAttention2SdpaBackendConfig, SdpaParameters
+from d9d.nn.attention.sdpa.backend import FlashAttention2SdpaBackendConfig, SdpaParameters
 
 from d9d_dev.nn.attention.sdpa.helpers import (
     FEW_KEYS,
@@ -15,7 +15,7 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 
 pytest.importorskip("flash_attn")
 
-from d9d.nn.attention.sdpa.impl.flash2 import FlashAttention2Sdpa
+from d9d.nn.attention.sdpa.backend.impl.flash2 import FlashAttention2Sdpa
 
 
 def _backend(window_size, needs_lse_gradient=False) -> FlashAttention2Sdpa:

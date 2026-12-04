@@ -12,8 +12,8 @@ from .config import (
     SdpaParameters,
     TorchSdpaBackendConfig,
 )
+from .impl.window import flash2_serves
 from .protocol import SdpaBackend
-from .window import flash2_serves
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
 

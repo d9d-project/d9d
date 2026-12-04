@@ -4,15 +4,8 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import (
-    AnySdpaBackendConfig,
-    SdpaBackend,
-    SdpaKeyBlock,
-    SdpaParameters,
-    SdpaQueries,
-    build_sdpa_backend,
-    sdpa,
-)
+from .sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
 from .types import VarlenMetadata, row_segments
 
 

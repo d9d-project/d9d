@@ -3,10 +3,10 @@ from typing import Any
 
 import torch
 
+from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import EagerSdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
-from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..window import validate_window_size
+from .window import validate_window_size
 
 
 @dataclasses.dataclass

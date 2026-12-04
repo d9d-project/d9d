@@ -2,8 +2,8 @@ import dataclasses
 
 import pytest
 import torch
-from d9d.nn.attention.sdpa import SdpaParameters, TorchSdpaBackendConfig
-from d9d.nn.attention.sdpa.impl.torch_sdpa import TorchSdpa
+from d9d.nn.attention.sdpa.backend import SdpaParameters, TorchSdpaBackendConfig
+from d9d.nn.attention.sdpa.backend.impl.torch_sdpa import TorchSdpa
 
 from d9d_dev.nn.attention.sdpa.helpers import (
     FEW_KEYS,

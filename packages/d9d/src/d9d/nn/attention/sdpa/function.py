@@ -6,8 +6,8 @@ import torch
 
 from d9d.pytree import PyTreeSpec, TensorTree, tree_flatten, tree_unflatten
 
+from .backend import SdpaBackend
 from .merge import merge_sdpa_outputs, sdpa_sink_gradient
-from .protocol import SdpaBackend
 from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
 
 

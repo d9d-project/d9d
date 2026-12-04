@@ -2,8 +2,8 @@ import dataclasses
 
 import pytest
 import torch
-from d9d.nn.attention.sdpa import EagerSdpaBackendConfig, SdpaParameters
-from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
+from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaParameters
+from d9d.nn.attention.sdpa.backend.impl.eager import EagerSdpa
 
 from d9d_dev.nn.attention.sdpa.helpers import (
     CAUSAL,

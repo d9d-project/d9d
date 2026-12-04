@@ -8,11 +8,11 @@ import torch
 # ruff: ignore[import-private-name] - only the internal functions take a merged result in the backward pass
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
+from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
-from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..window import flash_window_size, validate_window_size
 from .kernel_inputs import kernel_head_dim, pad_head_dim, unpad_head_dim
+from .window import flash_window_size, validate_window_size
 
 # The backward preprocess kernel of FA4 needs a head dimension that is a multiple of 32. Other head dimensions hit
 # a CuTe predicate-shape bug.

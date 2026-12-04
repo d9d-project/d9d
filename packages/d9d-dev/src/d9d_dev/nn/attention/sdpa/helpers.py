@@ -1,15 +1,9 @@
 import dataclasses
 
 import torch
-from d9d.nn.attention.sdpa import (
-    EagerSdpaBackendConfig,
-    SdpaBackend,
-    SdpaKeyBlock,
-    SdpaParameters,
-    SdpaQueries,
-    sdpa,
-)
-from d9d.nn.attention.sdpa.impl.eager import EagerSdpa
+from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaBackend, SdpaParameters
+from d9d.nn.attention.sdpa.backend.impl.eager import EagerSdpa
 
 DEVICE = "cuda"
 

@@ -1,8 +1,8 @@
 import torch
 
+from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import SdpaParameters, TorchSdpaBackendConfig
 from ..protocol import SdpaBackend
-from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from .kernel_inputs import (
     check_flash2_params,
     flash2_args_for,

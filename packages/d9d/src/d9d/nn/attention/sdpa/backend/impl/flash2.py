@@ -5,9 +5,9 @@ import torch
 # ruff: ignore[import-private-name] - only the internal functions take a merged result in the backward pass
 from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
 
+from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..config import FlashAttention2SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
-from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from .kernel_inputs import (
     check_flash2_params,
     flash2_args_for,
