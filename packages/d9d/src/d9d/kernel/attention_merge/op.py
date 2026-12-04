@@ -2,12 +2,17 @@ import torch
 import triton
 import triton.language as tl
 
+# The best configurations of a sweep over BLOCK_ROWS 1-128 and 1-16 warps on an RTX 3090, for head dimensions
+# 40-256 and 2K-32K queries. Short rows need few warps.
 _CONFIGS = [
-    triton.Config({"BLOCK_ROWS": 8}, num_warps=4),
+    triton.Config({"BLOCK_ROWS": 2}, num_warps=2),
+    triton.Config({"BLOCK_ROWS": 8}, num_warps=1),
+    triton.Config({"BLOCK_ROWS": 16}, num_warps=1),
+    triton.Config({"BLOCK_ROWS": 32}, num_warps=1),
+    triton.Config({"BLOCK_ROWS": 32}, num_warps=2),
     triton.Config({"BLOCK_ROWS": 16}, num_warps=4),
-    triton.Config({"BLOCK_ROWS": 32}, num_warps=4),
-    triton.Config({"BLOCK_ROWS": 32}, num_warps=8),
-    triton.Config({"BLOCK_ROWS": 64}, num_warps=8),
+    triton.Config({"BLOCK_ROWS": 128}, num_warps=8),
+    triton.Config({"BLOCK_ROWS": 16}, num_warps=16),
 ]
 
 
@@ -194,9 +199,9 @@ def attention_sink_gradient(
     """
     total_q, num_heads, head_dim = out.shape
     sink_expanded = sink.expand(num_heads, total_q)
-    grad_sink = torch.zeros(num_heads, total_q, dtype=torch.float32, device=out.device)
     if out.numel() == 0:
-        return grad_sink.sum_to_size(sink.shape).to(sink.dtype)
+        return torch.zeros_like(sink)
+    grad_sink = torch.empty(num_heads, total_q, dtype=torch.float32, device=out.device)
 
     def _grid(meta: dict[str, int]) -> tuple[int, ...]:
         return (triton.cdiv(total_q * num_heads, meta["BLOCK_ROWS"]),)
