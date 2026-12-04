@@ -1,8 +1,10 @@
 import torch
 
-from .sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
-from .sdpa.backend import SdpaBackend
-from .types import VarlenMetadata
+from ..types import VarlenMetadata
+from .backend import SdpaBackend
+from .function import sdpa
+from .types import SdpaKeyBlock, SdpaQueries
+from .window import AttentionWindow
 
 
 def self_attention(

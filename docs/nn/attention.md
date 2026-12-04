@@ -69,6 +69,8 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 ### Key Blocks and Sinks
 
+A layer of your own that attends to its own keys with one window can call `self_attention()`. It takes the query, key and value of shape `(batch, seq_len, heads, head_dim)` and an optional `VarlenMetadata`, as `GroupedQueryAttention` does.
+
 `sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance.
 
 `sdpa()` merges the blocks with their log-sum-exp. Several key blocks or a sink need a CUDA GPU, with any backend. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.

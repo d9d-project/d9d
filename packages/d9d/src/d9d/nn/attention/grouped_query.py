@@ -4,9 +4,8 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import AttentionWindow
+from .sdpa import AttentionWindow, self_attention
 from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
-from .self_attention import self_attention
 from .types import VarlenMetadata
 
 
