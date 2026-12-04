@@ -7,9 +7,27 @@ import torch
 class AttentionWindow:
     """The keys of its segment that a query sees.
 
-    A query sees the keys at most ``left`` positions before it and at most ``right`` positions after it. ``None``
-    leaves a side unbounded, and a negative ``right`` skips the last ``-right`` keys. For example,
-    ``AttentionWindow(None, 0)`` is causal attention and ``AttentionWindow(1023, 0)`` a causal window of 1024 keys.
+    The visible keys are one contiguous range of positions: from ``left`` positions before the query to ``right``
+    positions after it. ``None`` leaves a side unbounded. A negative side puts that end of the range on the other side of
+    the query, so the query skips the keys closest to it.
+
+    Examples:
+        ``AttentionWindow(None, 0)``: Causal attention: the query and all keys before it.
+
+        ``AttentionWindow(None, None)``: Bidirectional attention: all keys of the segment.
+
+        ``AttentionWindow(1023, 0)``: A causal window of 1024 keys: the query and the 1023 keys before it.
+
+        ``AttentionWindow(2, 2)``: A local bidirectional window: the query and 2 keys on each side of it.
+
+        ``AttentionWindow(None, 2)``: Causal attention that also sees the next 2 keys.
+
+        ``AttentionWindow(None, -1024)``: The keys at least 1024 positions before the query. Together with
+        ``AttentionWindow(1023, 0)`` in another key block, it gives causal attention.
+
+        ``AttentionWindow(-3, None)``: The keys at least 3 positions after the query.
+
+    Keys that are not one range, e.g. near and far keys with different kernels, take one key block per range.
 
     Creating an ``AttentionWindow`` raises a ``ValueError`` if the window is empty: ``-right`` exceeds ``left``.
 
