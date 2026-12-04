@@ -14,7 +14,7 @@ pytest.importorskip("flash_attn.cute")
     "case",
     [
         *FLASH2_CASES,
-        # Windows that a FlashAttention 2 kernel cannot run.
+        # Windows that the PyTorch backend cannot run.
         dataclasses.replace(RAGGED, window=AttentionWindow(None, -4)),
         dataclasses.replace(RAGGED, window=AttentionWindow(3, 0), keys_behind=4),
         dataclasses.replace(RAGGED, window=AttentionWindow(6, -2), keys_behind=3),

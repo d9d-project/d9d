@@ -31,20 +31,6 @@ class FlashAttention4SdpaBackendConfig(BaseModel):
     kind: Literal["flash_attention_4"] = "flash_attention_4"
 
 
-class FlashAttention2SdpaBackendConfig(BaseModel):
-    """Configuration for the FlashAttention 2 backend.
-
-    Requires the ``d9d[backend-sdpa-flash-attention-2]`` extra.
-
-    Attributes:
-        kind: Discriminator field. Always ``"flash_attention_2"``.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["flash_attention_2"] = "flash_attention_2"
-
-
 class TorchSdpaBackendConfig(BaseModel):
     """Configuration for the PyTorch backend.
 
@@ -61,9 +47,6 @@ class TorchSdpaBackendConfig(BaseModel):
 
 
 AnySdpaBackendConfig = Annotated[
-    FlashAttention4SdpaBackendConfig
-    | FlashAttention2SdpaBackendConfig
-    | TorchSdpaBackendConfig
-    | EagerSdpaBackendConfig,
+    FlashAttention4SdpaBackendConfig | TorchSdpaBackendConfig | EagerSdpaBackendConfig,
     Field(discriminator="kind"),
 ]

@@ -7,7 +7,6 @@ from pydantic import TypeAdapter
 from .config import (
     AnySdpaBackendConfig,
     EagerSdpaBackendConfig,
-    FlashAttention2SdpaBackendConfig,
     FlashAttention4SdpaBackendConfig,
     TorchSdpaBackendConfig,
 )
@@ -27,14 +26,10 @@ def _auto_detect_sdpa_backend() -> AnySdpaBackendConfig:
     if forced is not None:
         return TypeAdapter(AnySdpaBackendConfig).validate_json(forced)
 
-    # FlashAttention 2 and 4 both install the flash_attn package, and FA4 adds flash_attn.cute to it. find_spec()
-    # of flash_attn.cute raises if flash_attn is missing.
-    has_flash_attn = importlib.util.find_spec("flash_attn") is not None
-    if has_flash_attn and importlib.util.find_spec("flash_attn.cute") is not None:
+    # FA4 installs flash_attn.cute into the flash_attn namespace package. find_spec() of a submodule raises if its
+    # parent package is missing.
+    if importlib.util.find_spec("flash_attn") is not None and importlib.util.find_spec("flash_attn.cute") is not None:
         return FlashAttention4SdpaBackendConfig()
-
-    if has_flash_attn:
-        return FlashAttention2SdpaBackendConfig()
 
     if _has_torch_flash_kernel():
         return TorchSdpaBackendConfig()
@@ -47,7 +42,7 @@ def build_sdpa_backend(backend_config: AnySdpaBackendConfig | None) -> SdpaBacke
 
     If ``backend_config`` is ``None``, the backend config is read from the ``D9D_BACKEND_AUTO_SDPA``
     environment variable (a JSON backend config). If the variable is not set, the factory picks the first
-    installed backend in this order: FlashAttention 4, FlashAttention 2, PyTorch on a GPU of compute capability 8.0
+    installed backend in this order: FlashAttention 4, PyTorch on a GPU of compute capability 8.0
     or higher, eager. A backend raises at a call that its kernel cannot run.
 
     Args:
@@ -66,10 +61,6 @@ def build_sdpa_backend(backend_config: AnySdpaBackendConfig | None) -> SdpaBacke
             from .impl.flash4 import FlashAttention4Sdpa  # ruff: ignore[import-outside-top-level]
 
             return FlashAttention4Sdpa()
-        case FlashAttention2SdpaBackendConfig():
-            from .impl.flash2 import FlashAttention2Sdpa  # ruff: ignore[import-outside-top-level]
-
-            return FlashAttention2Sdpa()
         case TorchSdpaBackendConfig():
             from .impl.torch_sdpa import TorchSdpa  # ruff: ignore[import-outside-top-level]
 

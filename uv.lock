@@ -46,11 +46,6 @@ name = "deep-ep"
 version = "1.2.1+9af0e0d"
 
 [[manifest.dependency-metadata]]
-name = "flash-attn"
-version = "2.8.4"
-requires-dist = ["torch", "einops"]
-
-[[manifest.dependency-metadata]]
 name = "nv-grouped-gemm"
 requires-dist = ["absl-py", "numpy", "torch"]
 
@@ -1095,9 +1090,6 @@ backend-grouped-mm-grouped-gemm = [
 backend-grouped-mm-quack = [
     { name = "quack-kernels" },
 ]
-backend-sdpa-flash-attention-2 = [
-    { name = "flash-attn" },
-]
 backend-sdpa-flash-attention-4 = [
     { name = "flash-attn-4" },
 ]
@@ -1131,7 +1123,6 @@ requires-dist = [
     { name = "d9d-kernels", editable = "packages/d9d-kernels" },
     { name = "deep-ep", marker = "extra == 'backend-expert-parallel-deepep'", git = "https://github.com/deepseek-ai/DeepEP?rev=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" },
     { name = "fla-core", marker = "extra == 'linear-attention'", specifier = ">=0.4.2" },
-    { name = "flash-attn", marker = "extra == 'backend-sdpa-flash-attention-2'", git = "https://github.com/Dao-AILab/flash-attention?rev=edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d" },
     { name = "flash-attn-4", marker = "extra == 'backend-sdpa-flash-attention-4'", specifier = ">=4.0.0b42" },
     { name = "mlflow-skinny", marker = "extra == 'tracker-mlflow'", specifier = ">=3.0.0" },
     { name = "nv-grouped-gemm", marker = "extra == 'backend-grouped-mm-grouped-gemm'", specifier = ">=1.1.4" },
@@ -1148,7 +1139,7 @@ requires-dist = [
     { name = "triton", specifier = ">=3.6.0" },
     { name = "wandb", marker = "extra == 'tracker-wandb'", specifier = ">=0.25.0" },
 ]
-provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-2", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
+provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
 
 [[package]]
 name = "d9d-dev"
@@ -1347,15 +1338,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/94/85/20bdc0fbbbaeec27b5b198e0dbbbc51161a267066a4aebd9e4b413637c6c/fla_core-0.5.2.tar.gz", hash = "sha256:9360fc412f784c1c8f05c320ec2902d5d968764178c9b8a92efc919e17a39680", size = 587835, upload-time = "2026-07-27T18:26:19.424Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2d/ed/dfe19c4da779957eb6a42a26812f9b4e2280bf757a17a71933ff59ffcb98/fla_core-0.5.2-py3-none-any.whl", hash = "sha256:5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761", size = 819225, upload-time = "2026-07-27T18:26:16.147Z" },
-]
-
-[[package]]
-name = "flash-attn"
-version = "2.8.4"
-source = { git = "https://github.com/Dao-AILab/flash-attention?rev=edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d#edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d" }
-dependencies = [
-    { name = "einops" },
-    { name = "torch" },
 ]
 
 [[package]]

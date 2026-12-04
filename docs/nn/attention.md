@@ -42,11 +42,10 @@ Attention layers pass the scaled dot-product computation to a backend. A backend
 | `kind`                | Library                                                          | Windows                         | Gradient of the log-sum-exp | Extra                                 |
 |:----------------------|:-----------------------------------------------------------------|:--------------------------------|:----------------------------|:--------------------------------------|
 | `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | All                             | Yes                         | `d9d[backend-sdpa-flash-attention-4]` |
-| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | `-right <= keys_behind <= left` | No                          | `d9d[backend-sdpa-flash-attention-2]` |
 | `"torch"`             | The FlashAttention 2 kernel built into PyTorch                   | `-right <= keys_behind <= left` | No                          | -                                     |
 | `"eager"`             | Plain PyTorch ops                                                | All                             | Yes                         | -                                     |
 
-`keys_behind` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the FlashAttention 2 kernels run every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The FlashAttention 2 kernels raise if they cannot run it.
+`keys_behind` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the `"torch"` backend runs every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The `"torch"` backend raises if it cannot run it.
 
 The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and is slow, so use it as a fallback and as a correctness reference for the other backends.
 
@@ -58,7 +57,7 @@ A layer picks its backend in this order:
 2.  The `D9D_BACKEND_AUTO_SDPA` environment variable.
 3.  Auto-detection: the first installed backend of the table above. The `"torch"` backend counts only on a GPU of compute capability 8.0 or higher.
 
-Auto-detection looks only at what is installed, not at the windows, the dtype or the gradient of the log-sum-exp. A backend raises at a call that its kernel cannot run, e.g. the `"torch"` backend for `torch.float32` inputs or a FlashAttention 2 kernel for a negative window side. Choose another backend for such a layer.
+Auto-detection looks only at what is installed, not at the windows, the dtype or the gradient of the log-sum-exp. A backend raises at a call that its kernel cannot run, e.g. the `"torch"` backend for `torch.float32` inputs or a negative window side. Choose another backend for such a layer.
 
 `D9D_BACKEND_AUTO_SDPA` holds a backend configuration as JSON, keyed by the `kind` field:
 
@@ -154,7 +153,7 @@ class NearFarAttention(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int, head_dim: int):
         super().__init__()
         self.sink_proj = nn.Linear(hidden_size, num_heads)
-        # A FlashAttention 2 kernel cannot skip the nearest keys, so the far block needs FlashAttention 4 or eager.
+        # The PyTorch backend cannot skip the nearest keys, so the far block needs FlashAttention 4 or eager.
         self.kernel = build_sdpa_backend(EagerSdpaBackendConfig())
         self._scale = head_dim**-0.5
 

@@ -40,7 +40,7 @@ RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window=Attent
 # More queries than keys, with the keys before the queries.
 FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window=AttentionWindow(None, 0), keys_behind=6)
 
-# Cases that a FlashAttention 2 kernel runs: -right <= keys_behind <= left.
+# Cases that the FlashAttention 2 kernel of PyTorch runs: -right <= keys_behind <= left.
 FLASH2_CASES = [
     CAUSAL,
     RAGGED,

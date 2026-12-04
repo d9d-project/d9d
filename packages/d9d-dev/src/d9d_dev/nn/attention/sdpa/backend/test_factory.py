@@ -2,7 +2,6 @@ import pytest
 import torch
 from d9d.nn.attention.sdpa.backend import (
     EagerSdpaBackendConfig,
-    FlashAttention2SdpaBackendConfig,
     FlashAttention4SdpaBackendConfig,
     TorchSdpaBackendConfig,
     build_sdpa_backend,
@@ -35,13 +34,6 @@ def _torch_cls() -> type:
     return TorchSdpa
 
 
-def _flash2_cls() -> type:
-    pytest.importorskip("flash_attn")
-    from d9d.nn.attention.sdpa.backend.impl.flash2 import FlashAttention2Sdpa
-
-    return FlashAttention2Sdpa
-
-
 def _flash4_cls() -> type:
     pytest.importorskip("flash_attn.cute")
     from d9d.nn.attention.sdpa.backend.impl.flash4 import FlashAttention4Sdpa
@@ -55,7 +47,6 @@ def _flash4_cls() -> type:
     [
         (EagerSdpaBackendConfig(), _eager_cls),
         (TorchSdpaBackendConfig(), _torch_cls),
-        (FlashAttention2SdpaBackendConfig(), _flash2_cls),
         (FlashAttention4SdpaBackendConfig(), _flash4_cls),
     ],
 )
@@ -71,7 +62,6 @@ def test_explicit_dispatch(config, expected_cls) -> None:
     [
         ('{"kind": "eager"}', _eager_cls),
         ('{"kind": "torch"}', _torch_cls),
-        ('{"kind": "flash_attention_2"}', _flash2_cls),
         ('{"kind": "flash_attention_4"}', _flash4_cls),
     ],
 )
@@ -88,7 +78,8 @@ def test_env_var_override(monkeypatch: pytest.MonkeyPatch, payload: str, expecte
     ("available", "capability", "expected_cls"),
     [
         ({"flash_attn", "flash_attn.cute"}, (8, 0), _flash4_cls),
-        ({"flash_attn"}, (8, 0), _flash2_cls),
+        # The flash_attn package of FlashAttention 2 without FA4.
+        ({"flash_attn"}, (8, 0), _torch_cls),
         # The PyTorch kernel when no flash package is present.
         (set(), (8, 0), _torch_cls),
         # Eager when the GPU is too old for the PyTorch kernel.
