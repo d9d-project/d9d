@@ -23,23 +23,20 @@ def _has_torch_flash_kernel() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 
 
-def _is_installed(name: str) -> bool:
-    # find_spec() of a submodule imports its parent package and raises if the parent is not installed.
-    parent = name.split(".", maxsplit=1)[0]
-    return importlib.util.find_spec(parent) is not None and importlib.util.find_spec(name) is not None
-
-
 def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
     forced = os.environ.get(_ENV_VAR)
 
     if forced is not None:
         return TypeAdapter(AnySdpaBackendConfig).validate_json(forced)
 
-    if _is_installed("flash_attn.cute"):
+    # FlashAttention 2 and 4 both install the flash_attn package, and FA4 adds flash_attn.cute to it. find_spec()
+    # of flash_attn.cute raises if flash_attn is missing.
+    has_flash_attn = importlib.util.find_spec("flash_attn") is not None
+    if has_flash_attn and importlib.util.find_spec("flash_attn.cute") is not None:
         return FlashAttention4SdpaBackendConfig()
 
     if flash2_serves(params.windows, params.needs_lse_gradient):
-        if _is_installed("flash_attn"):
+        if has_flash_attn:
             return FlashAttention2SdpaBackendConfig()
         if _has_torch_flash_kernel():
             return TorchSdpaBackendConfig()
