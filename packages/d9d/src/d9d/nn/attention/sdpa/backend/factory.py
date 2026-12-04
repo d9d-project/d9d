@@ -38,7 +38,7 @@ def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
     if _is_installed("flash_attn.cute"):
         return FlashAttention4SdpaBackendConfig()
 
-    if flash2_serves(params.window_sizes, params.needs_lse_gradient):
+    if flash2_serves(params.windows, params.needs_lse_gradient):
         if _is_installed("flash_attn"):
             return FlashAttention2SdpaBackendConfig()
         if _has_torch_flash_kernel():

@@ -5,7 +5,7 @@ import torch
 
 from d9d.pytree import TensorTree
 
-from .window import WindowSize
+from .window import AttentionWindow
 
 TQueryInputs = TypeVar("TQueryInputs", bound=TensorTree | None)
 TCommonInputs = TypeVar("TCommonInputs", bound=TensorTree | None)
@@ -48,7 +48,7 @@ class SdpaKeyBlock:
         max_seqlen_k: The largest number of keys of a segment.
         keys_behind: How many positions the last key is behind the last query, the same for every segment with
             keys.
-        window_size: The keys of its segment that a query sees, as ``(left, right)``.
+        window: The keys of its segment that a query sees.
     """
 
     key: torch.Tensor
@@ -56,7 +56,7 @@ class SdpaKeyBlock:
     cu_seqlens_k: torch.Tensor
     max_seqlen_k: int
     keys_behind: int
-    window_size: WindowSize
+    window: AttentionWindow
 
 
 @dataclasses.dataclass

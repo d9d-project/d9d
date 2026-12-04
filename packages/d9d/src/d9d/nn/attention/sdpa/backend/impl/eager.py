@@ -4,7 +4,6 @@ from typing import Any
 import torch
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ...window import validate_window_size
 from ..config import EagerSdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 
@@ -89,12 +88,7 @@ def _scores(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> _Scores:
     # The distance from a query to a key. The last key of a segment is at 0, its last query at keys_behind.
     distance = (q_padding.position + keys.keys_behind)[:, :, None] - k_padding.position[:, None, :]
     visible = q_padding.valid[:, :, None] & k_padding.valid[:, None, :]
-    left, right = keys.window_size
-    if left is not None:
-        visible = visible & (distance <= left)
-    if right is not None:
-        visible = visible & (distance >= -right)
-    visible = visible[:, None]
+    visible = (visible & keys.window.sees(distance))[:, None]
 
     scores = torch.einsum("nqhd,nkhd->nhqk", query, key) * queries.scale
     scores = scores.masked_fill(~visible, float("-inf"))
@@ -135,12 +129,7 @@ class EagerSdpa(SdpaBackend[None, None]):
         Args:
             config: Backend configuration.
             params: Structural layer parameters.
-
-        Raises:
-            ValueError: If a window of ``params`` is empty.
         """
-        for window_size in params.window_sizes:
-            validate_window_size(window_size)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         scores = _scores(queries, keys)

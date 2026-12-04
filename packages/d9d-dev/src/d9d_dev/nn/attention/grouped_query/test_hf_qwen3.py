@@ -3,6 +3,7 @@ import torch
 from d9d.model_state.mapper.compose import ModelStateMapperParallel
 from d9d.model_state.mapper.leaf import ModelStateMapperIdentity
 from d9d.nn.attention import GroupedQueryAttention
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.positional import RotaryEmbeddingStyle
 from transformers import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeAttention
@@ -41,7 +42,7 @@ def build_d9d(dtype: torch.dtype):
                 num_key_value_heads=4,
                 qk_norm_eps=1e-5,
                 head_dim=32,
-                window_size=(None, 0),
+                window=AttentionWindow(None, 0),
                 rope_style=RotaryEmbeddingStyle.HALF,
             )
             .cuda()

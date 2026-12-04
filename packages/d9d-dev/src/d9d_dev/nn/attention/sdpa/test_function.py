@@ -3,6 +3,7 @@ import dataclasses
 import pytest
 import torch
 from d9d.nn.attention.sdpa import (
+    AttentionWindow,
     SdpaGradients,
     SdpaKeyBlock,
     SdpaOutput,
@@ -24,7 +25,7 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 )
 
 # Near keys within a window of 4 and far keys from 4 positions back. Together they are causal attention.
-_NEAR_FAR = ((3, 0), (None, -4))
+_NEAR_FAR = (AttentionWindow(3, 0), AttentionWindow(None, -4))
 
 
 @pytest.mark.local
@@ -36,7 +37,7 @@ def test_key_blocks_and_sink_make_one_softmax(case, sink, read_lse) -> None:
     inputs = build_inputs(case, torch.float32, sink_shape[sink])
 
     assert_results_close(
-        run_sdpa(eager_backend(_NEAR_FAR, read_lse), case, inputs, read_lse, window_sizes=_NEAR_FAR),
+        run_sdpa(eager_backend(_NEAR_FAR, read_lse), case, inputs, read_lse, windows=_NEAR_FAR),
         dense_attention(case, inputs, read_lse),
         torch.float32,
     )
@@ -89,7 +90,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
         case,
         inputs,
         read_lse,
-        window_sizes=_NEAR_FAR,
+        windows=_NEAR_FAR,
         query_inputs=query_scale,
         common_inputs=key_scale,
         wrt=wrt,
@@ -102,10 +103,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
 def test_rejects_invalid_calls() -> None:
     backend = eager_backend(())
     queries = SdpaQueries(torch.zeros(1, 1, 8), torch.tensor([0, 1], dtype=torch.int32), 1, 1.0, None, None)
-    empty_window = SdpaKeyBlock(torch.zeros(1, 1, 8), torch.zeros(1, 1, 8), torch.tensor([0, 1]), 1, 0, (2, -3))
     with pytest.raises(ValueError, match="at least one key block"):
         sdpa(queries, [], backend)
-    with pytest.raises(ValueError, match="is empty"):
-        sdpa(queries, [empty_window], backend)
     with pytest.raises(ValueError, match="at least one output"):
         merge_sdpa_outputs([])

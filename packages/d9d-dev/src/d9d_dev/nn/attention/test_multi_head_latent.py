@@ -5,6 +5,7 @@ import torch
 from d9d.model_state.mapper.compose import ModelStateMapperParallel
 from d9d.model_state.mapper.leaf import ModelStateMapperRename
 from d9d.nn.attention import MultiHeadLatentAttention
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.positional import RotaryEmbeddingStyle
 from torch import nn
 from transformers import DeepseekV2Config
@@ -124,7 +125,7 @@ def build_d9d(dtype: torch.dtype) -> MultiHeadLatentAttention:
                 kv_lora_rank=_KV_LORA_RANK,
                 q_lora_rank=_Q_LORA_RANK,
                 qk_down_norm_eps=_NORM_EPS,
-                window_size=(None, None),
+                window=AttentionWindow(None, None),
                 rope_style=RotaryEmbeddingStyle.INTERLEAVED,
             )
             .cuda()

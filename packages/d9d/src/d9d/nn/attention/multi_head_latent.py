@@ -4,7 +4,7 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import WindowSize
+from .sdpa import AttentionWindow
 from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
 from .self_attention import self_attention
 from .types import VarlenMetadata
@@ -70,7 +70,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         kv_lora_rank: int,
         q_lora_rank: int | None,
         qk_down_norm_eps: float,
-        window_size: WindowSize,
+        window: AttentionWindow,
         rope_style: RotaryEmbeddingStyle,
         sdpa_backend: AnySdpaBackendConfig | None = None,
     ):
@@ -85,9 +85,8 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             kv_lora_rank: Rank of the KV latent compression.
             q_lora_rank: Rank of the Q low-rank path. If ``None``, Q is projected directly.
             qk_down_norm_eps: Epsilon for the RMSNorm applied to the KV and Q latent representations.
-            window_size: The keys that a query sees, as ``(left, right)``: at most ``left`` positions before it
-                and at most ``right`` positions after it. ``None`` leaves a side unbounded, e.g. ``(None, 0)`` is
-                causal attention.
+            window: The keys of its segment that a query sees, e.g. ``AttentionWindow(None, 0)`` for causal
+                attention.
             rope_style: Rotary embedding layout style.
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
@@ -102,7 +101,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         self._kv_lora_rank = kv_lora_rank
         self._q_lora_rank = q_lora_rank
         self._scaling = self._qk_head_dim**-0.5
-        self._window_size = window_size
+        self._window = window
 
         self.q_proj: LowRankProjection | nn.Linear
         if q_lora_rank is not None:
@@ -128,7 +127,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(
-            SdpaParameters(window_sizes=(window_size,)),
+            SdpaParameters(windows=(window,)),
             backend_config=sdpa_backend,
         )
 
@@ -177,7 +176,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         _, k_rope = self.rope(k_rope, k_rope, cos, sin)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        out = self_attention(q, k, v, varlen, self._window_size, self._scaling, self.kernel)
+        out = self_attention(q, k, v, varlen, self._window, self._scaling, self.kernel)
         out = out.reshape(b, s, self._n_heads * self._v_head_dim)
         return self.o_proj(out)
 

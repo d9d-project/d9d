@@ -6,14 +6,14 @@ The backends that compute each block are in ``d9d.nn.attention.sdpa.backend``.
 from .function import sdpa
 from .merge import merge_sdpa_outputs, sdpa_sink_gradient
 from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from .window import WindowSize
+from .window import AttentionWindow
 
 __all__ = [
+    "AttentionWindow",
     "SdpaGradients",
     "SdpaKeyBlock",
     "SdpaOutput",
     "SdpaQueries",
-    "WindowSize",
     "merge_sdpa_outputs",
     "sdpa",
     "sdpa_sink_gradient",

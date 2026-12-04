@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..window import WindowSize
+from ..window import AttentionWindow
 
 
 class EagerSdpaBackendConfig(BaseModel):
@@ -77,9 +77,9 @@ class SdpaParameters:
     """Structural parameters of an attention layer that an SDPA backend must support.
 
     Attributes:
-        window_sizes: The window of each key block of the layer, as ``(left, right)``.
+        windows: The window of each key block of the layer.
         needs_lse_gradient: Whether the layer reads the log-sum-exp, so the backward pass gets its gradient.
     """
 
-    window_sizes: tuple[WindowSize, ...]
+    windows: tuple[AttentionWindow, ...]
     needs_lse_gradient: bool = False

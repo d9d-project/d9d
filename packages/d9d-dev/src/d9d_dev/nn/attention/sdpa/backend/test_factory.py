@@ -1,5 +1,6 @@
 import pytest
 import torch
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.attention.sdpa.backend import (
     EagerSdpaBackendConfig,
     FlashAttention2SdpaBackendConfig,
@@ -11,7 +12,7 @@ from d9d.nn.attention.sdpa.backend import (
 from d9d.nn.attention.sdpa.backend import factory as factory_mod
 
 _ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
-_CAUSAL = SdpaParameters(window_sizes=((None, 0),))
+_CAUSAL = SdpaParameters(windows=(AttentionWindow(None, 0),))
 
 
 def _patch_specs(monkeypatch: pytest.MonkeyPatch, available: set[str]) -> None:
@@ -87,24 +88,24 @@ def test_env_var_override(monkeypatch: pytest.MonkeyPatch, payload: str, expecte
 
 @pytest.mark.local
 @pytest.mark.parametrize(
-    ("available", "capability", "window_sizes", "needs_lse_gradient", "expected_cls"),
+    ("available", "capability", "windows", "needs_lse_gradient", "expected_cls"),
     [
         # Flash 4 wins whenever its kernel is present.
-        ({"flash_attn", "flash_attn.cute"}, (8, 0), ((None, -4),), True, _flash4_cls),
+        ({"flash_attn", "flash_attn.cute"}, (8, 0), (AttentionWindow(None, -4),), True, _flash4_cls),
         # Flash 2 serves windows that do not skip keys next to the diagonal.
-        ({"flash_attn"}, (8, 0), ((8, 0), (None, None)), False, _flash2_cls),
+        ({"flash_attn"}, (8, 0), (AttentionWindow(8, 0), AttentionWindow(None, None)), False, _flash2_cls),
         # The PyTorch kernel when no flash package is present.
-        (set(), (8, 0), ((8, 0),), False, _torch_cls),
+        (set(), (8, 0), (AttentionWindow(8, 0),), False, _torch_cls),
         # Eager when the GPU is too old for the PyTorch kernel.
-        (set(), (7, 5), ((8, 0),), False, _eager_cls),
+        (set(), (7, 5), (AttentionWindow(8, 0),), False, _eager_cls),
         # Eager when a window skips keys next to the diagonal and only FA2 kernels are present.
-        ({"flash_attn"}, (8, 0), ((3, 0), (None, -4)), False, _eager_cls),
+        ({"flash_attn"}, (8, 0), (AttentionWindow(3, 0), AttentionWindow(None, -4)), False, _eager_cls),
         # Eager when the layer reads the log-sum-exp and only FA2 kernels are present.
-        ({"flash_attn"}, (8, 0), ((None, 0),), True, _eager_cls),
+        ({"flash_attn"}, (8, 0), (AttentionWindow(None, 0),), True, _eager_cls),
     ],
 )
 def test_auto_detect_priority(
-    monkeypatch: pytest.MonkeyPatch, available, capability, window_sizes, needs_lse_gradient, expected_cls
+    monkeypatch: pytest.MonkeyPatch, available, capability, windows, needs_lse_gradient, expected_cls
 ) -> None:
     # Auto-detection probes the installed flash packages and the GPU, which are faked here. The chosen backend is
     # then built through the public factory.
@@ -114,7 +115,7 @@ def test_auto_detect_priority(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
     backend = build_sdpa_backend(
-        SdpaParameters(window_sizes=window_sizes, needs_lse_gradient=needs_lse_gradient),
+        SdpaParameters(windows=windows, needs_lse_gradient=needs_lse_gradient),
         backend_config=None,
     )
     assert isinstance(backend, expected)

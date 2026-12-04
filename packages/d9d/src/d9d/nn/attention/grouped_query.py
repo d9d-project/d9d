@@ -4,7 +4,7 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import WindowSize
+from .sdpa import AttentionWindow
 from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
 from .self_attention import self_attention
 from .types import VarlenMetadata
@@ -30,7 +30,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         num_key_value_heads: int,
         head_dim: int,
         qk_norm_eps: float | None,
-        window_size: WindowSize,
+        window: AttentionWindow,
         rope_style: RotaryEmbeddingStyle,
         rope_dim: int | None = None,
         enable_output_gate: bool = False,
@@ -45,9 +45,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             num_key_value_heads: Number of key/value heads. If less than ``num_attention_heads``, GQA/MQA is enabled.
             head_dim: Dimensionality of a single attention head.
             qk_norm_eps: Epsilon for the RMSNorm applied to Q and K. If ``None``, normalization is disabled.
-            window_size: The keys that a query sees, as ``(left, right)``: at most ``left`` positions before it
-                and at most ``right`` positions after it. ``None`` leaves a side unbounded, e.g. ``(None, 0)`` is
-                causal attention.
+            window: The keys of its segment that a query sees, e.g. ``AttentionWindow(None, 0)`` for causal
+                attention.
             rope_style: Rotary embedding layout style.
             rope_dim: Dimension of the RoPE sub-vector. If ``None``, RoPE is applied to the full ``head_dim``.
             enable_output_gate: If ``True``, enables sigmoid output gating (Qwen 3.5 style).
@@ -89,10 +88,10 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(
-            params=SdpaParameters(window_sizes=(window_size,)),
+            params=SdpaParameters(windows=(window,)),
             backend_config=sdpa_backend,
         )
-        self._window_size = window_size
+        self._window = window
 
     def _apply_rope(
         self,
@@ -143,7 +142,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
 
         outputs = self_attention(
-            query_states, key_states, value_states, varlen, self._window_size, self._scaling, self.kernel
+            query_states, key_states, value_states, varlen, self._window, self._scaling, self.kernel
         ).reshape(*input_shape, -1)
 
         if self.gate_proj is not None:

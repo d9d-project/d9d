@@ -1,6 +1,6 @@
 import torch
 
-from .sdpa import SdpaKeyBlock, SdpaQueries, WindowSize, sdpa
+from .sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
 from .sdpa.backend import SdpaBackend
 from .types import VarlenMetadata
 
@@ -10,7 +10,7 @@ def self_attention(
     key: torch.Tensor,
     value: torch.Tensor,
     varlen: VarlenMetadata | None,
-    window_size: WindowSize,
+    window: AttentionWindow,
     scale: float,
     backend: SdpaBackend[None, None],
 ) -> torch.Tensor:
@@ -21,7 +21,7 @@ def self_attention(
         key: Shape: ``(batch, seq_len, num_kv_heads, head_dim)``.
         value: Shape: ``(batch, seq_len, num_kv_heads, v_head_dim)``.
         varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment.
-        window_size: The keys of its segment that a query sees.
+        window: The keys of its segment that a query sees.
         scale: The softmax scaling factor.
         backend: The backend that computes attention.
 
@@ -47,6 +47,6 @@ def self_attention(
         cu_seqlens_k=varlen.cu_seqlens,
         max_seqlen_k=varlen.max_seqlen,
         keys_behind=0,
-        window_size=window_size,
+        window=window,
     )
     return sdpa(queries, [keys], backend).out.unflatten(0, (batch, seq_len))

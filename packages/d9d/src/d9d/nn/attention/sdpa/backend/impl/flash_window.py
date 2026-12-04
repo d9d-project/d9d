@@ -1,25 +1,9 @@
 from collections.abc import Sequence
 
-from ...window import WindowSize
+from ...window import AttentionWindow
 
 
-def flash_window_size(window_size: WindowSize, keys_behind: int) -> WindowSize:
-    """Converts a window to the window of a FlashAttention kernel.
-
-    FlashAttention aligns the last query of a segment with its last key, so it measures distances from
-    ``keys_behind``.
-
-    Returns:
-        The window of the kernel. Its sides can be negative.
-    """
-    left, right = window_size
-    return (
-        None if left is None else left - keys_behind,
-        None if right is None else right + keys_behind,
-    )
-
-
-def flash2_window_fits(window_size: WindowSize, keys_behind: int) -> bool:
+def flash2_window_fits(window: AttentionWindow, keys_behind: int) -> bool:
     """Checks whether a FlashAttention 2 kernel can run a window at ``keys_behind``.
 
     The kernel reads a negative window side as unbounded.
@@ -27,12 +11,12 @@ def flash2_window_fits(window_size: WindowSize, keys_behind: int) -> bool:
     Returns:
         Whether ``-right <= keys_behind <= left``.
     """
-    left, right = flash_window_size(window_size, keys_behind)
-    return (left is None or left >= 0) and (right is None or right >= 0)
+    shifted = window.shifted(keys_behind)
+    return (shifted.left is None or shifted.left >= 0) and (shifted.right is None or shifted.right >= 0)
 
 
 def flash2_window_args(
-    window_size: WindowSize, keys_behind: int, max_seqlen_q: int, max_seqlen_k: int
+    window: AttentionWindow, keys_behind: int, max_seqlen_q: int, max_seqlen_k: int
 ) -> tuple[int, int] | None:
     """Converts a window to the window sides of a FlashAttention 2 kernel.
 
@@ -44,9 +28,10 @@ def flash2_window_args(
         The left and right sides, ``-1`` for unbounded, or ``None`` if the kernel cannot run the window for these
         segments.
     """
-    if not flash2_window_fits(window_size, keys_behind):
+    if not flash2_window_fits(window, keys_behind):
         return None
-    left, right = flash_window_size(window_size, keys_behind)
+    shifted = window.shifted(keys_behind)
+    left, right = shifted.left, shifted.right
     # flash_api.cpp turns a right side of at least max_seqlen_k into an unbounded one, and then an unbounded right
     # side next to a finite left side into max_seqlen_k. The first query of a segment needs a right side of up to
     # max_seqlen_q - 1 to reach the first key, so a smaller replacement drops keys. Without keys, nothing is dropped.
@@ -58,7 +43,7 @@ def flash2_window_args(
     return (-1 if left is None else left, -1 if right is None else right)
 
 
-def flash2_serves(window_sizes: Sequence[WindowSize], needs_lse_gradient: bool) -> bool:
+def flash2_serves(windows: Sequence[AttentionWindow], needs_lse_gradient: bool) -> bool:
     """Checks whether a FlashAttention 2 kernel can serve a layer at ``keys_behind`` 0.
 
     A layer has as many queries as keys in each segment, so only the signs of the window sides matter. The kernel
@@ -67,4 +52,4 @@ def flash2_serves(window_sizes: Sequence[WindowSize], needs_lse_gradient: bool) 
     Returns:
         Whether the kernel runs every window and the layer needs no gradient of the log-sum-exp.
     """
-    return not needs_lse_gradient and all(flash2_window_fits(window, 0) for window in window_sizes)
+    return not needs_lse_gradient and all(flash2_window_fits(window, 0) for window in windows)

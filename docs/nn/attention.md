@@ -8,16 +8,16 @@ The `d9d.nn.attention` package provides softmax and linear attention layers. Sof
 
 ### Windows
 
-A softmax attention layer takes a `window_size=(left, right)`, as in FlashAttention and Hugging Face. A query sees the keys of its segment at most `left` positions before it and at most `right` positions after it. `None` leaves a side unbounded, and a negative `right` makes the query skip its last `-right` keys.
+A softmax attention layer takes a `window`, an `AttentionWindow(left, right)` with the sides of FlashAttention and Hugging Face. A query sees the keys of its segment at most `left` positions before it and at most `right` positions after it. `None` leaves a side unbounded, and a negative `right` makes the query skip its last `-right` keys.
 
-| Attention                       | `window_size`  |
-|:--------------------------------|:---------------|
-| Causal                          | `(None, 0)`    |
-| Bidirectional                   | `(None, None)` |
-| Causal window of 1024 keys      | `(1023, 0)`    |
-| All but the last 1024 keys      | `(None, -1024)` |
+| Attention                  | `window`                       |
+|:---------------------------|:-------------------------------|
+| Causal                     | `AttentionWindow(None, 0)`     |
+| Bidirectional              | `AttentionWindow(None, None)`  |
+| Causal window of 1024 keys | `AttentionWindow(1023, 0)`     |
+| All but the last 1024 keys | `AttentionWindow(None, -1024)` |
 
-A window must not be empty, so `-right` must not exceed `left`.
+A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `left`.
 
 ### Grouped-Query Attention
 
@@ -105,6 +105,7 @@ Softmax attention layers take no attention mask. Without `varlen`, every row is 
 import torch
 
 from d9d.nn.attention import GroupedQueryAttention
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.attention.sdpa.backend import TorchSdpaBackendConfig
 from d9d.nn.positional import RotaryEmbeddingProvider, RotaryEmbeddingStyle
 
@@ -120,7 +121,7 @@ attention = GroupedQueryAttention(
     num_key_value_heads=4,
     head_dim=128,
     qk_norm_eps=1e-6,
-    window_size=(None, 0),
+    window=AttentionWindow(None, 0),
     rope_style=RotaryEmbeddingStyle.HALF,
     sdpa_backend=TorchSdpaBackendConfig(),  # Omit to auto-detect
 ).cuda().bfloat16()
@@ -141,17 +142,17 @@ import torch
 from torch import nn
 
 from d9d.nn.attention import VarlenMetadata
-from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from d9d.nn.attention.sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
 from d9d.nn.attention.sdpa.backend import SdpaParameters, build_sdpa_backend
 
-_WINDOWS = ((1023, 0), (None, -1024))
+_WINDOWS = (AttentionWindow(1023, 0), AttentionWindow(None, -1024))
 
 
 class NearFarAttention(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int, head_dim: int):
         super().__init__()
         self.sink_proj = nn.Linear(hidden_size, num_heads)
-        self.kernel = build_sdpa_backend(SdpaParameters(window_sizes=_WINDOWS), backend_config=None)
+        self.kernel = build_sdpa_backend(SdpaParameters(windows=_WINDOWS), backend_config=None)
         self._scale = head_dim**-0.5
 
     def forward(self, hidden, query, key, value, varlen: VarlenMetadata) -> torch.Tensor:
@@ -159,7 +160,7 @@ class NearFarAttention(nn.Module):
         # value: (total, num_kv_heads, v_head_dim), hidden: (total, hidden_size)
         queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale, None, None)
         blocks = [
-            SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, keys_behind=0, window_size=window)
+            SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, keys_behind=0, window=window)
             for window in _WINDOWS
         ]
         return sdpa(queries, blocks, self.kernel, sink=self.sink_proj(hidden).T).out

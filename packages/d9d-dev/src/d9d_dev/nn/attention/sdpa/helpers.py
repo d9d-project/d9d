@@ -2,7 +2,7 @@ import dataclasses
 from collections.abc import Sequence
 
 import torch
-from d9d.nn.attention.sdpa import SdpaKeyBlock, SdpaQueries, WindowSize, sdpa
+from d9d.nn.attention.sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
 from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
 from d9d.pytree import TensorTree
 
@@ -17,7 +17,7 @@ class SdpaCase:
 
     lengths_q: tuple[int, ...]
     lengths_k: tuple[int, ...]
-    window_size: WindowSize
+    window: AttentionWindow
     keys_behind: int = 0
     num_heads: int = 8
     num_kv_heads: int = 2
@@ -34,21 +34,21 @@ class SdpaCase:
 
 
 # Every segment has as many queries as keys, causal.
-CAUSAL = SdpaCase(lengths_q=(40, 24, 64), lengths_k=(40, 24, 64), window_size=(None, 0))
+CAUSAL = SdpaCase(lengths_q=(40, 24, 64), lengths_k=(40, 24, 64), window=AttentionWindow(None, 0))
 # Fewer queries than keys, a segment without queries and a segment without keys.
-RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window_size=(None, 0))
+RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window=AttentionWindow(None, 0))
 # More queries than keys, with the keys before the queries.
-FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window_size=(None, 0), keys_behind=6)
+FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window=AttentionWindow(None, 0), keys_behind=6)
 
 # Cases that a FlashAttention 2 kernel runs: -right <= keys_behind <= left.
 FLASH2_CASES = [
     CAUSAL,
     RAGGED,
-    dataclasses.replace(CAUSAL, window_size=(None, None)),
-    dataclasses.replace(CAUSAL, window_size=(15, 0)),
-    dataclasses.replace(RAGGED, window_size=(8, 3)),
+    dataclasses.replace(CAUSAL, window=AttentionWindow(None, None)),
+    dataclasses.replace(CAUSAL, window=AttentionWindow(15, 0)),
+    dataclasses.replace(RAGGED, window=AttentionWindow(8, 3)),
     dataclasses.replace(RAGGED, keys_behind=4),
-    dataclasses.replace(RAGGED, window_size=(10, 0), keys_behind=3),
+    dataclasses.replace(RAGGED, window=AttentionWindow(10, 0), keys_behind=3),
 ]
 
 
@@ -101,9 +101,9 @@ def to_float(inputs: SdpaInputs) -> SdpaInputs:
     )
 
 
-def eager_backend(window_sizes: tuple[WindowSize, ...], needs_lse_gradient: bool = False) -> SdpaBackend[None, None]:
+def eager_backend(windows: tuple[AttentionWindow, ...], needs_lse_gradient: bool = False) -> SdpaBackend[None, None]:
     return build_sdpa_backend(
-        SdpaParameters(window_sizes=window_sizes, needs_lse_gradient=needs_lse_gradient), EagerSdpaBackendConfig()
+        SdpaParameters(windows=windows, needs_lse_gradient=needs_lse_gradient), EagerSdpaBackendConfig()
     )
 
 
@@ -112,7 +112,7 @@ def run_sdpa(
     case: SdpaCase,
     inputs: SdpaInputs,
     read_lse: bool,
-    window_sizes: Sequence[WindowSize] | None = None,
+    windows: Sequence[AttentionWindow] | None = None,
     query_inputs: TensorTree | None = None,
     common_inputs: TensorTree | None = None,
     wrt: Sequence[torch.Tensor] | None = None,
@@ -133,9 +133,9 @@ def run_sdpa(
             cu_seqlens_k=case.cu_seqlens_k,
             max_seqlen_k=max(case.lengths_k),
             keys_behind=case.keys_behind,
-            window_size=window,
+            window=window,
         )
-        for window in window_sizes or (case.window_size,)
+        for window in windows or (case.window,)
     ]
     result = sdpa(queries, blocks, backend, sink=inputs.sink)
     return _backpropagate(result.out, result.lse, inputs, read_lse, wrt)
@@ -157,7 +157,7 @@ def dense_attention(
     segment_k, position_k = positions(case.cu_seqlens_k, total_k)
     distance = (position_q + case.keys_behind)[:, None] - position_k[None, :]
     visible = segment_q[:, None] == segment_k[None, :]
-    left, right = case.window_size
+    left, right = case.window.left, case.window.right
     if left is not None:
         visible &= distance <= left
     if right is not None:
@@ -199,5 +199,5 @@ def assert_matches_eager(backend: SdpaBackend, case: SdpaCase, read_lse: bool) -
     """Asserts that a backend in ``torch.bfloat16`` matches the eager backend in ``torch.float32``."""
     inputs = build_inputs(case, torch.bfloat16)
     actual = run_sdpa(backend, case, inputs, read_lse)
-    expected = run_sdpa(eager_backend((case.window_size,), read_lse), case, to_float(inputs), read_lse)
+    expected = run_sdpa(eager_backend((case.window,), read_lse), case, to_float(inputs), read_lse)
     assert_results_close(actual, expected, torch.bfloat16)

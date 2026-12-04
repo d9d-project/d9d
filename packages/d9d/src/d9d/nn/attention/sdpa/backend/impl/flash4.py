@@ -9,10 +9,9 @@ import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ...window import WindowSize, validate_window_size
+from ...window import AttentionWindow
 from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
-from .flash_window import flash_window_size
 from .kernel_inputs import kernel_head_dim, pad_head_dim, unpad_head_dim
 
 # The backward preprocess kernel of FA4 needs a head dimension that is a multiple of 32. Other head dimensions hit
@@ -41,14 +40,14 @@ class _KernelMask:
     ``seqused_k`` or ``seqused_q``, which also moves the last key or query it aligns the window to.
 
     Attributes:
-        window_size: The window of the kernel, without negative sides.
+        window: The window of the kernel, without negative sides.
         seqused_q: The queries of every segment that the kernel computes, or ``None`` for all.
         seqused_k: The keys of every segment that the kernel reads, or ``None`` for all.
         skipped_q: The queries that the kernel does not write, or ``None``. Shape: ``(total_q,)``.
         skipped_k: The keys that the kernel does not write gradients for, or ``None``. Shape: ``(total_k,)``.
     """
 
-    window_size: WindowSize
+    window: AttentionWindow
     seqused_q: torch.Tensor | None = None
     seqused_k: torch.Tensor | None = None
     skipped_q: torch.Tensor | None = None
@@ -56,21 +55,22 @@ class _KernelMask:
 
     @classmethod
     def build(cls, queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> "_KernelMask":
-        left, right = flash_window_size(keys.window_size, keys.keys_behind)
+        shifted = keys.window.shifted(keys.keys_behind)
+        left, right = shifted.left, shifted.right
         # A window that is not empty has left + right >= 0, so at most one side is negative.
         if right is not None and right < 0:
             return cls(
-                window_size=(None if left is None else left + right, 0),
+                window=AttentionWindow(None if left is None else left + right, 0),
                 seqused_k=_used_lengths(keys.cu_seqlens_k, -right),
                 skipped_k=_last_tokens(keys.cu_seqlens_k, keys.key.shape[0], -right),
             )
         if left is not None and left < 0:
             return cls(
-                window_size=(0, None if right is None else left + right),
+                window=AttentionWindow(0, None if right is None else left + right),
                 seqused_q=_used_lengths(queries.cu_seqlens_q, -left),
                 skipped_q=_last_tokens(queries.cu_seqlens_q, queries.query.shape[0], -left),
             )
-        return cls(window_size=(left, right))
+        return cls(window=shifted)
 
 
 class FlashAttention4Sdpa(SdpaBackend[None, None]):
@@ -85,12 +85,7 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
         Args:
             config: Backend configuration.
             params: Structural layer parameters.
-
-        Raises:
-            ValueError: If a window of ``params`` is empty.
         """
-        for window_size in params.window_sizes:
-            validate_window_size(window_size)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
@@ -106,8 +101,8 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
             max_seqlen_q=queries.max_seqlen_q,
             max_seqlen_k=keys.max_seqlen_k,
             softmax_scale=queries.scale,
-            window_size_left=mask.window_size[0],
-            window_size_right=mask.window_size[1],
+            window_size_left=mask.window.left,
+            window_size_right=mask.window.right,
             return_lse=True,
         )
         out = unpad_head_dim(out, keys.value.shape[-1])
@@ -138,8 +133,8 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
             dout=pad_head_dim(grad_out.to(dtype), head_dim),
             lse=merged.lse,
             softmax_scale=queries.scale,
-            window_size_left=mask.window_size[0],
-            window_size_right=mask.window_size[1],
+            window_size_left=mask.window.left,
+            window_size_right=mask.window.right,
             cu_seqlens_q=queries.cu_seqlens_q,
             cu_seqlens_k=keys.cu_seqlens_k,
             seqused_q=mask.seqused_q,
