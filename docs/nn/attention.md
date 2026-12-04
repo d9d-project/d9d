@@ -42,11 +42,11 @@ Attention layers pass the scaled dot-product computation to a backend. A backend
 | `kind`                | Library                                                          | Windows                         | Gradient of the log-sum-exp | Extra                                 |
 |:----------------------|:-----------------------------------------------------------------|:--------------------------------|:----------------------------|:--------------------------------------|
 | `"flash_attention_4"` | [FlashAttention 4](https://github.com/Dao-AILab/flash-attention) | All                             | Yes                         | `d9d[backend-sdpa-flash-attention-4]` |
-| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | `-right <= end_distance <= left` | No                          | `d9d[backend-sdpa-flash-attention-2]` |
-| `"torch"`             | The FlashAttention 2 kernel built into PyTorch                   | `-right <= end_distance <= left` | No                          | -                                     |
+| `"flash_attention_2"` | [FlashAttention 2](https://github.com/Dao-AILab/flash-attention) | `-right <= keys_behind <= left` | No                          | `d9d[backend-sdpa-flash-attention-2]` |
+| `"torch"`             | The FlashAttention 2 kernel built into PyTorch                   | `-right <= keys_behind <= left` | No                          | -                                     |
 | `"eager"`             | Plain PyTorch ops                                                | All                             | Yes                         | -                                     |
 
-`end_distance` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the FlashAttention 2 kernels run every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The FlashAttention 2 kernels raise if they cannot run it.
+`keys_behind` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the FlashAttention 2 kernels run every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The FlashAttention 2 kernels raise if they cannot run it.
 
 The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and pads the segments to the longest one, so use it as a fallback and as a correctness reference for the other backends.
 
@@ -69,7 +69,7 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 ### Key Blocks and Sinks
 
-`sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `end_distance`: the position of the last query minus the position of the last key. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance, and context parallelism can merge the keys of other ranks.
+`sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance, and context parallelism can merge the keys of other ranks.
 
 `sdpa()` merges the blocks with their log-sum-exp and saves only the merged result for the backward pass. No query may see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
 
@@ -157,7 +157,7 @@ class NearFarAttention(nn.Module):
         # query, key, value: (total, num_heads, head_dim), hidden: (total, hidden_size)
         queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale)
         blocks = [
-            SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, end_distance=0, window_size=window)
+            SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, keys_behind=0, window_size=window)
             for window in _WINDOWS
         ]
         return sdpa(queries, blocks, self.kernel, sink=self.sink_proj(hidden).T).out

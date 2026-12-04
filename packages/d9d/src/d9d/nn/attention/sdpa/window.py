@@ -15,19 +15,19 @@ def validate_window_size(window_size: WindowSize) -> None:
         raise ValueError(f"The window window_size ({window_size}) is empty. -right must not exceed left.")
 
 
-def flash_window_size(window_size: WindowSize, end_distance: int) -> WindowSize:
+def flash_window_size(window_size: WindowSize, keys_behind: int) -> WindowSize:
     """Converts a window to the window of a FlashAttention kernel.
 
     FlashAttention aligns the last query of a segment with its last key, so it measures distances from
-    ``end_distance``.
+    ``keys_behind``.
 
     Returns:
         The window of the kernel. Its sides can be negative.
     """
     left, right = window_size
     return (
-        None if left is None else left - end_distance,
-        None if right is None else right + end_distance,
+        None if left is None else left - keys_behind,
+        None if right is None else right + keys_behind,
     )
 
 
@@ -47,19 +47,19 @@ class Flash2WindowArgs:
 
 
 def flash2_window_args(
-    window_size: WindowSize, end_distance: int, max_seqlen_q: int, max_seqlen_k: int
+    window_size: WindowSize, keys_behind: int, max_seqlen_q: int, max_seqlen_k: int
 ) -> Flash2WindowArgs | None:
     """Converts a window to the mask arguments of a FlashAttention 2 kernel.
 
     The kernel reads a negative window side as unbounded, so it runs a window only if
-    ``-right <= end_distance <= left``. It also replaces a right side of at least ``max_seqlen_k``, or a missing one
+    ``-right <= keys_behind <= left``. It also replaces a right side of at least ``max_seqlen_k``, or a missing one
     next to a finite left side, so it runs such a window only if the replacement still reaches the first key of
     every query.
 
     Returns:
         The mask arguments, or ``None`` if the kernel cannot run the window for these segments.
     """
-    left, right = flash_window_size(window_size, end_distance)
+    left, right = flash_window_size(window_size, keys_behind)
     if (left is not None and left < 0) or (right is not None and right < 0):
         return None
     # The causal mask skips the window checks of the kernel.
@@ -80,7 +80,7 @@ def flash2_window_args(
 
 
 def flash2_serves(window_sizes: Sequence[WindowSize], needs_lse_gradient: bool) -> bool:
-    """Checks whether a FlashAttention 2 kernel can serve a layer at ``end_distance`` 0.
+    """Checks whether a FlashAttention 2 kernel can serve a layer at ``keys_behind`` 0.
 
     The kernel has no input for the gradient of the log-sum-exp.
 

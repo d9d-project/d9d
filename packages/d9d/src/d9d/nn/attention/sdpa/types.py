@@ -40,8 +40,8 @@ class SdpaKeyBlock:
         cu_seqlens_k: The first key of each segment, then ``total_k``, in ``torch.int32`` on the device.
             Shape: ``(num_segments + 1,)``.
         max_seqlen_k: The largest number of keys of a segment.
-        end_distance: The position of the last query minus the position of the last key, the same for every segment
-            with keys.
+        keys_behind: How many positions the last key is behind the last query, the same for every segment with
+            keys.
         window_size: The keys of its segment that a query sees, as ``(left, right)``.
     """
 
@@ -49,7 +49,7 @@ class SdpaKeyBlock:
     value: torch.Tensor
     cu_seqlens_k: torch.Tensor
     max_seqlen_k: int
-    end_distance: int
+    keys_behind: int
     window_size: tuple[int | None, int | None]
 
 

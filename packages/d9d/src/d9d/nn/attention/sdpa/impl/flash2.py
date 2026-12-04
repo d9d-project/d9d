@@ -28,7 +28,7 @@ _HEAD_DIM_MULTIPLE = 8
 class FlashAttention2Sdpa(SdpaBackend):
     """Scaled dot-product attention that uses FlashAttention 2.
 
-    The kernel runs a window only if ``-right <= end_distance <= left`` and takes no gradient of the log-sum-exp.
+    The kernel runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
     """
 
     def __init__(self, config: FlashAttention2SdpaBackendConfig, params: SdpaParameters) -> None:
@@ -39,7 +39,7 @@ class FlashAttention2Sdpa(SdpaBackend):
             params: Structural layer parameters.
 
         Raises:
-            ValueError: If the backend cannot serve ``params`` at ``end_distance`` 0.
+            ValueError: If the backend cannot serve ``params`` at ``keys_behind`` 0.
         """
         check_flash2_params(params, _NAME)
 

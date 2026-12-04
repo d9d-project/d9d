@@ -25,7 +25,7 @@ class TorchSdpa(SdpaBackend):
 
     The backend calls the aten operators directly, because ``torch.nn.attention.varlen_attn()`` takes no merged
     output in its backward pass. The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or
-    ``torch.bfloat16`` inputs. It runs a window only if ``-right <= end_distance <= left`` and takes no gradient of
+    ``torch.bfloat16`` inputs. It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of
     the log-sum-exp.
     """
 
@@ -37,7 +37,7 @@ class TorchSdpa(SdpaBackend):
             params: Structural layer parameters.
 
         Raises:
-            ValueError: If the backend cannot serve ``params`` at ``end_distance`` 0.
+            ValueError: If the backend cannot serve ``params`` at ``keys_behind`` 0.
         """
         check_flash2_params(params, _NAME)
 

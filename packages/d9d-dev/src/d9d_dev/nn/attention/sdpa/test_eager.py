@@ -27,8 +27,8 @@ from d9d_dev.nn.helper import forward_tolerance_for
         dataclasses.replace(RAGGED, window_size=(3, 2)),
         # Only the keys at least 4 positions back.
         dataclasses.replace(RAGGED, window_size=(None, -4)),
-        dataclasses.replace(RAGGED, window_size=(6, -2), end_distance=3),
-        dataclasses.replace(RAGGED, end_distance=4),
+        dataclasses.replace(RAGGED, window_size=(6, -2), keys_behind=3),
+        dataclasses.replace(RAGGED, keys_behind=4),
         FEW_KEYS,
         dataclasses.replace(FEW_KEYS, window_size=(6, None)),
     ],

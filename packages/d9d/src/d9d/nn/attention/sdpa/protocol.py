@@ -25,7 +25,7 @@ class SdpaBackend(Protocol):
             The output and the log-sum-exp of this block.
 
         Raises:
-            ValueError: If the kernel cannot run the window at this ``end_distance``.
+            ValueError: If the kernel cannot run the window at this ``keys_behind``.
         """
         ...
 
@@ -51,6 +51,6 @@ class SdpaBackend(Protocol):
             only this call, so the caller sums it over the calls.
 
         Raises:
-            ValueError: If the kernel cannot run the window at this ``end_distance``, or cannot take ``grad_lse``.
+            ValueError: If the kernel cannot run the window at this ``keys_behind``, or cannot take ``grad_lse``.
         """
         ...

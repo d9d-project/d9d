@@ -17,8 +17,8 @@ from d9d.nn.attention.sdpa.impl.flash4 import FlashAttention4Sdpa
         *FLASH2_CASES,
         # Windows that a FlashAttention 2 kernel cannot run.
         dataclasses.replace(RAGGED, window_size=(None, -4)),
-        dataclasses.replace(RAGGED, window_size=(3, 0), end_distance=4),
-        dataclasses.replace(RAGGED, window_size=(6, -2), end_distance=3),
+        dataclasses.replace(RAGGED, window_size=(3, 0), keys_behind=4),
+        dataclasses.replace(RAGGED, window_size=(6, -2), keys_behind=3),
         FEW_KEYS,
         dataclasses.replace(FEW_KEYS, window_size=(6, None)),
     ],

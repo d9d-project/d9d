@@ -21,7 +21,7 @@ class SdpaCase:
     lengths_q: tuple[int, ...]
     lengths_k: tuple[int, ...]
     window_size: tuple[int | None, int | None]
-    end_distance: int = 0
+    keys_behind: int = 0
     num_heads: int = 8
     num_kv_heads: int = 2
     head_dim: int = 72
@@ -41,7 +41,7 @@ CAUSAL = SdpaCase(lengths_q=(40, 24, 64), lengths_k=(40, 24, 64), window_size=(N
 # Fewer queries than keys, a segment without queries and a segment without keys.
 RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window_size=(None, 0))
 # More queries than keys, with the keys before the queries.
-FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window_size=(None, 0), end_distance=6)
+FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window_size=(None, 0), keys_behind=6)
 
 
 @dataclasses.dataclass
@@ -88,7 +88,7 @@ def key_block(case: SdpaCase, inputs: SdpaInputs, window_size: tuple[int | None,
         value=inputs.value,
         cu_seqlens_k=case.cu_seqlens_k,
         max_seqlen_k=max(case.lengths_k),
-        end_distance=case.end_distance,
+        keys_behind=case.keys_behind,
         window_size=window_size,
     )
 
@@ -124,7 +124,7 @@ def dense_attention(case: SdpaCase, inputs: SdpaInputs, read_lse: bool) -> SdpaR
 
     segment_q, position_q = positions(case.cu_seqlens_q, total_q)
     segment_k, position_k = positions(case.cu_seqlens_k, total_k)
-    distance = (position_q + case.end_distance)[:, None] - position_k[None, :]
+    distance = (position_q + case.keys_behind)[:, None] - position_k[None, :]
     visible = segment_q[:, None] == segment_k[None, :]
     left, right = case.window_size
     if left is not None:
@@ -164,15 +164,15 @@ def assert_results_close(actual: SdpaResults, expected: SdpaResults, atol: float
         torch.testing.assert_close(grad.float(), expected_grad.float(), atol=atol, rtol=rtol)
 
 
-# Cases that a FlashAttention 2 kernel runs: -right <= end_distance <= left.
+# Cases that a FlashAttention 2 kernel runs: -right <= keys_behind <= left.
 FLASH2_CASES = [
     CAUSAL,
     RAGGED,
     dataclasses.replace(CAUSAL, window_size=(None, None)),
     dataclasses.replace(CAUSAL, window_size=(15, 0)),
     dataclasses.replace(RAGGED, window_size=(8, 3)),
-    dataclasses.replace(RAGGED, end_distance=4),
-    dataclasses.replace(RAGGED, window_size=(10, 0), end_distance=3),
+    dataclasses.replace(RAGGED, keys_behind=4),
+    dataclasses.replace(RAGGED, window_size=(10, 0), keys_behind=3),
 ]
 
 

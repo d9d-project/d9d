@@ -42,7 +42,7 @@ def test_rejects_layer_it_cannot_serve(window_size, needs_lse_gradient) -> None:
 @pytest.mark.parametrize(
     "case",
     [
-        dataclasses.replace(RAGGED, window_size=(3, 0), end_distance=4),
+        dataclasses.replace(RAGGED, window_size=(3, 0), keys_behind=4),
         # The kernel would replace the right side and let early queries see later keys.
         FEW_KEYS,
     ],

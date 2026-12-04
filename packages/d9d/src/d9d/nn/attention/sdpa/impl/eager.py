@@ -86,8 +86,8 @@ def _scores(queries: SdpaQueries, keys: SdpaKeyBlock) -> _Scores:
     key = k_padding.pad(keys.key).repeat_interleave(groups, dim=2)
     value = k_padding.pad(keys.value).repeat_interleave(groups, dim=2)
 
-    # The distance from a query to a key. The last key of a segment is at 0, its last query at end_distance.
-    distance = (q_padding.position + keys.end_distance)[:, :, None] - k_padding.position[:, None, :]
+    # The distance from a query to a key. The last key of a segment is at 0, its last query at keys_behind.
+    distance = (q_padding.position + keys.keys_behind)[:, :, None] - k_padding.position[:, None, :]
     visible = q_padding.valid[:, :, None] & k_padding.valid[:, None, :]
     left, right = keys.window_size
     if left is not None:

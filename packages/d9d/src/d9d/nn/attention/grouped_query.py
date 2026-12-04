@@ -161,7 +161,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             value=value_states.flatten(0, 1),
             cu_seqlens_k=segments.cu_seqlens,
             max_seqlen_k=segments.max_seqlen,
-            end_distance=0,
+            keys_behind=0,
             window_size=self._window_size,
         )
         outputs = sdpa(queries, [keys], self.kernel).out.reshape(*input_shape, -1)

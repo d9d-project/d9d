@@ -195,7 +195,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             value=v.flatten(0, 1),
             cu_seqlens_k=segments.cu_seqlens,
             max_seqlen_k=segments.max_seqlen,
-            end_distance=0,
+            keys_behind=0,
             window_size=self._window_size,
         )
         out = sdpa(queries, [keys], self.kernel).out

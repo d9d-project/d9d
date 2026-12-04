@@ -74,7 +74,7 @@ def check_flash2_params(params: SdpaParameters, backend_name: str) -> None:
     """Checks that a backend with a FlashAttention 2 kernel serves a layer.
 
     Raises:
-        ValueError: If a window is empty, the kernel cannot run a window at ``end_distance`` 0, or the layer needs the
+        ValueError: If a window is empty, the kernel cannot run a window at ``keys_behind`` 0, or the layer needs the
             gradient of the log-sum-exp.
     """
     for window_size in params.window_sizes:
@@ -94,12 +94,12 @@ def flash2_args_for(queries: SdpaQueries, keys: SdpaKeyBlock, backend_name: str)
         ValueError: If the kernel cannot run the window of the block for these segments.
     """
     validate_window_size(keys.window_size)
-    args = flash2_window_args(keys.window_size, keys.end_distance, queries.max_seqlen_q, keys.max_seqlen_k)
+    args = flash2_window_args(keys.window_size, keys.keys_behind, queries.max_seqlen_q, keys.max_seqlen_k)
     if args is None:
         raise ValueError(
-            f"The {backend_name} backend cannot run window_size ({keys.window_size}) at end_distance "
-            f"({keys.end_distance}) with max_seqlen_q ({queries.max_seqlen_q}) and max_seqlen_k "
-            f"({keys.max_seqlen_k}). It needs -right <= end_distance <= left, and a window that reaches the first "
+            f"The {backend_name} backend cannot run window_size ({keys.window_size}) at keys_behind "
+            f"({keys.keys_behind}) with max_seqlen_q ({queries.max_seqlen_q}) and max_seqlen_k "
+            f"({keys.max_seqlen_k}). It needs -right <= keys_behind <= left, and a window that reaches the first "
             f"key of every query. Use the FlashAttention 4 or eager backend."
         )
     return args

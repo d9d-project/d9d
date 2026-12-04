@@ -54,7 +54,7 @@ class _KernelMask:
 
     @classmethod
     def build(cls, queries: SdpaQueries, keys: SdpaKeyBlock) -> "_KernelMask":
-        left, right = flash_window_size(keys.window_size, keys.end_distance)
+        left, right = flash_window_size(keys.window_size, keys.keys_behind)
         # A window that is not empty has left + right >= 0, so at most one side is negative.
         if right is not None and right < 0:
             return cls(
