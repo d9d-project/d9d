@@ -50,8 +50,6 @@ Attention layers pass the scaled dot-product computation to a backend. A backend
 
 The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and pads the segments to the longest one, so use it as a fallback and as a correctness reference for the other backends.
 
-The FlashAttention backends call internal functions of FlashAttention, because only they take a merged result in the backward pass. These functions can change between releases, so `d9d[backend-sdpa-flash-attention-4]` pins one version of `flash-attn-4`.
-
 ### Backend Selection
 
 A layer picks its backend in this order:
