@@ -10,90 +10,42 @@ from .backend import SdpaBackend
 from .merge import merge_sdpa_outputs, sdpa_sink_gradient
 from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
 
+_Inputs = tuple[SdpaQueries[Any, Any], list[SdpaKeyBlock], torch.Tensor | None]
 
-@dataclasses.dataclass(frozen=True)
-class _InputLayout:
-    """The order of the differentiable tensors that ``_SdpaFunction`` takes as separate arguments.
 
-    Autograd tracks only tensors passed directly to ``apply()``, so the inputs are flattened in this order: the
-    query, the leaves of ``query_inputs``, the leaves of ``common_inputs``, the key and the value of every block,
-    and the sink.
+def _sum_gradients(inputs: TensorTree | None, gradients: Sequence[TensorTree | None]) -> TensorTree | None:
+    """Sums the gradients of extra inputs over the key blocks.
+
+    Returns:
+        The sum, in the structure of ``inputs``. ``None`` if ``inputs`` is ``None``.
+
+    Raises:
+        ValueError: If a gradient has another structure than ``inputs``.
     """
-
-    queries: SdpaQueries[Any, Any]
-    keys: tuple[SdpaKeyBlock, ...]
-    query_inputs_spec: PyTreeSpec
-    num_query_inputs: int
-    common_inputs_spec: PyTreeSpec
-    num_common_inputs: int
-    has_sink: bool
-
-    @staticmethod
-    def _tensor_leaves(tree: TensorTree | None) -> tuple[list[torch.Tensor], PyTreeSpec]:
-        leaves, spec = tree_flatten(tree)
-        return cast(list[torch.Tensor], leaves), spec
-
-    @classmethod
-    def flatten(
-        cls, queries: SdpaQueries[Any, Any], keys: Sequence[SdpaKeyBlock], sink: torch.Tensor | None
-    ) -> tuple["_InputLayout", list[torch.Tensor]]:
-        query_inputs, query_inputs_spec = cls._tensor_leaves(queries.query_inputs)
-        common_inputs, common_inputs_spec = cls._tensor_leaves(queries.common_inputs)
-        tensors = [queries.query, *query_inputs, *common_inputs]
-        for block in keys:
-            tensors += [block.key, block.value]
-        if sink is not None:
-            tensors.append(sink)
-        # The templates keep only the metadata. The tensors go through save_for_backward(), so that saved tensor
-        # hooks, e.g. activation offloading, see them.
-        placeholder = queries.query.new_empty(0)
-        layout = cls(
-            queries=dataclasses.replace(queries, query=placeholder, query_inputs=None, common_inputs=None),
-            keys=tuple(dataclasses.replace(block, key=placeholder, value=placeholder) for block in keys),
-            query_inputs_spec=query_inputs_spec,
-            num_query_inputs=len(query_inputs),
-            common_inputs_spec=common_inputs_spec,
-            num_common_inputs=len(common_inputs),
-            has_sink=sink is not None,
-        )
-        return layout, tensors
-
-    def unflatten(
-        self, tensors: Sequence[torch.Tensor]
-    ) -> tuple[SdpaQueries[Any, Any], list[SdpaKeyBlock], torch.Tensor | None]:
-        query, *rest = tensors
-        query_inputs = rest[: self.num_query_inputs]
-        rest = rest[self.num_query_inputs :]
-        common_inputs = rest[: self.num_common_inputs]
-        rest = rest[self.num_common_inputs :]
-
-        queries = dataclasses.replace(
-            self.queries,
-            query=query,
-            query_inputs=tree_unflatten(self.query_inputs_spec, query_inputs),
-            common_inputs=tree_unflatten(self.common_inputs_spec, common_inputs),
-        )
-        keys = [dataclasses.replace(block, key=rest[2 * i], value=rest[2 * i + 1]) for i, block in enumerate(self.keys)]
-        sink = rest[-1] if self.has_sink else None
-        return queries, keys, sink
-
-
-def _sum_leaves(trees: Sequence[TensorTree | None], num_leaves: int) -> list[torch.Tensor | None]:
-    total: list[torch.Tensor | None] = [None] * num_leaves
-    for tree in trees:
-        if tree is None:
-            continue
-        leaves, _ = tree_flatten(tree)
-        for i, leaf in enumerate(cast(list[torch.Tensor], leaves)):
-            previous = total[i]
-            total[i] = leaf if previous is None else previous + leaf
-    return total
+    input_spec = tree_flatten(inputs)[1]
+    total: list[torch.Tensor] | None = None
+    for gradient in gradients:
+        leaves, spec = tree_flatten(gradient)
+        if spec != input_spec:
+            raise ValueError(
+                f"The backend returned gradients of the structure ({spec}) for extra inputs of the structure "
+                f"({input_spec}). Return a gradient for every tensor of the extra inputs."
+            )
+        tensors = cast(list[torch.Tensor], leaves)
+        total = tensors if total is None else [a + b for a, b in zip(total, tensors, strict=True)]
+    return tree_unflatten(input_spec, total) if total is not None else None
 
 
 class _SdpaFunction(torch.autograd.Function):
+    """Autograd function of ``sdpa()``.
+
+    Autograd tracks only tensors passed directly to ``apply()``, so ``sdpa()`` passes the leaves of all its inputs
+    and their structure.
+    """
+
     @staticmethod
-    def forward(ctx: Any, backend: SdpaBackend[Any, Any], layout: _InputLayout, *tensors: torch.Tensor) -> Any:
-        queries, keys, sink = layout.unflatten(tensors)
+    def forward(ctx: Any, backend: SdpaBackend[Any, Any], spec: PyTreeSpec, *leaves: Any) -> Any:
+        queries, keys, sink = cast(_Inputs, tree_unflatten(spec, list(leaves)))
         outputs = [backend.forward(queries, block) for block in keys]
 
         if len(outputs) == 1 and sink is None:
@@ -102,9 +54,12 @@ class _SdpaFunction(torch.autograd.Function):
             # Save and return the output in the dtype of the values, as a single kernel call does.
             merged = merge_sdpa_outputs(outputs, sink, dtype=keys[0].value.dtype)
 
-        ctx.save_for_backward(*tensors, merged.out, merged.lse)
+        # The tensors go through save_for_backward(), so that saved tensor hooks, e.g. activation offloading, see
+        # them. The context keeps the other leaves, with None in place of a tensor: a PyTree never has a None leaf.
+        ctx.save_for_backward(*(leaf for leaf in leaves if isinstance(leaf, torch.Tensor)), merged.out, merged.lse)
+        ctx.other_leaves = [None if isinstance(leaf, torch.Tensor) else leaf for leaf in leaves]
         ctx.backend = backend
-        ctx.layout = layout
+        ctx.spec = spec
         ctx.set_materialize_grads(False)
         return merged.out, merged.lse
 
@@ -112,9 +67,10 @@ class _SdpaFunction(torch.autograd.Function):
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> Any:
         grad_out, grad_lse = grad_outputs
         backend: SdpaBackend[Any, Any] = ctx.backend
-        layout: _InputLayout = ctx.layout
         *tensors, out, lse = ctx.saved_tensors
-        queries, keys, sink = layout.unflatten(tensors)
+        saved = iter(tensors)
+        leaves = [next(saved) if leaf is None else leaf for leaf in ctx.other_leaves]
+        queries, keys, sink = cast(_Inputs, tree_unflatten(ctx.spec, leaves))
         merged = SdpaOutput(out=out, lse=lse)
 
         if grad_out is None:
@@ -124,19 +80,26 @@ class _SdpaFunction(torch.autograd.Function):
             backend.backward(queries, block, merged, grad_out, grad_lse) for block in keys
         ]
 
-        grad_query = gradients[0].query
-        for gradient in gradients[1:]:
-            grad_query = grad_query + gradient.query
+        # The gradients in the structure of the inputs. The fields without a gradient keep their input values, and
+        # needs_input_grad drops them below.
+        grad_queries = dataclasses.replace(
+            queries,
+            query=sum((g.query for g in gradients[1:]), start=gradients[0].query),
+            query_inputs=_sum_gradients(queries.query_inputs, [g.query_inputs for g in gradients]),
+            common_inputs=_sum_gradients(queries.common_inputs, [g.common_inputs for g in gradients]),
+        )
+        grad_keys = [
+            dataclasses.replace(block, key=gradient.key, value=gradient.value)
+            for block, gradient in zip(keys, gradients, strict=True)
+        ]
+        grad_sink = sdpa_sink_gradient(merged, grad_out, grad_lse, sink) if sink is not None else None
+        grad_leaves, _ = tree_flatten((grad_queries, grad_keys, grad_sink))
 
-        grad_inputs: list[torch.Tensor | None] = [grad_query]
-        grad_inputs += _sum_leaves([g.query_inputs for g in gradients], layout.num_query_inputs)
-        grad_inputs += _sum_leaves([g.common_inputs for g in gradients], layout.num_common_inputs)
-        for gradient in gradients:
-            grad_inputs += [gradient.key, gradient.value]
-        if sink is not None:
-            grad_inputs.append(sdpa_sink_gradient(merged, grad_out, grad_lse, sink))
-
-        return None, None, *grad_inputs
+        return (
+            None,
+            None,
+            *(grad if needed else None for grad, needed in zip(grad_leaves, ctx.needs_input_grad[2:], strict=True)),
+        )
 
 
 def sdpa(
@@ -166,6 +129,6 @@ def sdpa(
     if not keys:
         raise ValueError("sdpa() needs at least one key block.")
 
-    layout, tensors = _InputLayout.flatten(queries, keys, sink)
-    out, lse = _SdpaFunction.apply(backend, layout, *tensors)
+    leaves, spec = tree_flatten((queries, list(keys), sink))
+    out, lse = _SdpaFunction.apply(backend, spec, *leaves)
     return SdpaOutput(out=out, lse=lse)
