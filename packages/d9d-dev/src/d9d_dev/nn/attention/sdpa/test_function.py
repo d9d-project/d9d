@@ -37,7 +37,7 @@ def test_key_blocks_and_sink_make_one_softmax(case, sink, read_lse) -> None:
     inputs = build_inputs(case, torch.float32, sink_shape[sink])
 
     assert_results_close(
-        run_sdpa(eager_backend(_NEAR_FAR, read_lse), case, inputs, read_lse, windows=_NEAR_FAR),
+        run_sdpa(eager_backend(), case, inputs, read_lse, windows=_NEAR_FAR),
         dense_attention(case, inputs, read_lse),
         torch.float32,
     )
@@ -86,7 +86,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
     wrt = [*inputs.leaves(), query_scale, key_scale]
 
     actual = run_sdpa(
-        _ScalingKernel(eager_backend(_NEAR_FAR, read_lse)),
+        _ScalingKernel(eager_backend()),
         case,
         inputs,
         read_lse,
@@ -101,7 +101,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
 
 @pytest.mark.local
 def test_rejects_invalid_calls() -> None:
-    backend = eager_backend(())
+    backend = eager_backend()
     queries = SdpaQueries(torch.zeros(1, 1, 8), torch.tensor([0, 1], dtype=torch.int32), 1, 1.0, None, None)
     with pytest.raises(ValueError, match="at least one key block"):
         sdpa(queries, [], backend)

@@ -1,9 +1,6 @@
-import dataclasses
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
-from ..window import AttentionWindow
 
 
 class EagerSdpaBackendConfig(BaseModel):
@@ -70,16 +67,3 @@ AnySdpaBackendConfig = Annotated[
     | EagerSdpaBackendConfig,
     Field(discriminator="kind"),
 ]
-
-
-@dataclasses.dataclass(kw_only=True)
-class SdpaParameters:
-    """Structural parameters of an attention layer that an SDPA backend must support.
-
-    Attributes:
-        windows: The window of each key block of the layer.
-        needs_lse_gradient: Whether the layer reads the log-sum-exp, so the backward pass gets its gradient.
-    """
-
-    windows: tuple[AttentionWindow, ...]
-    needs_lse_gradient: bool = False

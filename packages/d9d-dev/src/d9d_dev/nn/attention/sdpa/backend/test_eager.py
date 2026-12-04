@@ -34,7 +34,7 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 )
 @pytest.mark.parametrize("read_lse", [False, True])
 def test_matches_dense_attention(case, read_lse) -> None:
-    backend = eager_backend((case.window,), read_lse)
+    backend = eager_backend()
     inputs = build_inputs(case, torch.float32)
 
     assert_results_close(

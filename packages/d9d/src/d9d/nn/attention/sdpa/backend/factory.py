@@ -9,7 +9,6 @@ from .config import (
     EagerSdpaBackendConfig,
     FlashAttention2SdpaBackendConfig,
     FlashAttention4SdpaBackendConfig,
-    SdpaParameters,
     TorchSdpaBackendConfig,
 )
 from .protocol import SdpaBackend
@@ -22,7 +21,7 @@ def _has_torch_flash_kernel() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 
 
-def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
+def _auto_detect_sdpa_backend() -> AnySdpaBackendConfig:
     forced = os.environ.get(_ENV_VAR)
 
     if forced is not None:
@@ -35,58 +34,49 @@ def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
         return FlashAttention4SdpaBackendConfig()
 
     if has_flash_attn:
-        from .impl.flash2 import FlashAttention2Sdpa  # ruff: ignore[import-outside-top-level]
-
-        if FlashAttention2Sdpa.serves(params):
-            return FlashAttention2SdpaBackendConfig()
+        return FlashAttention2SdpaBackendConfig()
 
     if _has_torch_flash_kernel():
-        from .impl.torch_sdpa import TorchSdpa  # ruff: ignore[import-outside-top-level]
-
-        if TorchSdpa.serves(params):
-            return TorchSdpaBackendConfig()
+        return TorchSdpaBackendConfig()
 
     return EagerSdpaBackendConfig()
 
 
-def build_sdpa_backend(
-    params: SdpaParameters,
-    backend_config: AnySdpaBackendConfig | None,
-) -> SdpaBackend[None, None]:
+def build_sdpa_backend(backend_config: AnySdpaBackendConfig | None) -> SdpaBackend[None, None]:
     """Builds the SDPA backend for the given configuration.
 
     If ``backend_config`` is ``None``, the backend config is read from the ``D9D_BACKEND_AUTO_SDPA``
     environment variable (a JSON backend config). If the variable is not set, the factory picks the first
-    installed backend that serves ``params``, in this order: FlashAttention 4, FlashAttention 2, PyTorch, eager.
+    installed backend in this order: FlashAttention 4, FlashAttention 2, PyTorch on a GPU of compute capability 8.0
+    or higher, eager. A backend raises at a call that its kernel cannot run.
 
     Args:
-        params: Structural layer parameters the backend must support.
         backend_config: Explicit SDPA backend configuration, or ``None`` to auto-detect.
 
     Returns:
         The SDPA backend.
 
     Raises:
-        ValueError: If the backend configuration type is unknown, or the backend cannot serve ``params``.
+        ValueError: If the backend configuration type is unknown.
     """
-    resolved = backend_config if backend_config is not None else _auto_detect_sdpa_backend(params)
+    resolved = backend_config if backend_config is not None else _auto_detect_sdpa_backend()
 
     match resolved:
         case FlashAttention4SdpaBackendConfig():
             from .impl.flash4 import FlashAttention4Sdpa  # ruff: ignore[import-outside-top-level]
 
-            return FlashAttention4Sdpa(resolved, params)
+            return FlashAttention4Sdpa(resolved)
         case FlashAttention2SdpaBackendConfig():
             from .impl.flash2 import FlashAttention2Sdpa  # ruff: ignore[import-outside-top-level]
 
-            return FlashAttention2Sdpa(resolved, params)
+            return FlashAttention2Sdpa(resolved)
         case TorchSdpaBackendConfig():
             from .impl.torch_sdpa import TorchSdpa  # ruff: ignore[import-outside-top-level]
 
-            return TorchSdpa(resolved, params)
+            return TorchSdpa(resolved)
         case EagerSdpaBackendConfig():
             from .impl.eager import EagerSdpa  # ruff: ignore[import-outside-top-level]
 
-            return EagerSdpa(resolved, params)
+            return EagerSdpa(resolved)
         case _:
             raise ValueError(f"Unknown SDPA backend config ({resolved}).")

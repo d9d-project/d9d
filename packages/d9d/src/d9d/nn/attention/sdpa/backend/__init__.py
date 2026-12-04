@@ -5,7 +5,6 @@ from .config import (
     EagerSdpaBackendConfig,
     FlashAttention2SdpaBackendConfig,
     FlashAttention4SdpaBackendConfig,
-    SdpaParameters,
     TorchSdpaBackendConfig,
 )
 from .factory import build_sdpa_backend
@@ -17,7 +16,6 @@ __all__ = [
     "FlashAttention2SdpaBackendConfig",
     "FlashAttention4SdpaBackendConfig",
     "SdpaBackend",
-    "SdpaParameters",
     "TorchSdpaBackendConfig",
     "build_sdpa_backend",
 ]

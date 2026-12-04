@@ -10,7 +10,7 @@ from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ...window import AttentionWindow
-from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
+from ..config import FlashAttention4SdpaBackendConfig
 from ..protocol import SdpaBackend
 from .kernel_inputs import kernel_head_dim, pad_head_dim, unpad_head_dim
 
@@ -79,16 +79,11 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
     The backend serves every window and the gradient of the log-sum-exp.
     """
 
-    @classmethod
-    def serves(cls, params: SdpaParameters) -> bool:
-        return True
-
-    def __init__(self, config: FlashAttention4SdpaBackendConfig, params: SdpaParameters) -> None:
+    def __init__(self, config: FlashAttention4SdpaBackendConfig) -> None:
         """Constructs the ``FlashAttention4Sdpa`` object.
 
         Args:
             config: Backend configuration.
-            params: Structural layer parameters.
         """
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:

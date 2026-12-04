@@ -2,7 +2,7 @@ import dataclasses
 
 import pytest
 from d9d.nn.attention.sdpa import AttentionWindow
-from d9d.nn.attention.sdpa.backend import FlashAttention4SdpaBackendConfig, SdpaParameters, build_sdpa_backend
+from d9d.nn.attention.sdpa.backend import FlashAttention4SdpaBackendConfig, build_sdpa_backend
 
 from d9d_dev.nn.attention.sdpa.helpers import FEW_KEYS, FLASH2_CASES, RAGGED, assert_matches_eager
 
@@ -24,8 +24,4 @@ pytest.importorskip("flash_attn.cute")
 )
 @pytest.mark.parametrize("read_lse", [False, True])
 def test_matches_eager(case, read_lse) -> None:
-    backend = build_sdpa_backend(
-        SdpaParameters(windows=(case.window,), needs_lse_gradient=read_lse),
-        FlashAttention4SdpaBackendConfig(),
-    )
-    assert_matches_eager(backend, case, read_lse)
+    assert_matches_eager(build_sdpa_backend(FlashAttention4SdpaBackendConfig()), case, read_lse)

@@ -3,7 +3,7 @@ from collections.abc import Sequence
 
 import torch
 from d9d.nn.attention.sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
-from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
+from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from d9d.pytree import TensorTree
 
 from d9d_dev.nn.helper import sdpa_tolerance_for
@@ -101,10 +101,8 @@ def to_float(inputs: SdpaInputs) -> SdpaInputs:
     )
 
 
-def eager_backend(windows: tuple[AttentionWindow, ...], needs_lse_gradient: bool = False) -> SdpaBackend[None, None]:
-    return build_sdpa_backend(
-        SdpaParameters(windows=windows, needs_lse_gradient=needs_lse_gradient), EagerSdpaBackendConfig()
-    )
+def eager_backend() -> SdpaBackend[None, None]:
+    return build_sdpa_backend(EagerSdpaBackendConfig())
 
 
 def run_sdpa(
@@ -199,5 +197,5 @@ def assert_matches_eager(backend: SdpaBackend, case: SdpaCase, read_lse: bool) -
     """Asserts that a backend in ``torch.bfloat16`` matches the eager backend in ``torch.float32``."""
     inputs = build_inputs(case, torch.bfloat16)
     actual = run_sdpa(backend, case, inputs, read_lse)
-    expected = run_sdpa(eager_backend((case.window,), read_lse), case, to_float(inputs), read_lse)
+    expected = run_sdpa(eager_backend(), case, to_float(inputs), read_lse)
     assert_results_close(actual, expected, torch.bfloat16)

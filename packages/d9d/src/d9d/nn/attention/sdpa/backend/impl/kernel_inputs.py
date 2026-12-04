@@ -4,8 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from ...types import SdpaKeyBlock, SdpaQueries
-from ..config import SdpaParameters
-from .flash_window import flash2_serves, flash2_window_args
+from .flash_window import flash2_window_args
 
 
 def kernel_head_dim(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, multiple: int) -> int:
@@ -60,21 +59,6 @@ def lse_to_flash2(lse: torch.Tensor) -> torch.Tensor:
     return lse.masked_fill(lse == float("-inf"), float("inf")).contiguous()
 
 
-def check_flash2_params(params: SdpaParameters, backend_name: str) -> None:
-    """Checks that a backend with a FlashAttention 2 kernel serves a layer.
-
-    Raises:
-        ValueError: If the kernel cannot run a window at ``keys_behind`` 0, or the layer needs the gradient of the
-            log-sum-exp.
-    """
-    if not flash2_serves(params):
-        raise ValueError(
-            f"The {backend_name} backend cannot serve windows ({params.windows}) with needs_lse_gradient "
-            f"({params.needs_lse_gradient}). It needs -right <= 0 <= left and no gradient of the log-sum-exp. "
-            f"Use the FlashAttention 4 or eager backend."
-        )
-
-
 def flash2_args_for(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, backend_name: str) -> tuple[int, int]:
     """Returns the window sides of a FlashAttention 2 kernel for a key block, ``-1`` for unbounded.
 
@@ -87,7 +71,8 @@ def flash2_args_for(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, backend_
             f"The {backend_name} backend cannot run {keys.window} at keys_behind "
             f"({keys.keys_behind}) with max_seqlen_q ({queries.max_seqlen_q}) and max_seqlen_k "
             f"({keys.max_seqlen_k}). It needs -right <= keys_behind <= left, and a window that reaches the first "
-            f"key of every query. Use the FlashAttention 4 or eager backend."
+            f"key of every query. Install FlashAttention 4, or choose the eager backend with sdpa_backend or "
+            f"D9D_BACKEND_AUTO_SDPA."
         )
     return args
 
@@ -100,6 +85,6 @@ def reject_lse_gradient(grad_lse: torch.Tensor | None, backend_name: str) -> Non
     """
     if grad_lse is not None:
         raise ValueError(
-            f"The {backend_name} backend cannot take the gradient of the log-sum-exp. Use the FlashAttention 4 or "
-            f"eager backend."
+            f"The {backend_name} backend cannot take the gradient of the log-sum-exp. Install FlashAttention 4, or "
+            f"choose the eager backend with sdpa_backend or D9D_BACKEND_AUTO_SDPA."
         )

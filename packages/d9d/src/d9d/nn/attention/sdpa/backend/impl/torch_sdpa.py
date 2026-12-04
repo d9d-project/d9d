@@ -1,11 +1,9 @@
 import torch
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..config import SdpaParameters, TorchSdpaBackendConfig
+from ..config import TorchSdpaBackendConfig
 from ..protocol import SdpaBackend
-from .flash_window import flash2_serves
 from .kernel_inputs import (
-    check_flash2_params,
     flash2_args_for,
     kernel_head_dim,
     lse_from_flash2,
@@ -29,27 +27,19 @@ class TorchSdpa(SdpaBackend[None, None]):
     the log-sum-exp.
     """
 
-    @classmethod
-    def serves(cls, params: SdpaParameters) -> bool:
-        return flash2_serves(params)
-
-    def __init__(self, config: TorchSdpaBackendConfig, params: SdpaParameters) -> None:
+    def __init__(self, config: TorchSdpaBackendConfig) -> None:
         """Constructs the ``TorchSdpa`` object.
 
         Args:
             config: Backend configuration.
-            params: Structural layer parameters.
 
-        Raises:
-            ValueError: If the backend cannot serve ``params`` at ``keys_behind`` 0.
         """
-        check_flash2_params(params, _NAME)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         if queries.query.dtype not in {torch.float16, torch.bfloat16}:
             raise ValueError(
                 f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
-                f"{queries.query.dtype}. Use the eager backend."
+                f"{queries.query.dtype}. Choose the eager backend with sdpa_backend or D9D_BACKEND_AUTO_SDPA."
             )
         left, right = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)

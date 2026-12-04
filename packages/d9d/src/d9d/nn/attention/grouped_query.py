@@ -5,7 +5,7 @@ from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AttentionWindow
-from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
+from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from .self_attention import self_attention
 from .types import VarlenMetadata
 
@@ -87,10 +87,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             self.k_norm = None
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
-        self.kernel: SdpaBackend[None, None] = build_sdpa_backend(
-            params=SdpaParameters(windows=(window,)),
-            backend_config=sdpa_backend,
-        )
+        self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
         self._window = window
 
     def _apply_rope(

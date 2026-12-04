@@ -6,11 +6,9 @@ import torch
 from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..config import FlashAttention2SdpaBackendConfig, SdpaParameters
+from ..config import FlashAttention2SdpaBackendConfig
 from ..protocol import SdpaBackend
-from .flash_window import flash2_serves
 from .kernel_inputs import (
-    check_flash2_params,
     flash2_args_for,
     kernel_head_dim,
     lse_from_flash2,
@@ -31,21 +29,13 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
     The kernel runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
     """
 
-    @classmethod
-    def serves(cls, params: SdpaParameters) -> bool:
-        return flash2_serves(params)
-
-    def __init__(self, config: FlashAttention2SdpaBackendConfig, params: SdpaParameters) -> None:
+    def __init__(self, config: FlashAttention2SdpaBackendConfig) -> None:
         """Constructs the ``FlashAttention2Sdpa`` object.
 
         Args:
             config: Backend configuration.
-            params: Structural layer parameters.
 
-        Raises:
-            ValueError: If the backend cannot serve ``params`` at ``keys_behind`` 0.
         """
-        check_flash2_params(params, _NAME)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         left, right = flash2_args_for(queries, keys, _NAME)

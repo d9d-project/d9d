@@ -56,9 +56,9 @@ A layer picks its backend in this order:
 
 1.  The `sdpa_backend` configuration passed to the layer.
 2.  The `D9D_BACKEND_AUTO_SDPA` environment variable.
-3.  Auto-detection: the first backend of the table above that is installed and serves the windows of the layer, and the gradient of the log-sum-exp if the layer reads it. The `"torch"` backend counts only on a GPU of compute capability 8.0 or higher.
+3.  Auto-detection: the first installed backend of the table above. The `"torch"` backend counts only on a GPU of compute capability 8.0 or higher.
 
-Auto-detection does not know the dtype of the layer. Without FlashAttention installed, it picks the `"torch"` backend, which raises for `torch.float32` inputs. Use the `"eager"` backend for them.
+Auto-detection looks only at what is installed, not at the windows, the dtype or the gradient of the log-sum-exp. A backend raises at a call that its kernel cannot run, e.g. the `"torch"` backend for `torch.float32` inputs or a FlashAttention 2 kernel for a negative window side. Choose another backend for such a layer.
 
 `D9D_BACKEND_AUTO_SDPA` holds a backend configuration as JSON, keyed by the `kind` field:
 
@@ -143,7 +143,7 @@ from torch import nn
 
 from d9d.nn.attention import VarlenMetadata
 from d9d.nn.attention.sdpa import AttentionWindow, SdpaKeyBlock, SdpaQueries, sdpa
-from d9d.nn.attention.sdpa.backend import SdpaParameters, build_sdpa_backend
+from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, build_sdpa_backend
 
 _WINDOWS = (AttentionWindow(1023, 0), AttentionWindow(None, -1024))
 
@@ -152,7 +152,8 @@ class NearFarAttention(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int, head_dim: int):
         super().__init__()
         self.sink_proj = nn.Linear(hidden_size, num_heads)
-        self.kernel = build_sdpa_backend(SdpaParameters(windows=_WINDOWS), backend_config=None)
+        # A FlashAttention 2 kernel cannot skip the nearest keys, so the far block needs FlashAttention 4 or eager.
+        self.kernel = build_sdpa_backend(EagerSdpaBackendConfig())
         self._scale = head_dim**-0.5
 
     def forward(self, hidden, query, key, value, varlen: VarlenMetadata) -> torch.Tensor:
