@@ -8,8 +8,8 @@ class AttentionWindow:
     """The keys of its segment that a query sees.
 
     The visible keys are one contiguous range of positions: from ``left`` positions before the query to ``right``
-    positions after it. ``None`` leaves a side unbounded. A negative side puts that end of the range on the other side of
-    the query, so the query skips the keys closest to it.
+    positions after it. ``None`` leaves a side unbounded. A negative side puts that end of the range on the other side
+    of the query, so the query skips the keys closest to it.
 
     Examples:
         ``AttentionWindow(None, 0)``: Causal attention: the query and all keys before it.
