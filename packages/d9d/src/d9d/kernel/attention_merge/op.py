@@ -2,8 +2,6 @@ import torch
 import triton
 import triton.language as tl
 
-# The best configurations of a sweep over BLOCK_ROWS 1-128 and 1-16 warps on an RTX 3090, for head dimensions
-# 40-256 and 2K-32K queries. Short rows need few warps.
 _CONFIGS = [
     triton.Config({"BLOCK_ROWS": 2}, num_warps=2),
     triton.Config({"BLOCK_ROWS": 8}, num_warps=1),
