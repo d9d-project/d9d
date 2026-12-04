@@ -1,38 +1,29 @@
+import dataclasses
+
 import torch
 
 
+@dataclasses.dataclass(frozen=True)
 class AttentionWindow:
     """The keys of its segment that a query sees.
 
     A query sees the keys at most ``left`` positions before it and at most ``right`` positions after it. ``None``
     leaves a side unbounded, and a negative ``right`` skips the last ``-right`` keys. For example,
     ``AttentionWindow(None, 0)`` is causal attention and ``AttentionWindow(1023, 0)`` a causal window of 1024 keys.
+
+    Creating an ``AttentionWindow`` raises a ``ValueError`` if the window is empty: ``-right`` exceeds ``left``.
+
+    Attributes:
+        left: The largest distance to a key before the query, or ``None`` for unbounded.
+        right: The largest distance to a key after the query, or ``None`` for unbounded.
     """
 
-    def __init__(self, left: int | None, right: int | None) -> None:
-        """Constructs the ``AttentionWindow`` object.
+    left: int | None
+    right: int | None
 
-        Args:
-            left: The largest distance to a key before the query, or ``None`` for unbounded.
-            right: The largest distance to a key after the query, or ``None`` for unbounded.
-
-        Raises:
-            ValueError: If the window is empty: ``-right`` exceeds ``left``.
-        """
-        if left is not None and right is not None and -right > left:
-            raise ValueError(f"The window (left={left}, right={right}) is empty: -right must not exceed left.")
-        self._left = left
-        self._right = right
-
-    @property
-    def left(self) -> int | None:
-        """The largest distance to a key before the query, or ``None`` for unbounded."""
-        return self._left
-
-    @property
-    def right(self) -> int | None:
-        """The largest distance to a key after the query, or ``None`` for unbounded."""
-        return self._right
+    def __post_init__(self):
+        if self.left is not None and self.right is not None and -self.right > self.left:
+            raise ValueError(f"{self} is empty: -right must not exceed left.")
 
     def sees(self, distance: torch.Tensor) -> torch.Tensor:
         """Marks the keys that a query sees.
@@ -44,10 +35,10 @@ class AttentionWindow:
             A boolean tensor of the shape of ``distance``.
         """
         visible = torch.ones_like(distance, dtype=torch.bool)
-        if self._left is not None:
-            visible &= distance <= self._left
-        if self._right is not None:
-            visible &= distance >= -self._right
+        if self.left is not None:
+            visible &= distance <= self.left
+        if self.right is not None:
+            visible &= distance >= -self.right
         return visible
 
     def shifted(self, keys_behind: int) -> "AttentionWindow":
@@ -58,17 +49,6 @@ class AttentionWindow:
         """
         # left + right stays the same, so the shifted window is not empty either.
         return AttentionWindow(
-            None if self._left is None else self._left - keys_behind,
-            None if self._right is None else self._right + keys_behind,
+            None if self.left is None else self.left - keys_behind,
+            None if self.right is None else self.right + keys_behind,
         )
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, AttentionWindow):
-            return NotImplemented
-        return (self._left, self._right) == (other.left, other.right)
-
-    def __hash__(self) -> int:
-        return hash((self._left, self._right))
-
-    def __repr__(self) -> str:
-        return f"AttentionWindow(left={self._left}, right={self._right})"
