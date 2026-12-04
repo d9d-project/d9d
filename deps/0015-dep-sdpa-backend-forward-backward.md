@@ -34,8 +34,12 @@ Causal attention is `(None, 0)`, bidirectional `(None, None)`, a causal window o
 A **call** computes attention of queries over one **key block** with one window. Every call is varlen, so the tensors have no batch dimension.
 
 ```python
+TQueryInputs = TypeVar("TQueryInputs", bound=TensorTree | None)
+TCommonInputs = TypeVar("TCommonInputs", bound=TensorTree | None)
+
+
 @dataclasses.dataclass
-class SdpaQueries:
+class SdpaQueries(Generic[TQueryInputs, TCommonInputs]):
     """The queries of an attention computation.
 
     Attributes:
@@ -80,17 +84,18 @@ class SdpaOutput:
 
 *   **Empty queries**: A query that sees no key gets a zero output, a log-sum-exp of `-inf` and zero gradients, without NaN. `-inf` is the identity of a merge.
 *   **One offset per call**: `keys_behind` is a host integer, because FlashAttention takes one window per call. Segments that need different offsets go to different calls.
-*   **Extra inputs**: They let a kernel of your own take, e.g., a learned bias per query and head. It defines their structure and brings its own reference implementation. The built-in backends raise if they get any.
+*   **Extra inputs**: They let a kernel of your own take, e.g., a learned bias per query and head. It defines their structure and brings its own reference implementation. Their types are the type parameters of `SdpaQueries`, `SdpaGradients` and `SdpaBackend`, so the type checker rejects extra inputs for a built-in backend, which is an `SdpaBackend[None, None]`.
+*   **Two kinds of extra inputs**: `query_inputs` follow the queries when context parallelism reshards them over heads, and `common_inputs` stay on every rank.
 
 ### Backend Protocol
 
 `SdpaBackend` becomes two functions without autograd.
 
 ```python
-class SdpaBackend(Protocol):
+class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
     """Protocol for scaled dot-product attention (SDPA) backends."""
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
+    def forward(self, queries: SdpaQueries[TQueryInputs, TCommonInputs], keys: SdpaKeyBlock) -> SdpaOutput:
         """Computes attention over one key block, with the output in the dtype of the values.
 
         Raises:
@@ -99,12 +104,12 @@ class SdpaBackend(Protocol):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[TQueryInputs, TCommonInputs],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
+    ) -> SdpaGradients[TQueryInputs, TCommonInputs]:
         """Computes the gradients that flow through one key block.
 
         Args:
@@ -141,9 +146,9 @@ def sdpa_sink_gradient(
 
 
 def sdpa(
-    queries: SdpaQueries,
+    queries: SdpaQueries[TQueryInputs, TCommonInputs],
     keys: Sequence[SdpaKeyBlock],
-    backend: SdpaBackend,
+    backend: SdpaBackend[TQueryInputs, TCommonInputs],
     sink: torch.Tensor | None = None,
 ) -> SdpaOutput:
     """Computes one softmax of the queries over the visible keys of all blocks and the sink, with autograd.
