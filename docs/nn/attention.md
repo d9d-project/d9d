@@ -71,7 +71,7 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 `sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance.
 
-`sdpa()` merges the blocks with their log-sum-exp and saves only the merged result for the backward pass. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
+`sdpa()` merges the blocks with their log-sum-exp in a fused Triton kernel and saves only the merged result for the backward pass. So several key blocks or a sink need a CUDA GPU, with any backend. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
 
 The sink is a key with a zero value. You pass the sink as its scaled score, so a learned sink lives in the layer, not in the backend. Pass a tensor of shape `(num_heads, 1)` for a sink per head, or `(num_heads, total_q)` for a sink per query.
 

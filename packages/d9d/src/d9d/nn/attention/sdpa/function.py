@@ -99,9 +99,8 @@ class _SdpaFunction(torch.autograd.Function):
         if len(outputs) == 1 and sink is None:
             merged = outputs[0]
         else:
-            merged = merge_sdpa_outputs(outputs, sink)
             # Save and return the output in the dtype of the values, as a single kernel call does.
-            merged = SdpaOutput(out=merged.out.to(keys[0].value.dtype), lse=merged.lse)
+            merged = merge_sdpa_outputs(outputs, sink, dtype=keys[0].value.dtype)
 
         ctx.save_for_backward(*tensors, merged.out, merged.lse)
         ctx.backend = backend
