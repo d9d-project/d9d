@@ -1,0 +1,84 @@
+import pytest
+import torch
+from d9d.nn.attention.sdpa.backend import (
+    EagerSdpaBackendConfig,
+    FlashAttention4SdpaBackendConfig,
+    TorchSdpaBackendConfig,
+    build_sdpa_backend,
+)
+from d9d.nn.attention.sdpa.backend import factory as factory_mod
+
+_ENV_VAR = "D9D_BACKEND_AUTO_SDPA"
+
+
+def _patch_specs(monkeypatch: pytest.MonkeyPatch, available: set[str]) -> None:
+    def find_spec(name: str) -> object | None:
+        # Like the real find_spec(), a submodule of a missing package raises.
+        parent = name.split(".", maxsplit=1)[0]
+        if parent != name and parent not in available:
+            raise ModuleNotFoundError(name)
+        return object() if name in available else None
+
+    monkeypatch.setattr(factory_mod.importlib.util, "find_spec", find_spec)
+
+
+def _eager_cls() -> type:
+    from d9d.nn.attention.sdpa.backend.impl.eager import EagerSdpa
+
+    return EagerSdpa
+
+
+def _torch_cls() -> type:
+    from d9d.nn.attention.sdpa.backend.impl.torch_sdpa import TorchSdpa
+
+    return TorchSdpa
+
+
+def _flash4_cls() -> type:
+    pytest.importorskip("flash_attn.cute")
+    from d9d.nn.attention.sdpa.backend.impl.flash4 import FlashAttention4Sdpa
+
+    return FlashAttention4Sdpa
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(
+    ("config", "expected_cls"),
+    [
+        (EagerSdpaBackendConfig(), _eager_cls),
+        (TorchSdpaBackendConfig(), _torch_cls),
+        (FlashAttention4SdpaBackendConfig(), _flash4_cls),
+    ],
+)
+def test_explicit_dispatch(monkeypatch: pytest.MonkeyPatch, config, expected_cls) -> None:
+    expected = expected_cls()
+    assert isinstance(build_sdpa_backend(config), expected)
+    # With no explicit config, auto-detection reads the same config from the environment variable.
+    monkeypatch.setenv(_ENV_VAR, config.model_dump_json())
+    assert isinstance(build_sdpa_backend(backend_config=None), expected)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(
+    ("available", "capability", "expected_cls"),
+    [
+        ({"flash_attn", "flash_attn.cute"}, (9, 0), _flash4_cls),
+        # The backward pass of FA4 needs compute capability 9.0.
+        ({"flash_attn", "flash_attn.cute"}, (8, 0), _torch_cls),
+        # The flash_attn package of FlashAttention 2 without FA4.
+        ({"flash_attn"}, (9, 0), _torch_cls),
+        # The PyTorch kernel when no flash package is present.
+        (set(), (8, 0), _torch_cls),
+        # Eager when the GPU is too old for the PyTorch kernel.
+        (set(), (7, 5), _eager_cls),
+    ],
+)
+def test_auto_detect_priority(monkeypatch: pytest.MonkeyPatch, available, capability, expected_cls) -> None:
+    # Auto-detection probes the installed flash packages and the GPU, which are faked here. The chosen backend is
+    # then built through the public factory.
+    monkeypatch.delenv(_ENV_VAR, raising=False)
+    expected = expected_cls()
+    _patch_specs(monkeypatch, available)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    assert isinstance(build_sdpa_backend(backend_config=None), expected)

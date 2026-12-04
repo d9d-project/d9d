@@ -34,6 +34,13 @@ _GRAD_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, GradTolerance]] = {
     torch.bfloat16: GradTolerance(tol_angle=0.01, tol_norm_abs=3e-4, tol_norm_rel=0.05),
 }
 
+# An attention kernel sums the rounding errors of its inputs over all keys of a query. In half precision, its outputs
+# and gradients move by about 1e-2 from a float32 reference.
+_SDPA_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, Tolerance]] = {
+    torch.float32: Tolerance(atol=1e-5, rtol=1e-5),
+    torch.bfloat16: Tolerance(atol=3e-2, rtol=3e-2),
+}
+
 
 def forward_tolerance_for(dtype: torch.dtype) -> Tolerance:
     return _FORWARD_TOLERANCE_BY_DTYPE.get(dtype, Tolerance(atol=1e-5, rtol=1e-5))
@@ -41,3 +48,7 @@ def forward_tolerance_for(dtype: torch.dtype) -> Tolerance:
 
 def grad_tolerance_for(dtype: torch.dtype) -> GradTolerance:
     return _GRAD_TOLERANCE_BY_DTYPE[dtype]
+
+
+def sdpa_tolerance_for(dtype: torch.dtype) -> Tolerance:
+    return _SDPA_TOLERANCE_BY_DTYPE[dtype]
