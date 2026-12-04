@@ -13,6 +13,10 @@ from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommon
 _Inputs = tuple[SdpaQueries[Any, Any], list[SdpaKeyBlock], torch.Tensor | None]
 
 
+def _unflatten_inputs(spec: PyTreeSpec, leaves: list[Any]) -> _Inputs:
+    return cast(_Inputs, tree_unflatten(spec, leaves))
+
+
 def _sum_gradients(inputs: TensorTree | None, gradients: Sequence[TensorTree | None]) -> TensorTree | None:
     """Sums the gradients of extra inputs over the key blocks.
 
@@ -45,7 +49,7 @@ class _SdpaFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, backend: SdpaBackend[Any, Any], spec: PyTreeSpec, *leaves: Any) -> Any:
-        queries, keys, sink = cast(_Inputs, tree_unflatten(spec, list(leaves)))
+        queries, keys, sink = _unflatten_inputs(spec, list(leaves))
         outputs = [backend.forward(queries, block) for block in keys]
 
         if len(outputs) == 1 and sink is None:
@@ -57,7 +61,7 @@ class _SdpaFunction(torch.autograd.Function):
         # The tensors go through save_for_backward(), so that saved tensor hooks, e.g. activation offloading, see
         # them. The context keeps the other leaves, with None in place of a tensor: a PyTree never has a None leaf.
         ctx.save_for_backward(*(leaf for leaf in leaves if isinstance(leaf, torch.Tensor)), merged.out, merged.lse)
-        ctx.other_leaves = [None if isinstance(leaf, torch.Tensor) else leaf for leaf in leaves]
+        ctx.leaves_without_tensors = [None if isinstance(leaf, torch.Tensor) else leaf for leaf in leaves]
         ctx.backend = backend
         ctx.spec = spec
         ctx.set_materialize_grads(False)
@@ -69,8 +73,8 @@ class _SdpaFunction(torch.autograd.Function):
         backend: SdpaBackend[Any, Any] = ctx.backend
         *tensors, out, lse = ctx.saved_tensors
         saved = iter(tensors)
-        leaves = [next(saved) if leaf is None else leaf for leaf in ctx.other_leaves]
-        queries, keys, sink = cast(_Inputs, tree_unflatten(ctx.spec, leaves))
+        leaves = [next(saved) if leaf is None else leaf for leaf in ctx.leaves_without_tensors]
+        queries, keys, sink = _unflatten_inputs(ctx.spec, leaves)
         merged = SdpaOutput(out=out, lse=lse)
 
         if grad_out is None:

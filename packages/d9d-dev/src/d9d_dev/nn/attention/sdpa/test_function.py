@@ -26,18 +26,21 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 
 # Near keys within a window of 4 and far keys from 4 positions back. Together they are causal attention.
 _NEAR_FAR = (AttentionWindow(3, 0), AttentionWindow(None, -4))
+# Three ranges that together are causal attention.
+_THREE_RANGES = (AttentionWindow(1, 0), AttentionWindow(4, -2), AttentionWindow(None, -5))
 
 
 @pytest.mark.local
 @pytest.mark.parametrize("case", [CAUSAL, RAGGED])
+@pytest.mark.parametrize("windows", [_NEAR_FAR, _THREE_RANGES])
 @pytest.mark.parametrize("sink", [None, "per_head", "per_query"])
 @pytest.mark.parametrize("read_lse", [False, True])
-def test_key_blocks_and_sink_make_one_softmax(case, sink, read_lse) -> None:
+def test_key_blocks_and_sink_make_one_softmax(case, windows, sink, read_lse) -> None:
     sink_shape = {None: None, "per_head": (case.num_heads, 1), "per_query": (case.num_heads, sum(case.lengths_q))}
     inputs = build_inputs(case, torch.float32, sink_shape[sink])
 
     assert_results_close(
-        run_sdpa(eager_backend(), case, inputs, read_lse, windows=_NEAR_FAR),
+        run_sdpa(eager_backend(), case, inputs, read_lse, windows=windows),
         dense_attention(case, inputs, read_lse),
         torch.float32,
     )

@@ -30,18 +30,16 @@ def merge_sdpa_outputs(
     if not outputs:
         raise ValueError("merge_sdpa_outputs() needs at least one output.")
 
-    first, *rest = outputs
-    if not rest:
-        out, lse = merge_attention(first.out, first.lse, None, None, sink, dtype)
+    if len(outputs) == 1:
+        out, lse = merge_attention(outputs[0].out, outputs[0].lse, None, None, sink, dtype)
         return SdpaOutput(out=out, lse=lse)
 
+    # Intermediate results stay in float32. The sink and the dtype apply to the last merge.
+    first, *middle, last = outputs
     out, lse = first.out, first.lse
-    for i, output in enumerate(rest):
-        last = i == len(rest) - 1
-        # Intermediate results stay in float32. The sink joins the last merge.
-        out, lse = merge_attention(
-            out, lse, output.out, output.lse, sink if last else None, dtype if last else torch.float32
-        )
+    for output in middle:
+        out, lse = merge_attention(out, lse, output.out, output.lse, None, torch.float32)
+    out, lse = merge_attention(out, lse, last.out, last.lse, sink, dtype)
     return SdpaOutput(out=out, lse=lse)
 
 
