@@ -21,8 +21,7 @@ _HEAD_DIM_MULTIPLE = 8
 class TorchSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses the FlashAttention 2 kernel built into PyTorch.
 
-    The backend calls the aten operators directly, because ``torch.nn.attention.varlen_attn()`` takes no merged
-    output in its backward pass. The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or
+    The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or
     ``torch.bfloat16`` inputs. It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of
     the log-sum-exp.
     """

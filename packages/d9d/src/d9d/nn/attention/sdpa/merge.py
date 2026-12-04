@@ -13,8 +13,7 @@ def merge_sdpa_outputs(
     """Merges results over disjoint keys of the same queries into one softmax.
 
     The merge is associative, so a schedule can merge blocks as they arrive and pass the sink last. The sink is a
-    key with the scaled score ``sink`` and a zero value. The merge runs in a fused Triton kernel, so it needs a CUDA
-    GPU.
+    key with the scaled score ``sink`` and a zero value.
 
     Args:
         outputs: The results to merge.
@@ -50,8 +49,6 @@ def sdpa_sink_gradient(
     merged: SdpaOutput, grad_out: torch.Tensor, grad_lse: torch.Tensor | None, sink: torch.Tensor
 ) -> torch.Tensor:
     """Computes the gradient of the sink from a merged result that includes it.
-
-    The gradient is computed in a fused Triton kernel, so it needs a CUDA GPU.
 
     Args:
         merged: The merged result that includes the sink.

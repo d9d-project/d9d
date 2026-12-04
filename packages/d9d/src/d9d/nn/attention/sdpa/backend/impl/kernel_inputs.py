@@ -34,9 +34,9 @@ def unpad_head_dim(tensor: torch.Tensor, head_dim: int) -> torch.Tensor:
     """Removes the zero padding of the last dimension of a tensor.
 
     Returns:
-        A contiguous copy with the last dimension ``head_dim`` if the tensor is padded, else the tensor. The copy
-        lets the padded tensor be freed, e.g. before ``sdpa()`` saves the output for the backward pass.
+        A contiguous copy with the last dimension ``head_dim`` if the tensor is padded, else the tensor.
     """
+    # A copy, not a view: it lets the padded tensor be freed before sdpa() saves the output for the backward pass.
     return tensor[..., :head_dim].contiguous() if tensor.shape[-1] != head_dim else tensor
 
 

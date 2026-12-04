@@ -147,8 +147,7 @@ def sdpa(
 ) -> SdpaOutput:
     """Computes one softmax of the queries over the visible keys of all blocks and the sink, with autograd.
 
-    A query must not see the same key in two blocks. The function saves the inputs and the merged result for the
-    backward pass, not the result of each block. The backend gets the gradient of the log-sum-exp only if the
+    A query must not see the same key in two blocks. The backend gets the gradient of the log-sum-exp only if the
     caller reads the returned log-sum-exp.
 
     Args:

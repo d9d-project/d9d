@@ -48,7 +48,7 @@ Attention layers pass the scaled dot-product computation to a backend. A backend
 
 `keys_behind` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the FlashAttention 2 kernels run every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The FlashAttention 2 kernels raise if they cannot run it.
 
-The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and pads the segments to the longest one, so use it as a fallback and as a correctness reference for the other backends.
+The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and is slow, so use it as a fallback and as a correctness reference for the other backends.
 
 ### Backend Selection
 
@@ -71,7 +71,7 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 `sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance.
 
-`sdpa()` merges the blocks with their log-sum-exp in a fused Triton kernel and saves only the merged result for the backward pass. So several key blocks or a sink need a CUDA GPU, with any backend. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
+`sdpa()` merges the blocks with their log-sum-exp. Several key blocks or a sink need a CUDA GPU, with any backend. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
 
 The sink is a key with a zero value. You pass the sink as its scaled score, so a learned sink lives in the layer, not in the backend. Pass a tensor of shape `(num_heads, 1)` for a sink per head, or `(num_heads, total_q)` for a sink per query.
 

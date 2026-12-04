@@ -119,8 +119,8 @@ def _reduce_heads(tensor: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
 class EagerSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention implemented with explicit PyTorch ops.
 
-    The backend serves every window and the gradient of the log-sum-exp, in any dtype on any device. It computes
-    in ``torch.float32`` and pads the segments to the longest one, so it is a reference, not a fast path.
+    The backend serves every window and the gradient of the log-sum-exp, in any dtype on any device. It is a
+    reference for the other backends, not a fast path.
     """
 
     def __init__(self, config: EagerSdpaBackendConfig) -> None:

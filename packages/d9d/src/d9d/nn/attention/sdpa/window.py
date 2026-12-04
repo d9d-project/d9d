@@ -60,8 +60,7 @@ class AttentionWindow:
     def shifted(self, keys_behind: int) -> "AttentionWindow":
         """Returns the window measured from the position of the key that is ``keys_behind`` behind the query.
 
-        FlashAttention aligns the last query of a segment with its last key, so its kernels take the window shifted
-        by the ``keys_behind`` of the key block. The sides of the shifted window can be negative.
+        The sides of the shifted window can be negative.
         """
         # left + right stays the same, so the shifted window is not empty either.
         return AttentionWindow(
