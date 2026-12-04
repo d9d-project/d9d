@@ -8,7 +8,7 @@ The `d9d.nn.attention` package provides softmax and linear attention layers. Sof
 
 ### Windows
 
-A softmax attention layer takes a `window`, an `AttentionWindow(left, right)` with the sides of FlashAttention and Hugging Face. A query sees the keys of its segment at most `left` positions before it and at most `right` positions after it. `None` leaves a side unbounded, and a negative `right` makes the query skip its last `-right` keys.
+A softmax attention layer takes a `window`, an `AttentionWindow(left, right)` with the sides of FlashAttention. A query sees the keys of its segment at most `left` positions before it and at most `right` positions after it. `None` leaves a side unbounded. A negative side makes the query skip the keys closest to it: `AttentionWindow(None, -4)` sees only the keys at least 4 positions before the query, and `AttentionWindow(-3, None)` only the keys at least 3 positions after it.
 
 | Attention                  | `window`                       |
 |:---------------------------|:-------------------------------|
@@ -47,7 +47,7 @@ Attention layers pass the scaled dot-product computation to a backend. A backend
 
 `keys_behind` is 0 unless you split the keys yourself (see [Key Blocks and Sinks](#key-blocks-and-sinks)). So the `"torch"` backend runs every window with `left >= 0` and `right >= 0`. A call of your own with more queries than keys in a segment can also need a FlashAttention 4 or eager backend. The `"torch"` backend raises if it cannot run it.
 
-The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and is slow, so use it as a fallback and as a correctness reference for the other backends.
+The `"flash_attention_4"` backend needs `torch.float16` or `torch.bfloat16` inputs and, for the backward pass, a GPU of compute capability 9.0 or higher. On compute capability 10.x, it takes head dimensions up to 128 and the pairs (192, 128) and (256, 256) for the queries and the values. On 9.x, it takes head dimensions up to 256. The `"torch"` backend needs a GPU of compute capability 8.0 or higher and `torch.float16` or `torch.bfloat16` inputs. The `"eager"` backend runs any dtype on any device. It computes in `torch.float32` and is slow, so use it as a fallback and as a correctness reference for the other backends.
 
 ### Backend Selection
 
@@ -55,7 +55,7 @@ A layer picks its backend in this order:
 
 1.  The `sdpa_backend` configuration passed to the layer.
 2.  The `D9D_BACKEND_AUTO_SDPA` environment variable.
-3.  Auto-detection: the first installed backend of the table above. The `"torch"` backend counts only on a GPU of compute capability 8.0 or higher.
+3.  Auto-detection: the first installed backend of the table above that the GPU runs. The `"flash_attention_4"` backend counts only on a GPU of compute capability 9.0 or higher, and the `"torch"` backend on 8.0 or higher.
 
 Auto-detection looks only at what is installed, not at the windows, the dtype or the gradient of the log-sum-exp. A backend raises at a call that its kernel cannot run, e.g. the `"torch"` backend for `torch.float32` inputs or a negative window side. Choose another backend for such a layer.
 
@@ -68,7 +68,7 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 ### Key Blocks and Sinks
 
-A layer of your own that attends to its own keys with one window can call `self_attention()`. It takes the query, key and value of shape `(batch, seq_len, heads, head_dim)` and an optional `VarlenMetadata`, as `GroupedQueryAttention` does.
+A layer of your own that attends to its own keys with one window can call `self_attention()`. It takes the query, key and value of shape `(batch, seq_len, num_heads, head_dim)` and an optional `VarlenMetadata`, as `GroupedQueryAttention` does.
 
 `sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance.
 

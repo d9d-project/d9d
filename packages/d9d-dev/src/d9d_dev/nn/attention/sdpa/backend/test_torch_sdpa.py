@@ -17,8 +17,10 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 
 @pytest.mark.local
 @pytest.mark.parametrize("case", TORCH_CASES)
-def test_matches_eager(case) -> None:
-    assert_matches_eager(build_sdpa_backend(TorchSdpaBackendConfig()), case, read_lse=False)
+# A sink makes the backward pass take a merged output that the kernel did not compute.
+@pytest.mark.parametrize("sink", [None, "per_query"])
+def test_matches_eager(case, sink) -> None:
+    assert_matches_eager(build_sdpa_backend(TorchSdpaBackendConfig()), case, read_lse=False, sink=sink)
 
 
 @pytest.mark.local

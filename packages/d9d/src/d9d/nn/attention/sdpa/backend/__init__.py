@@ -1,4 +1,4 @@
-"""Scaled dot-product attention backends: the protocol, the built-in backends, their configurations and the factory."""
+"""Scaled dot-product attention backends: the protocol, the configurations of the built-in backends and the factory."""
 
 from .config import (
     AnySdpaBackendConfig,

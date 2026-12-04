@@ -2,24 +2,24 @@ import pytest
 import torch
 from d9d.nn.attention.sdpa import AttentionWindow
 
-from d9d_dev.nn.attention.sdpa.helpers import visible_by_definition
-
 
 @pytest.mark.local
 @pytest.mark.parametrize(
-    "window",
+    ("window", "visible"),
+    # The keys at the distances from -4 (4 positions after the query) to 4 (4 positions before it).
     [
-        AttentionWindow(None, 0),
-        AttentionWindow(None, None),
-        AttentionWindow(3, 2),
-        AttentionWindow(None, -4),
-        AttentionWindow(6, -2),
+        (AttentionWindow(None, 0), [0, 0, 0, 0, 1, 1, 1, 1, 1]),
+        (AttentionWindow(None, None), [1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        (AttentionWindow(3, 2), [0, 0, 1, 1, 1, 1, 1, 1, 0]),
+        (AttentionWindow(None, -2), [0, 0, 0, 0, 0, 0, 1, 1, 1]),
+        (AttentionWindow(3, -2), [0, 0, 0, 0, 0, 0, 1, 1, 0]),
+        (AttentionWindow(-3, None), [1, 1, 0, 0, 0, 0, 0, 0, 0]),
     ],
 )
 @pytest.mark.parametrize("keys_behind", [0, 3, -2])
-def test_shifted_window_sees_the_same_keys(window, keys_behind) -> None:
-    distance = torch.arange(-12, 13)
-    visible = visible_by_definition(window, distance)
+def test_shifted_window_sees_the_same_keys(window, visible, keys_behind) -> None:
+    distance = torch.arange(-4, 5)
+    visible = torch.tensor(visible, dtype=torch.bool)
 
     assert torch.equal(window.sees(distance), visible)
     # The shifted window measures distances from the key that is keys_behind behind the query.

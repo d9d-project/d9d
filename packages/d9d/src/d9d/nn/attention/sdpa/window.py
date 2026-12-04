@@ -58,9 +58,13 @@ class AttentionWindow:
         return visible
 
     def shifted(self, keys_behind: int) -> "AttentionWindow":
-        """Returns the window measured from the position of the key that is ``keys_behind`` behind the query.
+        """Measures the window from the key that is ``keys_behind`` positions behind the query.
 
-        The sides of the shifted window can be negative.
+        Args:
+            keys_behind: The positions from the query to the new reference point.
+
+        Returns:
+            A window that sees the same keys. Its sides can be negative.
         """
         # left + right stays the same, so the shifted window is not empty either.
         return AttentionWindow(

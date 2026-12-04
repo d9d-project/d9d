@@ -65,7 +65,8 @@ class SdpaOutput:
 
     Attributes:
         out: Shape: ``(total_q, num_heads, v_head_dim)``.
-        lse: The log-sum-exp of the scaled scores of the visible keys and the sink, in ``torch.float32``.
+        lse: The log-sum-exp of the scaled scores of the visible keys, and of the sink if the result has one, in
+            ``torch.float32``.
             Shape: ``(num_heads, total_q)``.
     """
 

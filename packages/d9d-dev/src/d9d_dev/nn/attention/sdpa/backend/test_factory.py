@@ -50,36 +50,23 @@ def _flash4_cls() -> type:
         (FlashAttention4SdpaBackendConfig(), _flash4_cls),
     ],
 )
-def test_explicit_dispatch(config, expected_cls) -> None:
+def test_explicit_dispatch(monkeypatch: pytest.MonkeyPatch, config, expected_cls) -> None:
     expected = expected_cls()
-    backend = build_sdpa_backend(config)
-    assert isinstance(backend, expected)
-
-
-@pytest.mark.local
-@pytest.mark.parametrize(
-    ("payload", "expected_cls"),
-    [
-        ('{"kind": "eager"}', _eager_cls),
-        ('{"kind": "torch"}', _torch_cls),
-        ('{"kind": "flash_attention_4"}', _flash4_cls),
-    ],
-)
-def test_env_var_override(monkeypatch: pytest.MonkeyPatch, payload: str, expected_cls) -> None:
-    # With no explicit config, auto-detection reads the env var and builds it.
-    expected = expected_cls()
-    monkeypatch.setenv(_ENV_VAR, payload)
-    backend = build_sdpa_backend(backend_config=None)
-    assert isinstance(backend, expected)
+    assert isinstance(build_sdpa_backend(config), expected)
+    # With no explicit config, auto-detection reads the same config from the environment variable.
+    monkeypatch.setenv(_ENV_VAR, config.model_dump_json())
+    assert isinstance(build_sdpa_backend(backend_config=None), expected)
 
 
 @pytest.mark.local
 @pytest.mark.parametrize(
     ("available", "capability", "expected_cls"),
     [
-        ({"flash_attn", "flash_attn.cute"}, (8, 0), _flash4_cls),
+        ({"flash_attn", "flash_attn.cute"}, (9, 0), _flash4_cls),
+        # The backward pass of FA4 needs compute capability 9.0.
+        ({"flash_attn", "flash_attn.cute"}, (8, 0), _torch_cls),
         # The flash_attn package of FlashAttention 2 without FA4.
-        ({"flash_attn"}, (8, 0), _torch_cls),
+        ({"flash_attn"}, (9, 0), _torch_cls),
         # The PyTorch kernel when no flash package is present.
         (set(), (8, 0), _torch_cls),
         # Eager when the GPU is too old for the PyTorch kernel.

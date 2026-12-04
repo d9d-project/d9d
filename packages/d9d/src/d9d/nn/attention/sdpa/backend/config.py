@@ -20,7 +20,8 @@ class EagerSdpaBackendConfig(BaseModel):
 class FlashAttention4SdpaBackendConfig(BaseModel):
     """Configuration for the FlashAttention 4 backend.
 
-    Requires the ``d9d[backend-sdpa-flash-attention-4]`` extra.
+    Requires the ``d9d[backend-sdpa-flash-attention-4]`` extra. The backend needs ``torch.float16`` or
+    ``torch.bfloat16`` inputs and, for the backward pass, a GPU of compute capability 9.0 or higher.
 
     Attributes:
         kind: Discriminator field. Always ``"flash_attention_4"``.

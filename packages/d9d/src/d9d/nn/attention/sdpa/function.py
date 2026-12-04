@@ -8,7 +8,7 @@ from d9d.pytree import PyTreeSpec, TensorTree, tree_flatten, tree_unflatten
 
 from .backend import SdpaBackend
 from .merge import merge_sdpa_outputs, sdpa_sink_gradient
-from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
+from .types import SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
 
 _Inputs = tuple[SdpaQueries[Any, Any], list[SdpaKeyBlock], torch.Tensor | None]
 
@@ -17,27 +17,28 @@ def _unflatten_inputs(spec: PyTreeSpec, leaves: list[Any]) -> _Inputs:
     return cast(_Inputs, tree_unflatten(spec, leaves))
 
 
-def _sum_gradients(inputs: TensorTree | None, gradients: Sequence[TensorTree | None]) -> TensorTree | None:
-    """Sums the gradients of extra inputs over the key blocks.
+def _add_gradients(
+    inputs: TensorTree | None, total: TensorTree | None, gradient: TensorTree | None
+) -> TensorTree | None:
+    """Adds the gradients of extra inputs from one key block to their sum over the previous blocks.
 
     Returns:
-        The sum, in the structure of ``inputs``. ``None`` if ``inputs`` is ``None``.
+        The new sum, in the structure of ``inputs``. ``gradient`` itself if ``total`` is ``None``.
 
     Raises:
-        ValueError: If a gradient has another structure than ``inputs``.
+        ValueError: If ``gradient`` has another structure than ``inputs``.
     """
     input_spec = tree_flatten(inputs)[1]
-    total: list[torch.Tensor] | None = None
-    for gradient in gradients:
-        leaves, spec = tree_flatten(gradient)
-        if spec != input_spec:
-            raise ValueError(
-                f"The backend returned gradients of the structure ({spec}) for extra inputs of the structure "
-                f"({input_spec}). Return a gradient for every tensor of the extra inputs."
-            )
-        tensors = cast(list[torch.Tensor], leaves)
-        total = tensors if total is None else [a + b for a, b in zip(total, tensors, strict=True)]
-    return tree_unflatten(input_spec, total) if total is not None else None
+    leaves, spec = tree_flatten(gradient)
+    if spec != input_spec:
+        raise ValueError(
+            f"The backend returned gradients of the structure ({spec}) for extra inputs of the structure "
+            f"({input_spec}). Return a gradient for every tensor of the extra inputs."
+        )
+    if total is None:
+        return gradient
+    total_leaves = cast(list[torch.Tensor], tree_flatten(total)[0])
+    return tree_unflatten(spec, [a + b for a, b in zip(total_leaves, cast(list[torch.Tensor], leaves), strict=True)])
 
 
 class _SdpaFunction(torch.autograd.Function):
@@ -80,22 +81,23 @@ class _SdpaFunction(torch.autograd.Function):
         if grad_out is None:
             grad_out = torch.zeros_like(out)
 
-        gradients: list[SdpaGradients[Any, Any]] = [
-            backend.backward(queries, block, merged, grad_out, grad_lse) for block in keys
-        ]
+        # Sum the query gradients block by block, so that only one block keeps its gradients alive at a time.
+        grad_query: torch.Tensor | None = None
+        grad_query_inputs: TensorTree | None = None
+        grad_common_inputs: TensorTree | None = None
+        grad_keys: list[SdpaKeyBlock] = []
+        for block in keys:
+            gradient = backend.backward(queries, block, merged, grad_out, grad_lse)
+            grad_query = gradient.query if grad_query is None else grad_query + gradient.query
+            grad_query_inputs = _add_gradients(queries.query_inputs, grad_query_inputs, gradient.query_inputs)
+            grad_common_inputs = _add_gradients(queries.common_inputs, grad_common_inputs, gradient.common_inputs)
+            grad_keys.append(dataclasses.replace(block, key=gradient.key, value=gradient.value))
 
         # The gradients in the structure of the inputs. The fields without a gradient keep their input values, and
         # needs_input_grad drops them below.
         grad_queries = dataclasses.replace(
-            queries,
-            query=sum((g.query for g in gradients[1:]), start=gradients[0].query),
-            query_inputs=_sum_gradients(queries.query_inputs, [g.query_inputs for g in gradients]),
-            common_inputs=_sum_gradients(queries.common_inputs, [g.common_inputs for g in gradients]),
+            queries, query=grad_query, query_inputs=grad_query_inputs, common_inputs=grad_common_inputs
         )
-        grad_keys = [
-            dataclasses.replace(block, key=gradient.key, value=gradient.value)
-            for block, gradient in zip(keys, gradients, strict=True)
-        ]
         grad_sink = sdpa_sink_gradient(merged, grad_out, grad_lse, sink) if sink is not None else None
         grad_leaves, _ = tree_flatten((grad_queries, grad_keys, grad_sink))
 

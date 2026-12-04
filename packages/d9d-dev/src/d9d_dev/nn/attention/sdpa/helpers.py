@@ -47,6 +47,9 @@ RAGGED = SdpaCase(lengths_q=(5, 0, 9, 12), lengths_k=(7, 3, 9, 0), window=Attent
 # More queries than keys, with the keys before the queries.
 FEW_KEYS = SdpaCase(lengths_q=(8, 5), lengths_k=(2, 2), window=AttentionWindow(None, 0), keys_behind=6)
 
+# Near keys within a window of 4 and far keys from 4 positions back. Together they are causal attention.
+NEAR_FAR = (AttentionWindow(3, 0), AttentionWindow(None, -4))
+
 # Cases that the PyTorch backend runs: -right <= keys_behind <= left, and a window that reaches the first key.
 TORCH_CASES = [
     CAUSAL,
@@ -118,16 +121,6 @@ def eager_backend() -> SdpaBackend[None, None]:
     return build_sdpa_backend(EagerSdpaBackendConfig())
 
 
-def visible_by_definition(window: AttentionWindow, distance: torch.Tensor) -> torch.Tensor:
-    """Whether a query sees a key at ``distance``, by the definition of the window sides."""
-    visible = torch.ones_like(distance, dtype=torch.bool)
-    if window.left is not None:
-        visible &= distance <= window.left
-    if window.right is not None:
-        visible &= distance >= -window.right
-    return visible
-
-
 def run_sdpa(
     backend: SdpaBackend,
     case: SdpaCase,
@@ -177,7 +170,7 @@ def dense_attention(
     segment_q, position_q = _segments_and_positions(case.cu_seqlens_q, total_q)
     segment_k, position_k = _segments_and_positions(case.cu_seqlens_k, inputs.key.shape[0])
     distance = (position_q + case.keys_behind)[:, None] - position_k[None, :]
-    visible = (segment_q[:, None] == segment_k[None, :]) & visible_by_definition(case.window, distance)
+    visible = (segment_q[:, None] == segment_k[None, :]) & case.window.sees(distance)
 
     groups = case.num_heads // case.num_kv_heads
     key = inputs.key.float().repeat_interleave(groups, dim=1)
@@ -206,15 +199,22 @@ def _backpropagate(
 
 def assert_results_close(actual: SdpaResults, expected: SdpaResults, dtype: torch.dtype) -> None:
     """Asserts that the results of a computation in ``dtype`` match a ``torch.float32`` reference."""
+    assert actual.out.dtype == dtype
     tolerance = sdpa_tolerance_for(dtype)
     tensors = [(actual.out, expected.out), (actual.lse, expected.lse), *zip(actual.grads, expected.grads, strict=True)]
     for tensor, expected_tensor in tensors:
         torch.testing.assert_close(tensor.float(), expected_tensor.float(), atol=tolerance.atol, rtol=tolerance.rtol)
 
 
-def assert_matches_eager(backend: SdpaBackend, case: SdpaCase, read_lse: bool) -> None:
+def assert_matches_eager(
+    backend: SdpaBackend,
+    case: SdpaCase,
+    read_lse: bool,
+    windows: Sequence[AttentionWindow] | None = None,
+    sink: SinkKind | None = None,
+) -> None:
     """Asserts that a backend in ``torch.bfloat16`` matches the eager backend in ``torch.float32``."""
-    inputs = build_inputs(case, torch.bfloat16)
-    actual = run_sdpa(backend, case, inputs, read_lse)
-    expected = run_sdpa(eager_backend(), case, to_float(inputs), read_lse)
+    inputs = build_inputs(case, torch.bfloat16, sink)
+    actual = run_sdpa(backend, case, inputs, read_lse, windows=windows)
+    expected = run_sdpa(eager_backend(), case, to_float(inputs), read_lse, windows=windows)
     assert_results_close(actual, expected, torch.bfloat16)

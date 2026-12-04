@@ -16,6 +16,7 @@ from d9d.nn.attention.sdpa.backend import SdpaBackend
 from d9d_dev.nn.attention.sdpa.helpers import (
     CAUSAL,
     DEVICE,
+    NEAR_FAR,
     RAGGED,
     assert_results_close,
     build_inputs,
@@ -24,15 +25,13 @@ from d9d_dev.nn.attention.sdpa.helpers import (
     run_sdpa,
 )
 
-# Near keys within a window of 4 and far keys from 4 positions back. Together they are causal attention.
-_NEAR_FAR = (AttentionWindow(3, 0), AttentionWindow(None, -4))
 # Three ranges that together are causal attention.
 _THREE_RANGES = (AttentionWindow(1, 0), AttentionWindow(4, -2), AttentionWindow(None, -5))
 
 
 @pytest.mark.local
 @pytest.mark.parametrize("case", [CAUSAL, RAGGED])
-@pytest.mark.parametrize("windows", [_NEAR_FAR, _THREE_RANGES])
+@pytest.mark.parametrize("windows", [None, NEAR_FAR, _THREE_RANGES])
 @pytest.mark.parametrize("sink", [None, "per_head", "per_query"])
 @pytest.mark.parametrize("read_lse", [False, True])
 def test_key_blocks_and_sink_make_one_softmax(case, windows, sink, read_lse) -> None:
@@ -92,7 +91,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
         case,
         inputs,
         read_lse,
-        windows=_NEAR_FAR,
+        windows=NEAR_FAR,
         query_inputs=query_scale,
         common_inputs=key_scale,
         wrt=wrt,

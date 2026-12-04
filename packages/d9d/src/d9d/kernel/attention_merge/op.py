@@ -107,7 +107,7 @@ def merge_attention(
 
     total_q, num_heads, head_dim = out_a.shape
     out = torch.empty(out_a.shape, dtype=dtype, device=out_a.device)
-    lse = torch.empty_like(lse_a)
+    lse = torch.empty(lse_a.shape, dtype=torch.float32, device=lse_a.device)
     if out.numel() == 0:
         return out, lse
     sink_expanded = sink.expand(num_heads, total_q) if sink is not None else None

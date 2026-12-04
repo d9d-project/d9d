@@ -38,7 +38,6 @@ _GRAD_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, GradTolerance]] = {
 # and gradients move by about 1e-2 from a float32 reference.
 _SDPA_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, Tolerance]] = {
     torch.float32: Tolerance(atol=1e-5, rtol=1e-5),
-    torch.float16: Tolerance(atol=2e-2, rtol=2e-2),
     torch.bfloat16: Tolerance(atol=3e-2, rtol=3e-2),
 }
 

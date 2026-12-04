@@ -7,7 +7,7 @@ from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..protocol import SdpaBackend
 from .padding import pad_last_dim, round_up, unpad_last_dim
 
-_ADVICE = "Install FlashAttention 4, or choose the eager backend with sdpa_backend or D9D_BACKEND_AUTO_SDPA."
+_ADVICE = "Choose another backend, e.g. FlashAttention 4 or eager."
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,8 +37,8 @@ class _KernelCall:
         """
         if queries.query.dtype not in {torch.float16, torch.bfloat16}:
             raise ValueError(
-                f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
-                f"{queries.query.dtype}. Choose the eager backend with sdpa_backend or D9D_BACKEND_AUTO_SDPA."
+                f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, not the query dtype "
+                f"({queries.query.dtype}). Choose the eager backend for other dtypes."
             )
 
         shifted = keys.window.shifted(keys.keys_behind)
@@ -52,7 +52,7 @@ class _KernelCall:
             fits = queries.max_seqlen_q - 1 <= (keys.max_seqlen_k if right is None else min(right, keys.max_seqlen_k))
         if not fits:
             raise ValueError(
-                f"The PyTorch backend cannot run {keys.window} at keys_behind ({keys.keys_behind}) with "
+                f"The PyTorch backend cannot run the window ({keys.window}) at keys_behind ({keys.keys_behind}) with "
                 f"max_seqlen_q ({queries.max_seqlen_q}) and max_seqlen_k ({keys.max_seqlen_k}). It needs "
                 f"-right <= keys_behind <= left, and a window that reaches the first key of every query. {_ADVICE}"
             )
@@ -97,8 +97,8 @@ def _lse_to_kernel(lse: torch.Tensor) -> torch.Tensor:
 class TorchSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses the FlashAttention 2 kernel built into PyTorch.
 
-    The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or ``torch.bfloat16`` inputs.
-    It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
+    The backend needs ``torch.float16`` or ``torch.bfloat16`` inputs and takes no gradient of the log-sum-exp. It
+    runs a window only if ``-right <= keys_behind <= left`` and the window reaches the first key of every query.
     """
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:

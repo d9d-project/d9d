@@ -3,8 +3,6 @@ from typing import Any
 
 import torch
 
-# The public autograd functions of FA4 save their own output for the backward pass. Only the internal functions
-# take the merged output and log-sum-exp.
 # ruff: ignore[import-private-name] - only the internal functions take a merged result in the backward pass
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
