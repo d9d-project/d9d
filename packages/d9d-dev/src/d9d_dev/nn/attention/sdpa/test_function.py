@@ -36,8 +36,7 @@ _THREE_RANGES = (AttentionWindow(1, 0), AttentionWindow(4, -2), AttentionWindow(
 @pytest.mark.parametrize("sink", [None, "per_head", "per_query"])
 @pytest.mark.parametrize("read_lse", [False, True])
 def test_key_blocks_and_sink_make_one_softmax(case, windows, sink, read_lse) -> None:
-    sink_shape = {None: None, "per_head": (case.num_heads, 1), "per_query": (case.num_heads, sum(case.lengths_q))}
-    inputs = build_inputs(case, torch.float32, sink_shape[sink])
+    inputs = build_inputs(case, torch.float32, sink)
 
     assert_results_close(
         run_sdpa(eager_backend(), case, inputs, read_lse, windows=windows),
@@ -46,8 +45,8 @@ def test_key_blocks_and_sink_make_one_softmax(case, windows, sink, read_lse) -> 
     )
 
 
-class _ScalingKernel(SdpaBackend[torch.Tensor, torch.Tensor]):
-    """A kernel that scales each query and head by ``query_inputs`` and all keys by ``common_inputs``."""
+class _ScalingBackend(SdpaBackend[torch.Tensor, torch.Tensor]):
+    """A backend that scales each query and head by ``query_inputs`` and all keys by ``common_inputs``."""
 
     def __init__(self, backend: SdpaBackend[None, None]) -> None:
         self._backend = backend
@@ -89,7 +88,7 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
     wrt = [*inputs.leaves(), query_scale, key_scale]
 
     actual = run_sdpa(
-        _ScalingKernel(eager_backend()),
+        _ScalingBackend(eager_backend()),
         case,
         inputs,
         read_lse,
@@ -105,7 +104,14 @@ def test_extra_inputs_get_gradients_over_all_blocks(read_lse) -> None:
 @pytest.mark.local
 def test_rejects_invalid_calls() -> None:
     backend = eager_backend()
-    queries = SdpaQueries(torch.zeros(1, 1, 8), torch.tensor([0, 1], dtype=torch.int32), 1, 1.0, None, None)
+    queries = SdpaQueries(
+        query=torch.zeros(1, 1, 8),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        max_seqlen_q=1,
+        scale=1.0,
+        query_inputs=None,
+        common_inputs=None,
+    )
     with pytest.raises(ValueError, match="at least one key block"):
         sdpa(queries, [], backend)
     with pytest.raises(ValueError, match="at least one output"):

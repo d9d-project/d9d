@@ -9,13 +9,13 @@ def merge_attention_torch(
     sink: torch.Tensor | None,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    lses = [lse_a] if lse_b is None else [lse_a, lse_b]
     outs = [out_a] if out_b is None else [out_a, out_b]
-    if sink is not None:
-        lses.append(sink.float().expand_as(lse_a))
-    lse = torch.logsumexp(torch.stack(lses), dim=0)
+    lses = [lse_a] if lse_b is None else [lse_a, lse_b]
+    # The sink is a key with a zero value: it adds to the log-sum-exp, not to the output.
+    sinks = [] if sink is None else [sink.float().expand_as(lse_a)]
+    lse = torch.logsumexp(torch.stack([*lses, *sinks]), dim=0)
     safe_lse = lse.masked_fill(lse == float("-inf"), 0.0)
-    out = sum(o.float() * torch.exp(lse_i - safe_lse).T.unsqueeze(-1) for o, lse_i in zip(outs, lses, strict=False))
+    out = sum(o.float() * torch.exp(lse_i - safe_lse).T.unsqueeze(-1) for o, lse_i in zip(outs, lses, strict=True))
     return out.to(dtype), lse
 
 

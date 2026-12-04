@@ -2,6 +2,8 @@ import pytest
 import torch
 from d9d.nn.attention.sdpa import AttentionWindow
 
+from d9d_dev.nn.attention.sdpa.helpers import visible_by_definition
+
 
 @pytest.mark.local
 @pytest.mark.parametrize(
@@ -17,11 +19,7 @@ from d9d.nn.attention.sdpa import AttentionWindow
 @pytest.mark.parametrize("keys_behind", [0, 3, -2])
 def test_shifted_window_sees_the_same_keys(window, keys_behind) -> None:
     distance = torch.arange(-12, 13)
-    visible = torch.ones_like(distance, dtype=torch.bool)
-    if window.left is not None:
-        visible &= distance <= window.left
-    if window.right is not None:
-        visible &= distance >= -window.right
+    visible = visible_by_definition(window, distance)
 
     assert torch.equal(window.sees(distance), visible)
     # The shifted window measures distances from the key that is keys_behind behind the query.

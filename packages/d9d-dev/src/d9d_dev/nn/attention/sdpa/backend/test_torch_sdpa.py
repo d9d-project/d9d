@@ -7,8 +7,8 @@ from d9d.nn.attention.sdpa.backend import TorchSdpaBackendConfig, build_sdpa_bac
 
 from d9d_dev.nn.attention.sdpa.helpers import (
     FEW_KEYS,
-    FLASH2_CASES,
     RAGGED,
+    TORCH_CASES,
     assert_matches_eager,
     build_inputs,
     run_sdpa,
@@ -16,7 +16,7 @@ from d9d_dev.nn.attention.sdpa.helpers import (
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("case", FLASH2_CASES)
+@pytest.mark.parametrize("case", TORCH_CASES)
 def test_matches_eager(case) -> None:
     assert_matches_eager(build_sdpa_backend(TorchSdpaBackendConfig()), case, read_lse=False)
 

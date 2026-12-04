@@ -9,11 +9,11 @@ from d9d_dev.nn.helper import forward_tolerance_for
 _TOTAL_Q, _NUM_HEADS = 77, 6
 
 
-def _lse(empty_rows: bool) -> torch.Tensor:
+def _lse(empty_rows: bool, every: int = 5) -> torch.Tensor:
     lse = torch.randn(_NUM_HEADS, _TOTAL_Q, device="cuda") * 3
     if empty_rows:
         # Queries that see no key of this result.
-        lse[:, ::5] = float("-inf")
+        lse[:, ::every] = float("-inf")
     return lse
 
 
@@ -33,8 +33,8 @@ def test_merge_attention(head_dim, dtype, two_results, sink, empty_rows) -> None
     out_a = torch.randn(_TOTAL_Q, _NUM_HEADS, head_dim, device="cuda", dtype=dtype)
     lse_a = _lse(empty_rows)
     out_b = torch.randn_like(out_a) if two_results else None
-    # The other result sees nothing where the first one does, to merge rows that are empty in both.
-    lse_b = _lse(empty_rows) if two_results else None
+    # Some rows are empty in one result only, and every 15th row in both.
+    lse_b = _lse(empty_rows, every=3) if two_results else None
     sink_score = _sink(sink)
 
     out, lse = merge_attention(out_a, lse_a, out_b, lse_b, sink_score, dtype)
