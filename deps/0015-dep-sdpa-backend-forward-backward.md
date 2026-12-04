@@ -61,8 +61,8 @@ class SdpaKeyBlock:
         cu_seqlens_k: The first key of each segment, then ``total_k``, in ``torch.int32`` on the device.
             Shape: ``(num_segments + 1,)``.
         max_seqlen_k: The largest number of keys of a segment.
-        end_distance: The position of the last query minus the position of the last key, the same for every segment
-            with keys.
+        keys_behind: How many positions the last key is behind the last query, the same for every segment with
+            keys.
         window_size: The keys of its segment that a query sees, as ``(left, right)``.
     """
 
@@ -79,7 +79,7 @@ class SdpaOutput:
 ```
 
 *   **Empty queries**: A query that sees no key gets a zero output, a log-sum-exp of `-inf` and zero gradients, without NaN. `-inf` is the identity of a merge.
-*   **One offset per call**: `end_distance` is a host integer, because FlashAttention takes one window per call. Segments that need different offsets go to different calls.
+*   **One offset per call**: `keys_behind` is a host integer, because FlashAttention takes one window per call. Segments that need different offsets go to different calls.
 *   **Extra inputs**: They let a kernel of your own take, e.g., a learned bias per query and head. It defines their structure and brings its own reference implementation. The built-in backends raise if they get any.
 
 ### Backend Protocol
@@ -94,7 +94,7 @@ class SdpaBackend(Protocol):
         """Computes attention over one key block, with the output in the dtype of the values.
 
         Raises:
-            ValueError: If the kernel cannot run the window at this ``end_distance``.
+            ValueError: If the kernel cannot run the window at this ``keys_behind``.
         """
 
     def backward(
@@ -161,13 +161,13 @@ def sdpa(
 
 ### Built-in Backends
 
-*   **FlashAttention 4**: Every window and `grad_lse`. Its kernel reads a negative window side as unbounded. So a `right` below `-end_distance` skips the last keys of each segment with `seqused_k`, and a `left` below `end_distance` skips the last queries with `seqused_q`.
-*   **FlashAttention 2 and PyTorch**: The FA2 kernel and the aten flash kernel run a window only if `-right <= end_distance <= left`. Otherwise they would read a negative window side as unbounded. The kernel also replaces a right side of at least `max_seqlen_k`, so a call with more queries than keys runs only if the replacement still reaches the first key of every query. No `grad_lse`.
+*   **FlashAttention 4**: Every window and `grad_lse`. Its kernel reads a negative window side as unbounded. So a `right` below `-keys_behind` skips the last keys of each segment with `seqused_k`, and a `left` below `keys_behind` skips the last queries with `seqused_q`.
+*   **FlashAttention 2 and PyTorch**: The FA2 kernel and the aten flash kernel run a window only if `-right <= keys_behind <= left`. Otherwise they would read a negative window side as unbounded. The kernel also replaces a right side of at least `max_seqlen_k`, so a call with more queries than keys runs only if the replacement still reaches the first key of every query. No `grad_lse`.
 *   **Eager**: Every window and `grad_lse`, in any dtype on any device. It pads the segments to `max_seqlen` on the device, without a loop or a sync. The tests compare the other backends with it.
 
 The FlashAttention backends call internal functions, because only these take a merged result in the backward pass. TransformerEngine does the same for FA4. These functions can change between releases, so d9d pins the exact version of FA4.
 
-`SdpaParameters` becomes `window_sizes` and `needs_lse_gradient`. A backend raises at construction if it cannot serve them at `end_distance` 0. `build_sdpa_backend()` picks the first installed backend that serves them: FA4, FA2, PyTorch on a GPU of compute capability 8.0 or higher, eager (DEP-0008).
+`SdpaParameters` becomes `window_sizes` and `needs_lse_gradient`. A backend raises at construction if it cannot serve them at `keys_behind` 0. `build_sdpa_backend()` picks the first installed backend that serves them: FA4, FA2, PyTorch on a GPU of compute capability 8.0 or higher, eager (DEP-0008).
 
 `GroupedQueryAttention` and `MultiHeadLatentAttention` take a `window_size` instead of `is_causal` and call `sdpa()`. They lose `attention_mask`: no decoder layer passes it, FlashAttention rejects it, and it cannot be split across ranks. Right padding can be its own segment per row, built on the device from the lengths. `MultiHeadLatentAttention` stops padding its values, because the backends pad, so `v_head_dim` can exceed the head dimension of the queries.
 
