@@ -15,7 +15,6 @@ from .kernel_inputs import (
     lse_from_flash2,
     lse_to_flash2,
     pad_head_dim,
-    reject_extra_inputs,
     reject_lse_gradient,
     unpad_head_dim,
 )
@@ -25,7 +24,7 @@ _NAME = "FlashAttention 2"
 _HEAD_DIM_MULTIPLE = 8
 
 
-class FlashAttention2Sdpa(SdpaBackend):
+class FlashAttention2Sdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses FlashAttention 2.
 
     The kernel runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
@@ -43,8 +42,7 @@ class FlashAttention2Sdpa(SdpaBackend):
         """
         check_flash2_params(params, _NAME)
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
-        reject_extra_inputs(queries, _NAME)
+    def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         args = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
@@ -66,13 +64,12 @@ class FlashAttention2Sdpa(SdpaBackend):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[None, None],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
-        reject_extra_inputs(queries, _NAME)
+    ) -> SdpaGradients[None, None]:
         reject_lse_gradient(grad_lse, _NAME)
         args = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
@@ -111,4 +108,6 @@ class FlashAttention2Sdpa(SdpaBackend):
             query=grad_query[..., : queries.query.shape[-1]],
             key=grad_key[..., : keys.key.shape[-1]],
             value=grad_value[..., : keys.value.shape[-1]],
+            query_inputs=None,
+            common_inputs=None,
         )

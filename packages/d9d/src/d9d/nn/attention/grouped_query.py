@@ -94,7 +94,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             self.k_norm = None
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
-        self.kernel: SdpaBackend = build_sdpa_backend(
+        self.kernel: SdpaBackend[None, None] = build_sdpa_backend(
             params=SdpaParameters(window_sizes=(window_size,)),
             backend_config=sdpa_backend,
         )
@@ -155,6 +155,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             cu_seqlens_q=segments.cu_seqlens,
             max_seqlen_q=segments.max_seqlen,
             scale=self._scaling,
+            query_inputs=None,
+            common_inputs=None,
         )
         keys = SdpaKeyBlock(
             key=key_states.flatten(0, 1),

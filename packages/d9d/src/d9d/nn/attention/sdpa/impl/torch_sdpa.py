@@ -10,7 +10,6 @@ from .kernel_inputs import (
     lse_from_flash2,
     lse_to_flash2,
     pad_head_dim,
-    reject_extra_inputs,
     reject_lse_gradient,
     unpad_head_dim,
 )
@@ -20,7 +19,7 @@ _NAME = "PyTorch"
 _HEAD_DIM_MULTIPLE = 8
 
 
-class TorchSdpa(SdpaBackend):
+class TorchSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses the FlashAttention 2 kernel built into PyTorch.
 
     The backend calls the aten operators directly, because ``torch.nn.attention.varlen_attn()`` takes no merged
@@ -41,8 +40,7 @@ class TorchSdpa(SdpaBackend):
         """
         check_flash2_params(params, _NAME)
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
-        reject_extra_inputs(queries, _NAME)
+    def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         if queries.query.dtype not in {torch.float16, torch.bfloat16}:
             raise ValueError(
                 f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
@@ -71,13 +69,12 @@ class TorchSdpa(SdpaBackend):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[None, None],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
-        reject_extra_inputs(queries, _NAME)
+    ) -> SdpaGradients[None, None]:
         reject_lse_gradient(grad_lse, _NAME)
         args = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
@@ -110,4 +107,6 @@ class TorchSdpa(SdpaBackend):
             query=grad_query[..., : queries.query.shape[-1]],
             key=grad_key[..., : keys.key.shape[-1]],
             value=grad_value[..., : keys.value.shape[-1]],
+            query_inputs=None,
+            common_inputs=None,
         )

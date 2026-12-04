@@ -50,7 +50,7 @@ def _auto_detect_sdpa_backend(params: SdpaParameters) -> AnySdpaBackendConfig:
 def build_sdpa_backend(
     params: SdpaParameters,
     backend_config: AnySdpaBackendConfig | None,
-) -> SdpaBackend:
+) -> SdpaBackend[None, None]:
     """Builds the SDPA backend for the given configuration.
 
     If ``backend_config`` is ``None``, the backend config is read from the ``D9D_BACKEND_AUTO_SDPA``

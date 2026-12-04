@@ -38,7 +38,7 @@ def test_key_blocks_and_sink_make_one_softmax(case, sink, read_lse) -> None:
 @pytest.mark.local
 def test_rejects_no_blocks() -> None:
     backend = EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=()))
-    queries = SdpaQueries(torch.zeros(1, 1, 8), torch.tensor([0, 1], dtype=torch.int32), 1, 1.0)
+    queries = SdpaQueries(torch.zeros(1, 1, 8), torch.tensor([0, 1], dtype=torch.int32), 1, 1.0, None, None)
     with pytest.raises(ValueError, match="at least one key block"):
         sdpa(queries, [], backend)
     with pytest.raises(ValueError, match="at least one output"):

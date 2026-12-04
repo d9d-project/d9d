@@ -77,7 +77,7 @@ The sink is a key with a zero value and a scaled score that you pass, so the lay
 
 `merge_sdpa_outputs()` and `sdpa_sink_gradient()` are the merge and the sink gradient without autograd, for schedules that call `SdpaBackend.forward()` and `SdpaBackend.backward()` themselves.
 
-A kernel of your own can take extra inputs, e.g. a learned bias per query and head. Pass them in `SdpaQueries.query_inputs` and `SdpaQueries.common_inputs`, and implement `SdpaBackend` with your kernel. The built-in backends raise if they get any.
+A kernel of your own can take extra inputs, e.g. a learned bias per query and head. Pass them in `SdpaQueries.query_inputs` and `SdpaQueries.common_inputs`, and implement `SdpaBackend` with your kernel. The type parameters of `SdpaBackend` are the types of these inputs, e.g. `SdpaBackend[RelativeStates, torch.Tensor]`. The built-in backends are `SdpaBackend[None, None]`, so the type checker rejects extra inputs for them. `query_inputs` hold a tensor per query and head, and follow the queries when context parallelism reshards them over heads. `common_inputs` are shared by all queries and stay on every rank.
 
 ## Linear Attention
 
@@ -155,7 +155,7 @@ class NearFarAttention(nn.Module):
 
     def forward(self, hidden, query, key, value, varlen: VarlenMetadata) -> torch.Tensor:
         # query, key, value: (total, num_heads, head_dim), hidden: (total, hidden_size)
-        queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale)
+        queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale, None, None)
         blocks = [
             SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, keys_behind=0, window_size=window)
             for window in _WINDOWS

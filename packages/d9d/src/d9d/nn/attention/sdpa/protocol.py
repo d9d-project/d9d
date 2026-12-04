@@ -2,17 +2,18 @@ from typing import Protocol
 
 import torch
 
-from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
 
 
-class SdpaBackend(Protocol):
+class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
     """Protocol for scaled dot-product attention (SDPA) backends.
 
     A backend computes attention over one key block without autograd. ``sdpa()`` merges the blocks and adds
-    autograd.
+    autograd. The type parameters are the types of ``SdpaQueries.query_inputs`` and ``SdpaQueries.common_inputs``
+    that the kernel takes, ``None`` for a kernel without extra inputs.
     """
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
+    def forward(self, queries: SdpaQueries[TQueryInputs, TCommonInputs], keys: SdpaKeyBlock) -> SdpaOutput:
         """Computes attention over one key block, with the output in the dtype of the values.
 
         A query that sees no key gets a zero output and a log-sum-exp of ``-inf``.
@@ -31,12 +32,12 @@ class SdpaBackend(Protocol):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[TQueryInputs, TCommonInputs],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
+    ) -> SdpaGradients[TQueryInputs, TCommonInputs]:
         """Computes the gradients that flow through one key block.
 
         Args:

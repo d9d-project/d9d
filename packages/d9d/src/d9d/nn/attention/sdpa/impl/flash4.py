@@ -1,4 +1,5 @@
 import dataclasses
+from typing import Any
 
 import torch
 
@@ -11,7 +12,7 @@ from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..window import flash_window_size, validate_window_size
-from .kernel_inputs import kernel_head_dim, pad_head_dim, reject_extra_inputs, unpad_head_dim
+from .kernel_inputs import kernel_head_dim, pad_head_dim, unpad_head_dim
 
 # The backward preprocess kernel of FA4 needs a head dimension that is a multiple of 32. Other head dimensions hit
 # a CuTe predicate-shape bug.
@@ -53,7 +54,7 @@ class _KernelMask:
     skipped_k: torch.Tensor | None = None
 
     @classmethod
-    def build(cls, queries: SdpaQueries, keys: SdpaKeyBlock) -> "_KernelMask":
+    def build(cls, queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> "_KernelMask":
         left, right = flash_window_size(keys.window_size, keys.keys_behind)
         # A window that is not empty has left + right >= 0, so at most one side is negative.
         if right is not None and right < 0:
@@ -71,7 +72,7 @@ class _KernelMask:
         return cls(window_size=(left, right))
 
 
-class FlashAttention4Sdpa(SdpaBackend):
+class FlashAttention4Sdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses FlashAttention 4.
 
     The backend serves every window and the gradient of the log-sum-exp.
@@ -90,8 +91,7 @@ class FlashAttention4Sdpa(SdpaBackend):
         for window_size in params.window_sizes:
             validate_window_size(window_size)
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
-        reject_extra_inputs(queries, "FlashAttention 4")
+    def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         validate_window_size(keys.window_size)
 
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
@@ -120,13 +120,12 @@ class FlashAttention4Sdpa(SdpaBackend):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[None, None],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
-        reject_extra_inputs(queries, "FlashAttention 4")
+    ) -> SdpaGradients[None, None]:
         validate_window_size(keys.window_size)
 
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
@@ -161,4 +160,4 @@ class FlashAttention4Sdpa(SdpaBackend):
         if mask.skipped_k is not None:
             grad_key = grad_key.masked_fill(mask.skipped_k[:, None, None], 0.0)
             grad_value = grad_value.masked_fill(mask.skipped_k[:, None, None], 0.0)
-        return SdpaGradients(query=grad_query, key=grad_key, value=grad_value)
+        return SdpaGradients(query=grad_query, key=grad_key, value=grad_value, query_inputs=None, common_inputs=None)

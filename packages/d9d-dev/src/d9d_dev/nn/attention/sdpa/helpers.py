@@ -106,6 +106,8 @@ def run_sdpa(
         cu_seqlens_q=case.cu_seqlens_q,
         max_seqlen_q=max(case.lengths_q),
         scale=case.head_dim**-0.5,
+        query_inputs=None,
+        common_inputs=None,
     )
     blocks = [key_block(case, inputs, window) for window in window_sizes or (case.window_size,)]
     result = sdpa(queries, blocks, backend, sink=inputs.sink)

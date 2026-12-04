@@ -133,7 +133,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         self.o_proj = nn.Linear(num_attention_heads * v_head_dim, hidden_size, bias=False)
 
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
-        self.kernel: SdpaBackend = build_sdpa_backend(
+        self.kernel: SdpaBackend[None, None] = build_sdpa_backend(
             SdpaParameters(window_sizes=(window_size,)),
             backend_config=sdpa_backend,
         )
@@ -189,6 +189,8 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             cu_seqlens_q=segments.cu_seqlens,
             max_seqlen_q=segments.max_seqlen,
             scale=self._scaling,
+            query_inputs=None,
+            common_inputs=None,
         )
         keys = SdpaKeyBlock(
             key=k.flatten(0, 1),

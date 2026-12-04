@@ -1,4 +1,5 @@
 import dataclasses
+from typing import Any
 
 import torch
 
@@ -6,7 +7,6 @@ from ..config import EagerSdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
 from ..types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
 from ..window import validate_window_size
-from .kernel_inputs import reject_extra_inputs
 
 
 @dataclasses.dataclass
@@ -76,7 +76,7 @@ class _Scores:
     k_padding: _Padding
 
 
-def _scores(queries: SdpaQueries, keys: SdpaKeyBlock) -> _Scores:
+def _scores(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> _Scores:
     num_heads = queries.query.shape[1]
     groups = num_heads // keys.key.shape[1]
 
@@ -122,7 +122,7 @@ def _reduce_heads(tensor: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
     return tensor.view(n, k, num_kv_heads, h // num_kv_heads, d).sum(dim=3)
 
 
-class EagerSdpa(SdpaBackend):
+class EagerSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention implemented with explicit PyTorch ops.
 
     The backend serves every window and the gradient of the log-sum-exp, in any dtype on any device. It computes
@@ -142,8 +142,7 @@ class EagerSdpa(SdpaBackend):
         for window_size in params.window_sizes:
             validate_window_size(window_size)
 
-    def forward(self, queries: SdpaQueries, keys: SdpaKeyBlock) -> SdpaOutput:
-        reject_extra_inputs(queries, "eager")
+    def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
         validate_window_size(keys.window_size)
 
         scores = _scores(queries, keys)
@@ -158,13 +157,12 @@ class EagerSdpa(SdpaBackend):
 
     def backward(
         self,
-        queries: SdpaQueries,
+        queries: SdpaQueries[None, None],
         keys: SdpaKeyBlock,
         merged: SdpaOutput,
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
-    ) -> SdpaGradients:
-        reject_extra_inputs(queries, "eager")
+    ) -> SdpaGradients[None, None]:
         validate_window_size(keys.window_size)
 
         scores = _scores(queries, keys)
@@ -191,4 +189,6 @@ class EagerSdpa(SdpaBackend):
             query=q_padding.unpad(grad_query).to(queries.query.dtype),
             key=scores.k_padding.unpad(grad_key).to(keys.key.dtype),
             value=scores.k_padding.unpad(grad_value).to(keys.value.dtype),
+            query_inputs=None,
+            common_inputs=None,
         )

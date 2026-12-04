@@ -1,12 +1,16 @@
 import dataclasses
+from typing import Generic, TypeVar
 
 import torch
 
 from d9d.pytree import TensorTree
 
+TQueryInputs = TypeVar("TQueryInputs", bound=TensorTree | None)
+TCommonInputs = TypeVar("TCommonInputs", bound=TensorTree | None)
+
 
 @dataclasses.dataclass
-class SdpaQueries:
+class SdpaQueries(Generic[TQueryInputs, TCommonInputs]):
     """The queries of an attention computation.
 
     Attributes:
@@ -16,16 +20,17 @@ class SdpaQueries:
         max_seqlen_q: The largest number of queries of a segment.
         scale: The softmax scaling factor.
         query_inputs: Extra kernel inputs per query and head, or ``None``. Every tensor of the PyTree has the shape
-            ``(total_q, num_heads, ...)``.
-        common_inputs: Extra kernel inputs shared by all queries, without a head dimension, or ``None``.
+            ``(total_q, num_heads, ...)``. They follow the queries when context parallelism reshards them over heads.
+        common_inputs: Extra kernel inputs shared by all queries, without a head dimension, or ``None``. They stay on
+            every rank under context parallelism.
     """
 
     query: torch.Tensor
     cu_seqlens_q: torch.Tensor
     max_seqlen_q: int
     scale: float
-    query_inputs: TensorTree | None = None
-    common_inputs: TensorTree | None = None
+    query_inputs: TQueryInputs
+    common_inputs: TCommonInputs
 
 
 @dataclasses.dataclass
@@ -68,7 +73,7 @@ class SdpaOutput:
 
 
 @dataclasses.dataclass
-class SdpaGradients:
+class SdpaGradients(Generic[TQueryInputs, TCommonInputs]):
     """The gradients that flow through one key block.
 
     Attributes:
@@ -83,5 +88,5 @@ class SdpaGradients:
     query: torch.Tensor
     key: torch.Tensor
     value: torch.Tensor
-    query_inputs: TensorTree | None = None
-    common_inputs: TensorTree | None = None
+    query_inputs: TQueryInputs
+    common_inputs: TCommonInputs

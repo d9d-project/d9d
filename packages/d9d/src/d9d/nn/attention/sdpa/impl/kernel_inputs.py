@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
@@ -6,19 +8,7 @@ from ..types import SdpaKeyBlock, SdpaQueries
 from ..window import Flash2WindowArgs, flash2_serves, flash2_window_args, validate_window_size
 
 
-def reject_extra_inputs(queries: SdpaQueries, backend_name: str) -> None:
-    """Checks that the queries carry no extra kernel inputs.
-
-    Raises:
-        ValueError: If ``query_inputs`` or ``common_inputs`` is set.
-    """
-    if queries.query_inputs is not None or queries.common_inputs is not None:
-        raise ValueError(
-            f"The {backend_name} backend takes no query_inputs or common_inputs. Use a backend of your own kernel."
-        )
-
-
-def kernel_head_dim(queries: SdpaQueries, keys: SdpaKeyBlock, multiple: int) -> int:
+def kernel_head_dim(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, multiple: int) -> int:
     """Computes one head dimension for the queries, keys and values of a FlashAttention kernel.
 
     The kernels need the same head dimension for all three, rounded up to ``multiple``. Zero padding does not change
@@ -87,7 +77,7 @@ def check_flash2_params(params: SdpaParameters, backend_name: str) -> None:
         )
 
 
-def flash2_args_for(queries: SdpaQueries, keys: SdpaKeyBlock, backend_name: str) -> Flash2WindowArgs:
+def flash2_args_for(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, backend_name: str) -> Flash2WindowArgs:
     """Returns the mask arguments of a FlashAttention 2 kernel for a key block.
 
     Raises:
