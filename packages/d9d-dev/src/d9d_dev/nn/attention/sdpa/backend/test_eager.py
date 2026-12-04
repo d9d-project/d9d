@@ -2,8 +2,6 @@ import dataclasses
 
 import pytest
 import torch
-from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig, SdpaParameters
-from d9d.nn.attention.sdpa.backend.impl.eager import EagerSdpa
 
 from d9d_dev.nn.attention.sdpa.helpers import (
     CAUSAL,
@@ -12,9 +10,9 @@ from d9d_dev.nn.attention.sdpa.helpers import (
     assert_results_close,
     build_inputs,
     dense_attention,
+    eager_backend,
     run_sdpa,
 )
-from d9d_dev.nn.helper import forward_tolerance_for
 
 
 @pytest.mark.local
@@ -35,19 +33,15 @@ from d9d_dev.nn.helper import forward_tolerance_for
 )
 @pytest.mark.parametrize("read_lse", [False, True])
 def test_matches_dense_attention(case, read_lse) -> None:
-    backend = EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=(case.window_size,)))
+    backend = eager_backend((case.window_size,), read_lse)
     inputs = build_inputs(case, torch.float32)
 
-    tolerance = forward_tolerance_for(torch.float32)
     assert_results_close(
-        run_sdpa(backend, case, inputs, read_lse),
-        dense_attention(case, inputs, read_lse),
-        atol=tolerance.atol,
-        rtol=tolerance.rtol,
+        run_sdpa(backend, case, inputs, read_lse), dense_attention(case, inputs, read_lse), torch.float32
     )
 
 
 @pytest.mark.local
 def test_rejects_empty_window() -> None:
     with pytest.raises(ValueError, match="is empty"):
-        EagerSdpa(EagerSdpaBackendConfig(), SdpaParameters(window_sizes=((2, -3),)))
+        eager_backend(((2, -3),))

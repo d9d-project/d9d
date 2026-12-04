@@ -4,9 +4,10 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from .sdpa import WindowSize
 from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
-from .types import VarlenMetadata, row_segments
+from .self_attention import self_attention
+from .types import VarlenMetadata
 
 
 class LowRankProjection(nn.Module):
@@ -69,7 +70,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         kv_lora_rank: int,
         q_lora_rank: int | None,
         qk_down_norm_eps: float,
-        window_size: tuple[int | None, int | None],
+        window_size: WindowSize,
         rope_style: RotaryEmbeddingStyle,
         sdpa_backend: AnySdpaBackendConfig | None = None,
     ):
@@ -176,24 +177,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         _, k_rope = self.rope(k_rope, k_rope, cos, sin)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        segments = varlen if varlen is not None else row_segments(b, s, hidden_states.device)
-        queries = SdpaQueries(
-            query=q.flatten(0, 1),
-            cu_seqlens_q=segments.cu_seqlens,
-            max_seqlen_q=segments.max_seqlen,
-            scale=self._scaling,
-            query_inputs=None,
-            common_inputs=None,
-        )
-        keys = SdpaKeyBlock(
-            key=k.flatten(0, 1),
-            value=v.flatten(0, 1),
-            cu_seqlens_k=segments.cu_seqlens,
-            max_seqlen_k=segments.max_seqlen,
-            keys_behind=0,
-            window_size=self._window_size,
-        )
-        out = sdpa(queries, [keys], self.kernel).out
+        out = self_attention(q, k, v, varlen, self._window_size, self._scaling, self.kernel)
         out = out.reshape(b, s, self._n_heads * self._v_head_dim)
         return self.o_proj(out)
 

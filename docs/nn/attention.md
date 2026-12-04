@@ -37,7 +37,7 @@ A window must not be empty, so `-right` must not exceed `left`.
 
 ### Scaled Dot-Product Attention Backends
 
-Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one block of keys with one window and returns the output and the log-sum-exp. The available backends are:
+Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:
 
 | `kind`                | Library                                                          | Windows                         | Gradient of the log-sum-exp | Extra                                 |
 |:----------------------|:-----------------------------------------------------------------|:--------------------------------|:----------------------------|:--------------------------------------|
@@ -56,7 +56,9 @@ A layer picks its backend in this order:
 
 1.  The `sdpa_backend` configuration passed to the layer.
 2.  The `D9D_BACKEND_AUTO_SDPA` environment variable.
-3.  Auto-detection: the first installed backend that serves the windows of the layer, in the order of the table above.
+3.  Auto-detection: the first backend of the table above that is installed and serves the windows of the layer, and the gradient of the log-sum-exp if the layer reads it. The `"torch"` backend counts only on a GPU of compute capability 8.0 or higher.
+
+Auto-detection does not know the dtype of the layer. Without FlashAttention installed, it picks the `"torch"` backend, which raises for `torch.float32` inputs. Use the `"eager"` backend for them.
 
 `D9D_BACKEND_AUTO_SDPA` holds a backend configuration as JSON, keyed by the `kind` field:
 
@@ -67,15 +69,15 @@ export D9D_BACKEND_AUTO_SDPA='{"kind": "eager"}'
 
 ### Key Blocks and Sinks
 
-`sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance, and context parallelism can merge the keys of other ranks.
+`sdpa()` computes one softmax of the queries over several key blocks and an optional sink, with autograd. Each block has its own window and its own `keys_behind`: how many positions its last key is behind the last query. A layer can, for example, attend to near keys with a window and to far keys from a minimum distance.
 
-`sdpa()` merges the blocks with their log-sum-exp and saves only the merged result for the backward pass. No query may see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
+`sdpa()` merges the blocks with their log-sum-exp and saves only the merged result for the backward pass. A query must not see the same key in two blocks. A query that sees no key gets a zero output and a log-sum-exp of `-inf`.
 
-The sink is a key with a zero value and a scaled score that you pass, so the layer holds it. Pass a tensor of shape `(num_heads, 1)` for a sink per head, or `(num_heads, total_q)` for a sink per query.
+The sink is a key with a zero value. You pass the sink as its scaled score, so a learned sink lives in the layer, not in the backend. Pass a tensor of shape `(num_heads, 1)` for a sink per head, or `(num_heads, total_q)` for a sink per query.
 
 `merge_sdpa_outputs()` and `sdpa_sink_gradient()` are the merge and the sink gradient without autograd, for schedules that call `SdpaBackend.forward()` and `SdpaBackend.backward()` themselves.
 
-A kernel of your own can take extra inputs, e.g. a learned bias per query and head. Pass them in `SdpaQueries.query_inputs` and `SdpaQueries.common_inputs`, and implement `SdpaBackend` with your kernel. The type parameters of `SdpaBackend` are the types of these inputs, e.g. `SdpaBackend[RelativeStates, torch.Tensor]`. The built-in backends are `SdpaBackend[None, None]`, so the type checker rejects extra inputs for them. `query_inputs` hold a tensor per query and head, and follow the queries when context parallelism reshards them over heads. `common_inputs` are shared by all queries and stay on every rank.
+A kernel of your own can take extra inputs, e.g. a learned bias per query and head. Pass them in `SdpaQueries.query_inputs` and `SdpaQueries.common_inputs`, and implement `SdpaBackend` with your kernel. The type parameters of `SdpaBackend` are the types of these inputs, e.g. `SdpaBackend[RelativeStates, torch.Tensor]`. The built-in backends are `SdpaBackend[None, None]`, so the type checker rejects extra inputs for them. `query_inputs` hold tensors per query and head, and `common_inputs` hold tensors shared by all queries.
 
 ## Linear Attention
 
@@ -153,7 +155,8 @@ class NearFarAttention(nn.Module):
         self._scale = head_dim**-0.5
 
     def forward(self, hidden, query, key, value, varlen: VarlenMetadata) -> torch.Tensor:
-        # query, key, value: (total, num_heads, head_dim), hidden: (total, hidden_size)
+        # query: (total, num_heads, head_dim), key: (total, num_kv_heads, head_dim),
+        # value: (total, num_kv_heads, v_head_dim), hidden: (total, hidden_size)
         queries = SdpaQueries(query, varlen.cu_seqlens, varlen.max_seqlen, self._scale, None, None)
         blocks = [
             SdpaKeyBlock(key, value, varlen.cu_seqlens, varlen.max_seqlen, keys_behind=0, window_size=window)

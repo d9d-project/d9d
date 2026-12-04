@@ -43,7 +43,7 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
         check_flash2_params(params, _NAME)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
-        args = flash2_args_for(queries, keys, _NAME)
+        left, right = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
         out, lse, _, _ = _flash_attn_varlen_forward(
@@ -56,9 +56,9 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
             keys.max_seqlen_k,
             dropout_p=0.0,
             softmax_scale=queries.scale,
-            causal=args.causal,
-            window_size_left=args.left,
-            window_size_right=args.right,
+            causal=False,
+            window_size_left=left,
+            window_size_right=right,
         )
         return SdpaOutput(out=unpad_head_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
 
@@ -71,7 +71,7 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
         reject_lse_gradient(grad_lse, _NAME)
-        args = flash2_args_for(queries, keys, _NAME)
+        left, right = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
         dtype = queries.query.dtype
@@ -97,9 +97,9 @@ class FlashAttention2Sdpa(SdpaBackend[None, None]):
             keys.max_seqlen_k,
             dropout_p=0.0,
             softmax_scale=queries.scale,
-            causal=args.causal,
-            window_size_left=args.left,
-            window_size_right=args.right,
+            causal=False,
+            window_size_left=left,
+            window_size_right=right,
             softcap=0.0,
             alibi_slopes=None,
             deterministic=False,

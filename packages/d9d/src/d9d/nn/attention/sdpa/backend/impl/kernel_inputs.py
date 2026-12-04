@@ -4,8 +4,9 @@ import torch
 import torch.nn.functional as F
 
 from ...types import SdpaKeyBlock, SdpaQueries
+from ...window import validate_window_size
 from ..config import SdpaParameters
-from .window import Flash2WindowArgs, flash2_serves, flash2_window_args, validate_window_size
+from .flash_window import flash2_serves, flash2_window_args
 
 
 def kernel_head_dim(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, multiple: int) -> int:
@@ -77,13 +78,12 @@ def check_flash2_params(params: SdpaParameters, backend_name: str) -> None:
         )
 
 
-def flash2_args_for(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, backend_name: str) -> Flash2WindowArgs:
-    """Returns the mask arguments of a FlashAttention 2 kernel for a key block.
+def flash2_args_for(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock, backend_name: str) -> tuple[int, int]:
+    """Returns the window sides of a FlashAttention 2 kernel for a key block, ``-1`` for unbounded.
 
     Raises:
         ValueError: If the kernel cannot run the window of the block for these segments.
     """
-    validate_window_size(keys.window_size)
     args = flash2_window_args(keys.window_size, keys.keys_behind, queries.max_seqlen_q, keys.max_seqlen_k)
     if args is None:
         raise ValueError(

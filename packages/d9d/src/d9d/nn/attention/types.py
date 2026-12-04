@@ -19,18 +19,3 @@ class VarlenMetadata:
 
     cu_seqlens: torch.Tensor
     max_seqlen: int
-
-
-def row_segments(batch: int, seq_len: int, device: torch.device) -> VarlenMetadata:
-    """Returns the segments of a batch in which every row is one segment.
-
-    Args:
-        batch: The number of rows.
-        seq_len: The length of each row.
-        device: The device of the inputs.
-
-    Returns:
-        The segment boundaries of the rows, flattened one after another.
-    """
-    cu_seqlens = torch.arange(0, (batch + 1) * seq_len, seq_len, dtype=torch.int32, device=device)
-    return VarlenMetadata(cu_seqlens=cu_seqlens, max_seqlen=seq_len)

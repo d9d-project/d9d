@@ -5,6 +5,8 @@ import torch
 
 from d9d.pytree import TensorTree
 
+from .window import WindowSize
+
 TQueryInputs = TypeVar("TQueryInputs", bound=TensorTree | None)
 TCommonInputs = TypeVar("TCommonInputs", bound=TensorTree | None)
 
@@ -20,9 +22,8 @@ class SdpaQueries(Generic[TQueryInputs, TCommonInputs]):
         max_seqlen_q: The largest number of queries of a segment.
         scale: The softmax scaling factor.
         query_inputs: Extra kernel inputs per query and head, or ``None``. Every tensor of the PyTree has the shape
-            ``(total_q, num_heads, ...)``. They follow the queries when context parallelism reshards them over heads.
-        common_inputs: Extra kernel inputs shared by all queries, without a head dimension, or ``None``. They stay on
-            every rank under context parallelism.
+            ``(total_q, num_heads, ...)``.
+        common_inputs: Extra kernel inputs shared by all queries, without a head dimension, or ``None``.
     """
 
     query: torch.Tensor
@@ -55,7 +56,7 @@ class SdpaKeyBlock:
     cu_seqlens_k: torch.Tensor
     max_seqlen_k: int
     keys_behind: int
-    window_size: tuple[int | None, int | None]
+    window_size: WindowSize
 
 
 @dataclasses.dataclass

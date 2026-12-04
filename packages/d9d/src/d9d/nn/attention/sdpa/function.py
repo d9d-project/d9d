@@ -9,6 +9,7 @@ from d9d.pytree import PyTreeSpec, TensorTree, tree_flatten, tree_unflatten
 from .backend import SdpaBackend
 from .merge import merge_sdpa_outputs, sdpa_sink_gradient
 from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries, TCommonInputs, TQueryInputs
+from .window import validate_window_size
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,7 +149,7 @@ def sdpa(
 ) -> SdpaOutput:
     """Computes one softmax of the queries over the visible keys of all blocks and the sink, with autograd.
 
-    No query must see the same key in two blocks. The function saves the inputs and the merged result for the
+    A query must not see the same key in two blocks. The function saves the inputs and the merged result for the
     backward pass, not the result of each block. The backend gets the gradient of the log-sum-exp only if the
     caller reads the returned log-sum-exp.
 
@@ -163,10 +164,12 @@ def sdpa(
         The output in the dtype of the values and the log-sum-exp.
 
     Raises:
-        ValueError: If ``keys`` is empty.
+        ValueError: If ``keys`` is empty, or the window of a block is empty.
     """
     if not keys:
         raise ValueError("sdpa() needs at least one key block.")
+    for block in keys:
+        validate_window_size(block.window_size)
 
     layout, tensors = _InputLayout.flatten(queries, keys, sink)
     out, lse = _SdpaFunction.apply(backend, layout, *tensors)

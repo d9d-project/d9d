@@ -46,7 +46,7 @@ class TorchSdpa(SdpaBackend[None, None]):
                 f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
                 f"{queries.query.dtype}. Use the eager backend."
             )
-        args = flash2_args_for(queries, keys, _NAME)
+        left, right = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
         # ruff: ignore[private-member-access] - varlen_attn() takes no merged output in its backward pass
@@ -59,11 +59,11 @@ class TorchSdpa(SdpaBackend[None, None]):
             queries.max_seqlen_q,
             keys.max_seqlen_k,
             dropout_p=0.0,
-            is_causal=args.causal,
+            is_causal=False,
             return_debug_mask=False,
             scale=queries.scale,
-            window_size_left=args.left,
-            window_size_right=args.right,
+            window_size_left=left,
+            window_size_right=right,
         )
         return SdpaOutput(out=unpad_head_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
 
@@ -76,7 +76,7 @@ class TorchSdpa(SdpaBackend[None, None]):
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
         reject_lse_gradient(grad_lse, _NAME)
-        args = flash2_args_for(queries, keys, _NAME)
+        left, right = flash2_args_for(queries, keys, _NAME)
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
 
         dtype = queries.query.dtype
@@ -96,12 +96,12 @@ class TorchSdpa(SdpaBackend[None, None]):
             queries.max_seqlen_q,
             keys.max_seqlen_k,
             dropout_p=0.0,
-            is_causal=args.causal,
+            is_causal=False,
             rng_state=rng_state,
             unused=unused,
             scale=queries.scale,
-            window_size_left=args.left,
-            window_size_right=args.right,
+            window_size_left=left,
+            window_size_right=right,
         )
         return SdpaGradients(
             query=grad_query[..., : queries.query.shape[-1]],

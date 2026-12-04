@@ -3,6 +3,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..window import WindowSize
+
 
 class EagerSdpaBackendConfig(BaseModel):
     """Configuration for the eager backend.
@@ -79,5 +81,5 @@ class SdpaParameters:
         needs_lse_gradient: Whether the layer reads the log-sum-exp, so the backward pass gets its gradient.
     """
 
-    window_sizes: tuple[tuple[int | None, int | None], ...]
+    window_sizes: tuple[WindowSize, ...]
     needs_lse_gradient: bool = False

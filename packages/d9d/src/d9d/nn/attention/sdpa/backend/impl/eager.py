@@ -4,9 +4,9 @@ from typing import Any
 import torch
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from ...window import validate_window_size
 from ..config import EagerSdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
-from .window import validate_window_size
 
 
 @dataclasses.dataclass
@@ -143,8 +143,6 @@ class EagerSdpa(SdpaBackend[None, None]):
             validate_window_size(window_size)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
-        validate_window_size(keys.window_size)
-
         scores = _scores(queries, keys)
         # (num_segments, num_heads, max_seqlen_q)
         lse = torch.logsumexp(scores.scores, dim=-1)
@@ -163,8 +161,6 @@ class EagerSdpa(SdpaBackend[None, None]):
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
-        validate_window_size(keys.window_size)
-
         scores = _scores(queries, keys)
         q_padding = scores.q_padding
         # (num_heads, total_q) -> (num_segments, num_heads, max_seqlen_q)

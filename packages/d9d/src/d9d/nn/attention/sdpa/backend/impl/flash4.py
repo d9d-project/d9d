@@ -9,10 +9,11 @@ import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from ...window import WindowSize, validate_window_size
 from ..config import FlashAttention4SdpaBackendConfig, SdpaParameters
 from ..protocol import SdpaBackend
+from .flash_window import flash_window_size
 from .kernel_inputs import kernel_head_dim, pad_head_dim, unpad_head_dim
-from .window import flash_window_size, validate_window_size
 
 # The backward preprocess kernel of FA4 needs a head dimension that is a multiple of 32. Other head dimensions hit
 # a CuTe predicate-shape bug.
@@ -47,7 +48,7 @@ class _KernelMask:
         skipped_k: The keys that the kernel does not write gradients for, or ``None``. Shape: ``(total_k,)``.
     """
 
-    window_size: tuple[int | None, int | None]
+    window_size: WindowSize
     seqused_q: torch.Tensor | None = None
     seqused_k: torch.Tensor | None = None
     skipped_q: torch.Tensor | None = None
@@ -92,8 +93,6 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
             validate_window_size(window_size)
 
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
-        validate_window_size(keys.window_size)
-
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
         mask = _KernelMask.build(queries, keys)
         out, lse, *_ = _flash_attn_fwd(
@@ -126,8 +125,6 @@ class FlashAttention4Sdpa(SdpaBackend[None, None]):
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
-        validate_window_size(keys.window_size)
-
         head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
         mask = _KernelMask.build(queries, keys)
         dtype = queries.query.dtype

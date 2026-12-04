@@ -9,8 +9,10 @@ class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
     """Protocol for scaled dot-product attention (SDPA) backends.
 
     A backend computes attention over one key block without autograd. ``sdpa()`` merges the blocks and adds
-    autograd. The type parameters are the types of ``SdpaQueries.query_inputs`` and ``SdpaQueries.common_inputs``
-    that the kernel takes, ``None`` for a kernel without extra inputs.
+    autograd. The window of every key block is not empty: the caller checks it, as ``sdpa()`` does.
+
+    The type parameters are the types of ``SdpaQueries.query_inputs`` and ``SdpaQueries.common_inputs`` that the
+    kernel takes, ``None`` for a kernel without extra inputs.
     """
 
     def forward(self, queries: SdpaQueries[TQueryInputs, TCommonInputs], keys: SdpaKeyBlock) -> SdpaOutput:

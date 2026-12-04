@@ -4,9 +4,10 @@ from torch import nn
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from .sdpa import SdpaKeyBlock, SdpaQueries, sdpa
+from .sdpa import WindowSize
 from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, SdpaParameters, build_sdpa_backend
-from .types import VarlenMetadata, row_segments
+from .self_attention import self_attention
+from .types import VarlenMetadata
 
 
 class GroupedQueryAttention(nn.Module, ModuleLateInit):
@@ -29,7 +30,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         num_key_value_heads: int,
         head_dim: int,
         qk_norm_eps: float | None,
-        window_size: tuple[int | None, int | None],
+        window_size: WindowSize,
         rope_style: RotaryEmbeddingStyle,
         rope_dim: int | None = None,
         enable_output_gate: bool = False,
@@ -141,25 +142,9 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         cos, sin = position_embeddings
         query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
 
-        batch, seq_len = input_shape
-        segments = varlen if varlen is not None else row_segments(batch, seq_len, hidden_states.device)
-        queries = SdpaQueries(
-            query=query_states.flatten(0, 1),
-            cu_seqlens_q=segments.cu_seqlens,
-            max_seqlen_q=segments.max_seqlen,
-            scale=self._scaling,
-            query_inputs=None,
-            common_inputs=None,
-        )
-        keys = SdpaKeyBlock(
-            key=key_states.flatten(0, 1),
-            value=value_states.flatten(0, 1),
-            cu_seqlens_k=segments.cu_seqlens,
-            max_seqlen_k=segments.max_seqlen,
-            keys_behind=0,
-            window_size=self._window_size,
-        )
-        outputs = sdpa(queries, [keys], self.kernel).out.reshape(*input_shape, -1)
+        outputs = self_attention(
+            query_states, key_states, value_states, varlen, self._window_size, self._scaling, self.kernel
+        ).reshape(*input_shape, -1)
 
         if self.gate_proj is not None:
             outputs = outputs * torch.sigmoid(self.gate_proj(hidden_states))
