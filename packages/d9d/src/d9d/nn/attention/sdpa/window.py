@@ -27,8 +27,6 @@ class AttentionWindow:
 
         ``AttentionWindow(-3, None)``: The keys at least 3 positions after the query.
 
-    Keys that are not one range, e.g. near and far keys with different kernels, take one key block per range.
-
     Creating an ``AttentionWindow`` raises a ``ValueError`` if the window is empty: ``-right`` exceeds ``left``.
 
     Attributes:
