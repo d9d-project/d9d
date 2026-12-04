@@ -28,7 +28,7 @@ class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
             The output and the log-sum-exp of this block.
 
         Raises:
-            ValueError: If the kernel cannot run the window at this ``keys_behind``.
+            ValueError: If the kernel cannot run the call, e.g. the window at this ``keys_behind`` or the dtype.
         """
         ...
 
@@ -54,6 +54,7 @@ class SdpaBackend(Protocol[TQueryInputs, TCommonInputs]):
             only this call, so the caller sums it over the calls.
 
         Raises:
-            ValueError: If the kernel cannot run the window at this ``keys_behind``, or cannot take ``grad_lse``.
+            ValueError: If the kernel cannot run the call, e.g. the window at this ``keys_behind``, the dtype or
+                ``grad_lse``.
         """
         ...

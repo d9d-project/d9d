@@ -1,53 +1,27 @@
 import torch
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..config import TorchSdpaBackendConfig
 from ..protocol import SdpaBackend
-from .kernel_inputs import (
-    flash2_args_for,
-    kernel_head_dim,
-    lse_from_flash2,
-    lse_to_flash2,
-    pad_head_dim,
-    reject_lse_gradient,
-    unpad_head_dim,
-)
+from .flash2_kernel import Flash2Call, lse_from_flash2, lse_to_flash2, reject_lse_gradient
+from .padding import pad_last_dim, unpad_last_dim
 
 _NAME = "PyTorch"
-# The kernel needs a head dimension that is a multiple of 8.
-_HEAD_DIM_MULTIPLE = 8
 
 
 class TorchSdpa(SdpaBackend[None, None]):
     """Scaled dot-product attention that uses the FlashAttention 2 kernel built into PyTorch.
 
-    The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or
-    ``torch.bfloat16`` inputs. It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of
-    the log-sum-exp.
+    The kernel needs a GPU of compute capability 8.0 or higher and ``torch.float16`` or ``torch.bfloat16`` inputs.
+    It runs a window only if ``-right <= keys_behind <= left`` and takes no gradient of the log-sum-exp.
     """
 
-    def __init__(self, config: TorchSdpaBackendConfig) -> None:
-        """Constructs the ``TorchSdpa`` object.
-
-        Args:
-            config: Backend configuration.
-
-        """
-
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
-        if queries.query.dtype not in {torch.float16, torch.bfloat16}:
-            raise ValueError(
-                f"The PyTorch backend needs torch.float16 or torch.bfloat16 inputs, but the queries are "
-                f"{queries.query.dtype}. Choose the eager backend with sdpa_backend or D9D_BACKEND_AUTO_SDPA."
-            )
-        left, right = flash2_args_for(queries, keys, _NAME)
-        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
-
+        call = Flash2Call.build(queries, keys, _NAME)
         # ruff: ignore[private-member-access] - varlen_attn() takes no merged output in its backward pass
         out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
-            pad_head_dim(queries.query, head_dim),
-            pad_head_dim(keys.key, head_dim),
-            pad_head_dim(keys.value, head_dim),
+            pad_last_dim(queries.query, call.head_dim),
+            pad_last_dim(keys.key, call.head_dim),
+            pad_last_dim(keys.value, call.head_dim),
             queries.cu_seqlens_q,
             keys.cu_seqlens_k,
             queries.max_seqlen_q,
@@ -56,10 +30,10 @@ class TorchSdpa(SdpaBackend[None, None]):
             is_causal=False,
             return_debug_mask=False,
             scale=queries.scale,
-            window_size_left=left,
-            window_size_right=right,
+            window_size_left=call.left,
+            window_size_right=call.right,
         )
-        return SdpaOutput(out=unpad_head_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
+        return SdpaOutput(out=unpad_last_dim(out, keys.value.shape[-1]), lse=lse_from_flash2(lse))
 
     def backward(
         self,
@@ -70,20 +44,17 @@ class TorchSdpa(SdpaBackend[None, None]):
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
         reject_lse_gradient(grad_lse, _NAME)
-        left, right = flash2_args_for(queries, keys, _NAME)
-        head_dim = kernel_head_dim(queries, keys, _HEAD_DIM_MULTIPLE)
-
+        call = Flash2Call.build(queries, keys, _NAME)
         dtype = queries.query.dtype
         # Without dropout the kernel reads no random state, so the state is zeros, as in varlen_attn().
         rng_state = torch.zeros(2, dtype=torch.uint64, device=queries.query.device)
-        unused = torch.empty(0, device=queries.query.device)
         # ruff: ignore[private-member-access] - varlen_attn() takes no merged output in its backward pass
         grad_query, grad_key, grad_value = torch.ops.aten._flash_attention_backward(
-            pad_head_dim(grad_out.to(dtype), head_dim),
-            pad_head_dim(queries.query, head_dim),
-            pad_head_dim(keys.key, head_dim),
-            pad_head_dim(keys.value, head_dim),
-            pad_head_dim(merged.out.to(dtype), head_dim),
+            pad_last_dim(grad_out.to(dtype), call.head_dim),
+            pad_last_dim(queries.query, call.head_dim),
+            pad_last_dim(keys.key, call.head_dim),
+            pad_last_dim(keys.value, call.head_dim),
+            pad_last_dim(merged.out.to(dtype), call.head_dim),
             lse_to_flash2(merged.lse),
             queries.cu_seqlens_q,
             keys.cu_seqlens_k,
@@ -92,10 +63,10 @@ class TorchSdpa(SdpaBackend[None, None]):
             dropout_p=0.0,
             is_causal=False,
             rng_state=rng_state,
-            unused=unused,
+            unused=torch.empty(0, device=queries.query.device),
             scale=queries.scale,
-            window_size_left=left,
-            window_size_right=right,
+            window_size_left=call.left,
+            window_size_right=call.right,
         )
         return SdpaGradients(
             query=grad_query[..., : queries.query.shape[-1]],

@@ -4,7 +4,6 @@ from typing import Any
 import torch
 
 from ...types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
-from ..config import EagerSdpaBackendConfig
 from ..protocol import SdpaBackend
 
 
@@ -53,7 +52,7 @@ class _Padding:
 
 @dataclasses.dataclass
 class _Scores:
-    """The scaled scores of the padded queries over the padded keys.
+    """The scaled scores of the padded queries over the padded keys of one block.
 
     Attributes:
         scores: The scores, ``-inf`` where a query does not see a key. Shape:
@@ -74,40 +73,28 @@ class _Scores:
     q_padding: _Padding
     k_padding: _Padding
 
+    @classmethod
+    def build(cls, queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> "_Scores":
+        groups = queries.query.shape[1] // keys.key.shape[1]
+        q_padding = _Padding.build(queries.cu_seqlens_q, queries.max_seqlen_q, queries.query.shape[0])
+        k_padding = _Padding.build(keys.cu_seqlens_k, keys.max_seqlen_k, keys.key.shape[0])
+        query = q_padding.pad(queries.query)
+        key = k_padding.pad(keys.key).repeat_interleave(groups, dim=2)
+        value = k_padding.pad(keys.value).repeat_interleave(groups, dim=2)
 
-def _scores(queries: SdpaQueries[Any, Any], keys: SdpaKeyBlock) -> _Scores:
-    num_heads = queries.query.shape[1]
-    groups = num_heads // keys.key.shape[1]
+        # The distance from a query to a key. The last key of a segment is at 0, its last query at keys_behind.
+        distance = (q_padding.position + keys.keys_behind)[:, :, None] - k_padding.position[:, None, :]
+        visible = q_padding.valid[:, :, None] & k_padding.valid[:, None, :] & keys.window.sees(distance)
+        visible = visible[:, None]
 
-    q_padding = _Padding.build(queries.cu_seqlens_q, queries.max_seqlen_q, queries.query.shape[0])
-    k_padding = _Padding.build(keys.cu_seqlens_k, keys.max_seqlen_k, keys.key.shape[0])
-    query = q_padding.pad(queries.query)
-    key = k_padding.pad(keys.key).repeat_interleave(groups, dim=2)
-    value = k_padding.pad(keys.value).repeat_interleave(groups, dim=2)
+        scores = torch.einsum("nqhd,nkhd->nhqk", query, key) * queries.scale
+        scores = scores.masked_fill(~visible, float("-inf"))
+        return cls(scores, visible, query, key, value, q_padding, k_padding)
 
-    # The distance from a query to a key. The last key of a segment is at 0, its last query at keys_behind.
-    distance = (q_padding.position + keys.keys_behind)[:, :, None] - k_padding.position[:, None, :]
-    visible = q_padding.valid[:, :, None] & k_padding.valid[:, None, :]
-    visible = (visible & keys.window.sees(distance))[:, None]
-
-    scores = torch.einsum("nqhd,nkhd->nhqk", query, key) * queries.scale
-    scores = scores.masked_fill(~visible, float("-inf"))
-    return _Scores(
-        scores=scores,
-        visible=visible,
-        query=query,
-        key=key,
-        value=value,
-        q_padding=q_padding,
-        k_padding=k_padding,
-    )
-
-
-def _probabilities(scores: _Scores, lse: torch.Tensor) -> torch.Tensor:
-    # A query that sees nothing has lse = -inf and zero probabilities, not exp(-inf + inf) = NaN.
-    safe_lse = lse.masked_fill(lse == float("-inf"), 0.0)
-    probs = torch.exp(scores.scores - safe_lse[..., None])
-    return probs.masked_fill(~scores.visible, 0.0)
+    def probabilities(self, lse: torch.Tensor) -> torch.Tensor:
+        # A query that sees nothing has lse = -inf and zero probabilities, not exp(-inf + inf) = NaN.
+        safe_lse = lse.masked_fill(lse == float("-inf"), 0.0)
+        return torch.exp(self.scores - safe_lse[..., None]).masked_fill(~self.visible, 0.0)
 
 
 def _reduce_heads(tensor: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
@@ -123,19 +110,11 @@ class EagerSdpa(SdpaBackend[None, None]):
     reference for the other backends, not a fast path.
     """
 
-    def __init__(self, config: EagerSdpaBackendConfig) -> None:
-        """Constructs the ``EagerSdpa`` object.
-
-        Args:
-            config: Backend configuration.
-        """
-
     def forward(self, queries: SdpaQueries[None, None], keys: SdpaKeyBlock) -> SdpaOutput:
-        scores = _scores(queries, keys)
+        scores = _Scores.build(queries, keys)
         # (num_segments, num_heads, max_seqlen_q)
         lse = torch.logsumexp(scores.scores, dim=-1)
-        out = torch.einsum("nhqk,nkhd->nqhd", _probabilities(scores, lse), scores.value)
-
+        out = torch.einsum("nhqk,nkhd->nqhd", scores.probabilities(lse), scores.value)
         return SdpaOutput(
             out=scores.q_padding.unpad(out).to(keys.value.dtype),
             lse=scores.q_padding.unpad(lse.transpose(1, 2)).T.contiguous(),
@@ -149,11 +128,10 @@ class EagerSdpa(SdpaBackend[None, None]):
         grad_out: torch.Tensor,
         grad_lse: torch.Tensor | None,
     ) -> SdpaGradients[None, None]:
-        scores = _scores(queries, keys)
+        scores = _Scores.build(queries, keys)
         q_padding = scores.q_padding
         # (num_heads, total_q) -> (num_segments, num_heads, max_seqlen_q)
-        lse = q_padding.pad(merged.lse.T).transpose(1, 2)
-        probs = _probabilities(scores, lse)
+        probs = scores.probabilities(q_padding.pad(merged.lse.T).transpose(1, 2))
 
         grad_out_padded = q_padding.pad(grad_out)
         # The gradient of the merged softmax over the scores of this block: dS = P * (dP - D), with
@@ -168,7 +146,6 @@ class EagerSdpa(SdpaBackend[None, None]):
         grad_query = torch.einsum("nhqk,nkhd->nqhd", grad_scores, scores.key)
         grad_key = _reduce_heads(torch.einsum("nhqk,nqhd->nkhd", grad_scores, scores.query), num_kv_heads)
         grad_value = _reduce_heads(torch.einsum("nhqk,nqhd->nkhd", probs, grad_out_padded), num_kv_heads)
-
         return SdpaGradients(
             query=q_padding.unpad(grad_query).to(queries.query.dtype),
             key=scores.k_padding.unpad(grad_key).to(keys.key.dtype),

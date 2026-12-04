@@ -65,18 +65,18 @@ def build_sdpa_backend(backend_config: AnySdpaBackendConfig | None) -> SdpaBacke
         case FlashAttention4SdpaBackendConfig():
             from .impl.flash4 import FlashAttention4Sdpa  # ruff: ignore[import-outside-top-level]
 
-            return FlashAttention4Sdpa(resolved)
+            return FlashAttention4Sdpa()
         case FlashAttention2SdpaBackendConfig():
             from .impl.flash2 import FlashAttention2Sdpa  # ruff: ignore[import-outside-top-level]
 
-            return FlashAttention2Sdpa(resolved)
+            return FlashAttention2Sdpa()
         case TorchSdpaBackendConfig():
             from .impl.torch_sdpa import TorchSdpa  # ruff: ignore[import-outside-top-level]
 
-            return TorchSdpa(resolved)
+            return TorchSdpa()
         case EagerSdpaBackendConfig():
             from .impl.eager import EagerSdpa  # ruff: ignore[import-outside-top-level]
 
-            return EagerSdpa(resolved)
+            return EagerSdpa()
         case _:
             raise ValueError(f"Unknown SDPA backend config ({resolved}).")
