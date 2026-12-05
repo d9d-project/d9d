@@ -50,9 +50,6 @@ tracker-mlflow = [
 visualization = [
     "plotly>=6.0.0",  # For visualizing LR schedulers
 ]
-cce = [
-    "cut-cross-entropy>=25.9.3",  # For efficient CE, https://github.com/apple/ml-cross-entropy
-]
 linear-attention = [
     "fla-core>=0.4.2",  # For efficient linear attention, https://github.com/fla-org/flash-linear-attention
 ]

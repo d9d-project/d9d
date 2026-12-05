@@ -4,7 +4,7 @@ from typing import cast
 import torch
 from torch import nn
 
-from d9d.kernel.cce import linear_cross_entropy
+from d9d.kernel.linear_cross_entropy import linear_cross_entropy
 
 from .base import TaskHead
 from .io import SequenceCausalLMHeadShared, SequenceCausalLMOutput
@@ -17,11 +17,17 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
     """Language modeling head with a split vocabulary that computes per-token cross-entropy loss.
 
     Each vocabulary split (e.g. regular and special tokens) has its own linear layer. The forward pass
-    concatenates their weights in ``split_order`` and computes the loss with the fused Cut Cross-Entropy
-    kernel, so full logits are not materialized. Requires the ``d9d[cce]`` extra.
+    concatenates their weights in ``split_order`` and computes the loss with ``linear_cross_entropy()``, so the
+    full logits are not materialized.
     """
 
-    def __init__(self, split_vocab_size: Mapping[str, int], split_order: Sequence[str], hidden_size: int):
+    def __init__(
+        self,
+        split_vocab_size: Mapping[str, int],
+        split_order: Sequence[str],
+        hidden_size: int,
+        grad_threshold: float = 2**-5,
+    ):
         """Constructs the ``SplitLanguageModellingHead`` object.
 
         Args:
@@ -29,6 +35,8 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
             split_order: Order in which vocabulary splits are concatenated. This defines which global
                 indices belong to each split.
             hidden_size: Hidden size.
+            grad_threshold: Relative threshold below which the backward pass drops the softmax gradients of the
+                logits. See ``linear_cross_entropy()``. With ``0``, the gradients are exact.
         """
         super().__init__()
 
@@ -42,6 +50,7 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
         self.lm_head: Mapping[str, nn.Linear] = cast(Mapping[str, nn.Linear], lm_head)
         self._split_order = split_order
         self._hidden_size = hidden_size
+        self._grad_threshold = grad_threshold
 
     def forward(self, hidden_states: torch.Tensor, shared: SequenceCausalLMHeadShared) -> SequenceCausalLMOutput:
         """Computes the cross-entropy loss for the given hidden states and labels.
@@ -57,7 +66,11 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
         lm_head_weight = torch.cat([self.lm_head[split_name].weight for split_name in self._split_order], dim=0)
 
         losses = linear_cross_entropy(
-            hidden_states, lm_head_weight, shared.labels, ignore_index=LM_IGNORE_INDEX, reduction="none"
+            hidden_states,
+            lm_head_weight,
+            shared.labels,
+            ignore_index=LM_IGNORE_INDEX,
+            grad_threshold=self._grad_threshold,
         )
         return SequenceCausalLMOutput(cross_entropy=losses)
 

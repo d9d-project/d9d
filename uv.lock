@@ -1101,9 +1101,6 @@ backend-sdpa-flash-attention-2 = [
 backend-sdpa-flash-attention-4 = [
     { name = "flash-attn-4" },
 ]
-cce = [
-    { name = "cut-cross-entropy" },
-]
 linear-attention = [
     { name = "fla-core" },
 ]
@@ -1127,7 +1124,6 @@ visualization = [
 [package.metadata]
 requires-dist = [
     { name = "aim", marker = "extra == 'tracker-aim'", specifier = ">=3.0.0,<4.0.0" },
-    { name = "cut-cross-entropy", marker = "extra == 'cce'", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
     { name = "d9d-kernels", editable = "packages/d9d-kernels" },
     { name = "deep-ep", marker = "extra == 'backend-expert-parallel-deepep'", git = "https://github.com/deepseek-ai/DeepEP?rev=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" },
     { name = "fla-core", marker = "extra == 'linear-attention'", specifier = ">=0.4.2" },
@@ -1148,7 +1144,7 @@ requires-dist = [
     { name = "triton", specifier = ">=3.6.0" },
     { name = "wandb", marker = "extra == 'tracker-wandb'", specifier = ">=0.25.0" },
 ]
-provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-2", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
+provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "linear-attention", "backend-sdpa-flash-attention-2", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
 
 [[package]]
 name = "d9d-dev"
@@ -1156,6 +1152,7 @@ version = "0.0.0"
 source = { editable = "packages/d9d-dev" }
 dependencies = [
     { name = "coverage" },
+    { name = "cut-cross-entropy" },
     { name = "d9d" },
     { name = "liger-kernel" },
     { name = "matplotlib" },
@@ -1169,6 +1166,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "coverage", specifier = ">=7.13.1,<8.0.0" },
+    { name = "cut-cross-entropy", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
     { name = "d9d", editable = "packages/d9d" },
     { name = "liger-kernel", specifier = ">=0.7.0,<0.8.0" },
     { name = "matplotlib", specifier = ">=3.10.8,<4.0.0" },

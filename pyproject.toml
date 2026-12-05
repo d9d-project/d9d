@@ -90,7 +90,6 @@ include = [
     "example/**/*.py"
 ]
 exclude = [
-    "packages/d9d/src/d9d/kernel/cce/**.py",
     "packages/d9d/src/d9d/kernel/moe/**.py",
 ]
 line-length = 120
@@ -256,7 +255,6 @@ exclude = [
 
 [[tool.ty.overrides]]
 include = [
-    "packages/d9d/src/d9d/kernel/cce/*",
     "packages/d9d/src/d9d/kernel/moe/*",
     "packages/d9d/src/d9d/nn/moe/communications/deepep.py"
 ]
