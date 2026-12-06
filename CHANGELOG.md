@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.30.0 (2026-12-06)
+
+### Features
+
+- Rename the d9d-kernels package to d9d-kernel ([#183](https://github.com/d9d-project/d9d/pull/183),
+  [`d9e89e9`](https://github.com/d9d-project/d9d/commit/d9e89e9ef13f74a86eb7cd7cc41c70fd297c4346))
+
+
 ## v0.29.0 (2026-12-06)
 
 ### Features
