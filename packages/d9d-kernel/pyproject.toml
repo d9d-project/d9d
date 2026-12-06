@@ -1,5 +1,5 @@
 [project]
-name = "d9d-kernels"
+name = "d9d-kernel"
 version = "0.29.0"
 description = "GPU kernels for training in PyTorch, from the d9d training framework"
 authors = [

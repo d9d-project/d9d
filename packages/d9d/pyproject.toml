@@ -30,7 +30,7 @@ dependencies = [
     "triton>=3.6.0",
     "torch>=2.14.0",
     "d9d-autograd==0.29.0",
-    "d9d-kernels==0.29.0",
+    "d9d-kernel==0.29.0",
     "d9d-pytree==0.29.0",
 ]
 

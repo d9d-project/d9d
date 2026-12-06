@@ -16,13 +16,13 @@ Most conventions are already documented. Always read relevant files (especially 
 
 ## Where things live
 
-- `packages/` - the packages of the uv workspace. The published packages `d9d`, `d9d-pytree`, `d9d-autograd` and `d9d-kernels` are released together under the same version, each with its own `pyproject.toml` and its code in `src/`. The tests and benchmarks of each are a separate workspace package `packages/<name>-dev/`, also with the code in `src/`, installed into the development environment and never published.
+- `packages/` - the packages of the uv workspace. The published packages `d9d`, `d9d-pytree`, `d9d-autograd` and `d9d-kernel` are released together under the same version, each with its own `pyproject.toml` and its code in `src/`. The tests and benchmarks of each are a separate workspace package `packages/<name>-dev/`, also with the code in `src/`, installed into the development environment and never published.
   - `packages/d9d/src/d9d/` - library source. Mirror its layout when adding docs in `docs/`.
   - `packages/d9d-dev/` - the `d9d-dev` package with the tests of d9d (`import d9d_dev`). `-m local` (single process) and `-m distributed` (require `torchrun`).
   - `packages/d9d-pytree/` - the `d9d-pytree` package (`import d9d_pytree`): PyTree traversal and the `PyTree`/`TensorTree` aliases.
   - `packages/d9d-autograd/` - the `d9d-autograd` package (`import d9d_autograd`): extensions of the autograd engine, `split_backward` (separate backward passes for input and weight gradients, and the gradient context that custom autograd functions check).
-  - `packages/d9d-kernels/` - the `d9d-kernels` package (`import d9d_kernels`) for GPU kernels. It is empty for now: the kernels still live in `packages/d9d/src/d9d/kernel/`.
-  - `packages/d9d-kernels-dev/` - the `d9d-kernels-dev` package with the tests and benchmarks of the kernels (`import d9d_kernels_dev`).
+  - `packages/d9d-kernel/` - the `d9d-kernel` package (`import d9d_kernel`) for GPU kernels. It is empty for now: the kernels still live in `packages/d9d/src/d9d/kernel/`.
+  - `packages/d9d-kernel-dev/` - the `d9d-kernel-dev` package with the tests and benchmarks of the kernels (`import d9d_kernel_dev`).
   - `packages/d9d-pytree-dev/`, `packages/d9d-autograd-dev/` - the tests of `d9d-pytree` and `d9d-autograd`.
   - Only `d9d`, `d9d-dev` and `example/` can import `d9d`. The other packages lie below it (`TID251`).
 - `deps/` - enhancement proposals.
