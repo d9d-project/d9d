@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.28.0 (2026-12-06)
+
+### Features
+
+- Move pytree into the d9d-pytree package ([#181](https://github.com/d9d-project/d9d/pull/181),
+  [`20be2d7`](https://github.com/d9d-project/d9d/commit/20be2d7e346fa9bf0bdfac0a0baf73474b3d02b0))
+
+
 ## v0.27.0 (2026-12-03)
 
 ### Bug Fixes

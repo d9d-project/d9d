@@ -1074,7 +1074,7 @@ wheels = [
 
 [[package]]
 name = "d9d"
-version = "0.27.0"
+version = "0.28.0"
 source = { editable = "packages/d9d" }
 dependencies = [
     { name = "d9d-kernels" },
@@ -1183,7 +1183,7 @@ requires-dist = [
 
 [[package]]
 name = "d9d-kernels"
-version = "0.27.0"
+version = "0.28.0"
 source = { editable = "packages/d9d-kernels" }
 dependencies = [
     { name = "torch" },
@@ -1213,7 +1213,7 @@ requires-dist = [
 
 [[package]]
 name = "d9d-pytree"
-version = "0.27.0"
+version = "0.28.0"
 source = { editable = "packages/d9d-pytree" }
 dependencies = [
     { name = "optree" },
