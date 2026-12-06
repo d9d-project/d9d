@@ -1,9 +1,8 @@
 from collections.abc import Iterator
 from typing import Any
 
+import d9d_pytree as pytree
 import torch
-
-from d9d import pytree
 
 from ..protocol import MicrobatchPackStream
 from ..types import MicrobatchPack
@@ -24,7 +23,7 @@ class PinMemoryMicrobatchPackStream(MicrobatchPackStream):
     """Microbatch pack stream wrapper that copies every tensor of each pack into pinned host memory.
 
     Pinned memory lets the loop copy packs to the device asynchronously. Unlike the ``pin_memory`` option of
-    ``torch.utils.data.DataLoader``, the traversal uses ``d9d.pytree``, so tensors nested in dataclasses are
+    ``torch.utils.data.DataLoader``, the traversal uses ``d9d_pytree``, so tensors nested in dataclasses are
     pinned as well. Pinning runs in the iterating thread.
 
     Its ``total_steps`` and state are those of the wrapped stream.

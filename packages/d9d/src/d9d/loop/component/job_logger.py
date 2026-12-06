@@ -2,15 +2,15 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, cast
 
+import d9d_pytree as pytree
 import torch
+from d9d_pytree import PyTree, ScalarTree
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.profiler import record_function
 
-from d9d import pytree
 from d9d.dist_context import METRIC_DOMAIN, DistributedContext, MetricDim
 from d9d.metric import AsyncMetricCollector
 from d9d.metric.catalogue.container import ComposeMetric
-from d9d.pytree import PyTree, ScalarTree
 from d9d.tracker import (
     BaseTracker,
     NullTrackerConfig,

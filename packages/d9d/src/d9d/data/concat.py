@@ -3,10 +3,9 @@ from collections.abc import Sequence
 from typing import Any, Generic, TypeVar, cast
 
 import torch
+from d9d_pytree import TensorTree, tree_flatten, tree_unflatten
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import Dataset
-
-from d9d.pytree import TensorTree, tree_flatten, tree_unflatten
 
 from .buffer_sorted import DatasetImplementingItemLengthProtocol
 

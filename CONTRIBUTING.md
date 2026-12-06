@@ -116,7 +116,8 @@ conforming code without memorizing rule codes.
 
 #### Boundaries
 *   Every package needs `__init__.py` (`INP`); `/example/` is exempt.
-*   The kernels package `packages/d9d-kernels` must not import `d9d` (`TID251`).
+*   Only `d9d`, its tests `d9d-dev` and the examples import `d9d`. The other packages lie below it and must not
+    (`TID251`).
 *   `__init__.py` files expose the package's public surface via an explicit `__all__` re-export list.
 
 #### Test Code
@@ -134,8 +135,8 @@ We use **[ty](https://github.com/astral-sh/ty)** to ensure type safety.
 
 ### Testing
 
-The tests and benchmarks of each published package are a workspace package of their own: `packages/d9d-dev` and
-`packages/d9d-kernels-dev`. `uv sync` installs them, so IDEs and tools import them like any other package. Add
+The tests and benchmarks of each published package are a workspace package of their own, `packages/<name>-dev`, e.g.
+`packages/d9d-dev` and `packages/d9d-kernels-dev`. `uv sync` installs them, so IDEs and tools import them like any other package. Add
 test-only dependencies to their `pyproject.toml`. A test package mirrors the layout of its package: the tests of
 `d9d/loop/component/` go to `d9d_dev/loop/component/test_<topic>.py`.
 
@@ -322,7 +323,7 @@ Pages follow the [Writing](#writing) rules above, plus these:
 
 The site is built with **Zensical**.
 
-*   **Location:** Page sources live in `docs/`; the code they document lives in `packages/d9d/src/d9d/`.
+*   **Location:** Page sources live in `docs/`; the code they document lives in `packages/*/src/`.
 *   **Building:** Run `make mkdocs` to preview changes locally.
 *   **Registering pages (`zensical.toml`):** The site navigation is **not** auto-generated from the `docs/` directory - it is defined explicitly in the `nav` table of `zensical.toml`. Whenever you add, remove, rename, or move a page under `docs/`, you must update `nav` accordingly. New top-level subsystems should also be added to the appropriate section (and mirrored in `docs/toc.md`).
 

@@ -6,14 +6,8 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-import torch
 import torch.distributed as dist
 from d9d.dist_context import DeviceMeshDomain, DeviceMeshParameters, DistributedContext, init_dist_context
-
-
-@pytest.fixture(autouse=True)
-def fixed_seed():
-    torch.manual_seed(123)
 
 
 @pytest.fixture(scope="session", autouse=True)

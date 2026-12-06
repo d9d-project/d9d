@@ -118,7 +118,7 @@ from d9d.data import (
     num_microbatches_for_global_batch,
     shard_dataset_data_parallel,
 )
-from d9d.pytree import TensorTree
+from d9d_pytree import TensorTree
 from d9d.loop.control import DataProvider, InitializeDataProviderContext
 
 

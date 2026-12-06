@@ -5,11 +5,10 @@ import threading
 from collections.abc import Generator, Iterator
 from typing import Any, Generic, TypeVar
 
+import d9d_pytree as pytree
 import torch
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.profiler import record_function
-
-from d9d import pytree
 
 from ..protocol import MicrobatchPackStream
 from ..types import MicrobatchPack

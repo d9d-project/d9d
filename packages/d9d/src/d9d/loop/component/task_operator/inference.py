@@ -1,13 +1,13 @@
 import typing
 from contextlib import AbstractContextManager
 
+from d9d_pytree import PyTree
 from torch.profiler import record_function
 
 from d9d.data import MicrobatchPack
 from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
 from d9d.pipelining.api import PipelineComputeKind, PipelineStepHandler
 from d9d.pipelining.factory import PipelineScheduleInfo
-from d9d.pytree import PyTree
 from d9d.rng import fork_rng_child
 
 from ...control import InferenceTask, ProcessOutputsContext

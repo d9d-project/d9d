@@ -2,10 +2,9 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Generic, TypeVar
 
+import d9d_pytree as pytree
 import torch
-
-from d9d import pytree
-from d9d.pytree import PyTree
+from d9d_pytree import PyTree
 
 TState = TypeVar("TState", bound=PyTree)
 

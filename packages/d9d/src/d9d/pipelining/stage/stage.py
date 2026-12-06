@@ -1,10 +1,10 @@
 from typing import Generic, cast
 
+import d9d_pytree as pytree
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from d9d import pytree
 from d9d.pipelining.api import (
     ModuleSupportsPipelining,
     PipelineStageInfo,

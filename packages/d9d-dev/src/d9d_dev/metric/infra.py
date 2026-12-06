@@ -4,7 +4,7 @@ from typing import Any
 
 from d9d.dist_context import METRIC_DOMAIN, DeviceMeshParameters, MetricDim
 from d9d.metric import Metric
-from d9d.pytree import TensorTree, tree_map
+from d9d_pytree import TensorTree, tree_map
 from torch.testing import assert_close
 
 

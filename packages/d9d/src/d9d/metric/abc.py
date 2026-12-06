@@ -2,10 +2,9 @@ import abc
 from typing import Any, Generic, TypeVar
 
 import torch
+from d9d_pytree import TensorTree
 from torch.distributed import ProcessGroup
 from torch.distributed.checkpoint.stateful import Stateful
-
-from d9d.pytree import TensorTree
 
 TComputeResult = TypeVar("TComputeResult", bound=TensorTree)
 

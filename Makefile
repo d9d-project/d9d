@@ -1,4 +1,5 @@
-MODULE ?= packages/d9d-dev/src/d9d_dev packages/d9d-kernels-dev/src/d9d_kernels_dev
+# The tests of every package: packages/*-dev/src/*_dev.
+MODULE ?= $(wildcard packages/*-dev/src/*_dev)
 
 .PHONY: test test-local test-distributed
 

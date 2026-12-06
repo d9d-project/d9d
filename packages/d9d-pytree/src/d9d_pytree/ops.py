@@ -3,9 +3,8 @@ from typing import Any, TypeVar, cast
 
 import optree
 
-from d9d.pytree.types import PyTree
-
 from .flatten import IsLeaf, PyTreeFlattener
+from .types import PyTree
 
 TLeaf = TypeVar("TLeaf")
 TMapped = TypeVar("TMapped")

@@ -2,10 +2,10 @@ import dataclasses
 from collections.abc import Iterator
 from typing import Generic, cast
 
+import d9d_pytree as pytree
 import torch
 from torch import nn
 
-from d9d import pytree
 from d9d.autograd.split_backward import (
     PendingWeightBackward,
     stage_backward_full,

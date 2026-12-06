@@ -171,7 +171,7 @@ inventories = [
     "https://docs.pydantic.dev/latest/objects.inv",
     "https://docs.pytorch.org/docs/stable/objects.inv",
 ]
-paths = ["packages/d9d/src", "packages/d9d-kernels/src"]
+paths = ["packages/d9d/src", "packages/d9d-kernels/src", "packages/d9d-pytree/src"]
 
 [project.plugins.mkdocstrings.handlers.python.options]
 docstring_style = "google"

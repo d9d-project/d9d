@@ -4,9 +4,8 @@ from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import Protocol
 
+import d9d_pytree as pytree
 import torch
-
-from d9d import pytree
 
 from .base import BaseTrackerRun, TrackerPoint
 from .value import TrackerValue

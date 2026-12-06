@@ -1,9 +1,8 @@
+import d9d_pytree as pytree
 import torch
+from d9d_pytree import PyTree
 from torch.distributed import ProcessGroup
 from torch.profiler import record_function
-
-from d9d import pytree
-from d9d.pytree import PyTree
 
 from .abc import Metric
 

@@ -25,6 +25,7 @@ members = ["packages/*"]
 [tool.uv.sources]
 d9d = { workspace = true }
 d9d-kernels = { workspace = true }
+d9d-pytree = { workspace = true }
 # DeepEP is not published on PyPI: build it from a pinned commit against the exact torch/NVSHMEM from the lock
 deep-ep = { git = "https://github.com/deepseek-ai/DeepEP", rev = "9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" }
 # PyPI only has cut-cross-entropy 25.1.1; this commit is the 25.9.3 version bump
@@ -87,7 +88,8 @@ src = ["packages/d9d/src/d9d"]
 target-version = "py311"
 include = [
     "packages/**/*.py",
-    "example/**/*.py"
+    "example/**/*.py",
+    "conftest.py",
 ]
 exclude = [
     "packages/d9d/src/d9d/kernel/cce/**.py",
@@ -216,11 +218,14 @@ ignore = [
 suppress-none-returning = true
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"d9d".msg = "d9d_kernels must not depend on d9d."
+"d9d".msg = "Only d9d and its tests import d9d. The packages below it must not depend on it."
+"d9d_dev".msg = "Only the tests of d9d import d9d_dev. The packages below it must not depend on it."
 
 [tool.ruff.lint.per-file-ignores]
-# The ban on d9d imports holds only for the kernels package.
-"!packages/d9d-kernels/**" = ["TID251"]
+# d9d and its tests can import d9d. Every other package lies below d9d.
+"packages/d9d/**" = ["TID251"]
+"packages/d9d-dev/**" = ["TID251"]
+"example/**" = ["TID251"]
 "packages/d9d/src/d9d/kernel/*.py" = [
     "N803"  # for uppercase kernel arg names
 ]
@@ -271,15 +276,24 @@ rules = { invalid-argument-type = "ignore" }
 [tool.semantic_release]
 allow_zero_version = true
 major_on_zero = true
-version_toml = ["packages/d9d/pyproject.toml:project.version", "packages/d9d-kernels/pyproject.toml:project.version"]
-# d9d pins d9d-kernels to its own version, so both packages are released together.
+version_toml = [
+    "packages/d9d/pyproject.toml:project.version",
+    "packages/d9d-kernels/pyproject.toml:project.version",
+    "packages/d9d-pytree/pyproject.toml:project.version",
+]
+# The published packages pin each other to their own version, so all of them are released together. The build reads
+# the packages from version_toml.
 build_command = '''
-sed -i -E "s/^( *)\"d9d-kernels==[^\"]+\"/\\1\"d9d-kernels==$NEW_VERSION\"/" packages/d9d/pyproject.toml
+packages=$(grep -oE '"packages/[a-z0-9-]+/pyproject.toml:project.version"' pyproject.toml | cut -d/ -f2)
+for package in $packages; do
+    sed -i -E "s/^( *)\"(d9d-[a-z-]+)==[^\"]+\"/\\1\"\\2==$NEW_VERSION\"/" packages/$package/pyproject.toml
+done
 pip install uv
-uv lock --upgrade-package d9d --upgrade-package d9d-kernels
-git add packages/d9d/pyproject.toml uv.lock
-uv build --package d9d
-uv build --package d9d-kernels
+uv lock $(for package in $packages; do printf -- "--upgrade-package %s " "$package"; done)
+git add packages/*/pyproject.toml uv.lock
+for package in $packages; do
+    uv build --package $package
+done
 '''
 commit_parser = "conventional"
 
