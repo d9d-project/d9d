@@ -1,12 +1,12 @@
 [project]
-name = "d9d-kernels-dev"
+name = "d9d-kernel-dev"
 version = "0.0.0"
-description = "Tests and benchmarks of d9d-kernels. Installed into the development environment, never published."
+description = "Tests and benchmarks of d9d-kernel. Installed into the development environment, never published."
 requires-python = ">=3.11,<3.15"
 # PyPI rejects packages with this classifier, so the tests cannot be uploaded by mistake.
 classifiers = ["Private :: Do Not Upload"]
 dependencies = [
-    "d9d-kernels",
+    "d9d-kernel",
     "pytest>=9.0.2,<10.0.0",
 ]
 

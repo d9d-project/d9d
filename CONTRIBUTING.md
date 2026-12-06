@@ -136,7 +136,7 @@ We use **[ty](https://github.com/astral-sh/ty)** to ensure type safety.
 ### Testing
 
 The tests and benchmarks of each published package are a workspace package of their own, `packages/<name>-dev`, e.g.
-`packages/d9d-dev` and `packages/d9d-kernels-dev`. `uv sync` installs them, so IDEs and tools import them like any other package. Add
+`packages/d9d-dev` and `packages/d9d-kernel-dev`. `uv sync` installs them, so IDEs and tools import them like any other package. Add
 test-only dependencies to their `pyproject.toml`. A test package mirrors the layout of its package: the tests of
 `d9d/loop/component/` go to `d9d_dev/loop/component/test_<topic>.py`.
 

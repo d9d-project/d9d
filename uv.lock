@@ -22,8 +22,8 @@ members = [
     "d9d-autograd",
     "d9d-autograd-dev",
     "d9d-dev",
-    "d9d-kernels",
-    "d9d-kernels-dev",
+    "d9d-kernel",
+    "d9d-kernel-dev",
     "d9d-pytree",
     "d9d-pytree-dev",
 ]
@@ -1080,7 +1080,7 @@ version = "0.29.0"
 source = { editable = "packages/d9d" }
 dependencies = [
     { name = "d9d-autograd" },
-    { name = "d9d-kernels" },
+    { name = "d9d-kernel" },
     { name = "d9d-pytree" },
     { name = "pydantic" },
     { name = "safetensors" },
@@ -1134,7 +1134,7 @@ requires-dist = [
     { name = "aim", marker = "extra == 'tracker-aim'", specifier = ">=3.0.0,<4.0.0" },
     { name = "cut-cross-entropy", marker = "extra == 'cce'", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
     { name = "d9d-autograd", editable = "packages/d9d-autograd" },
-    { name = "d9d-kernels", editable = "packages/d9d-kernels" },
+    { name = "d9d-kernel", editable = "packages/d9d-kernel" },
     { name = "d9d-pytree", editable = "packages/d9d-pytree" },
     { name = "deep-ep", marker = "extra == 'backend-expert-parallel-deepep'", git = "https://github.com/deepseek-ai/DeepEP?rev=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" },
     { name = "fla-core", marker = "extra == 'linear-attention'", specifier = ">=0.4.2" },
@@ -1214,9 +1214,9 @@ requires-dist = [
 ]
 
 [[package]]
-name = "d9d-kernels"
+name = "d9d-kernel"
 version = "0.29.0"
-source = { editable = "packages/d9d-kernels" }
+source = { editable = "packages/d9d-kernel" }
 dependencies = [
     { name = "torch" },
     { name = "triton" },
@@ -1229,17 +1229,17 @@ requires-dist = [
 ]
 
 [[package]]
-name = "d9d-kernels-dev"
+name = "d9d-kernel-dev"
 version = "0.0.0"
-source = { editable = "packages/d9d-kernels-dev" }
+source = { editable = "packages/d9d-kernel-dev" }
 dependencies = [
-    { name = "d9d-kernels" },
+    { name = "d9d-kernel" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "d9d-kernels", editable = "packages/d9d-kernels" },
+    { name = "d9d-kernel", editable = "packages/d9d-kernel" },
     { name = "pytest", specifier = ">=9.0.2,<10.0.0" },
 ]
 
