@@ -24,6 +24,8 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 d9d = { workspace = true }
+d9d-autograd = { workspace = true }
+d9d-autograd-dev = { workspace = true }
 d9d-kernels = { workspace = true }
 d9d-pytree = { workspace = true }
 # DeepEP is not published on PyPI: build it from a pinned commit against the exact torch/NVSHMEM from the lock
@@ -278,6 +280,7 @@ allow_zero_version = true
 major_on_zero = true
 version_toml = [
     "packages/d9d/pyproject.toml:project.version",
+    "packages/d9d-autograd/pyproject.toml:project.version",
     "packages/d9d-kernels/pyproject.toml:project.version",
     "packages/d9d-pytree/pyproject.toml:project.version",
 ]

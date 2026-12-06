@@ -14,17 +14,17 @@ from d9d.pipelining.factory import (
 )
 from d9d.pipelining.runtime import OfflinePipelineExecutor
 from d9d.pipelining.stage import PipelineStage
-
-from d9d_dev.pipelining.definitions import (
-    PipelineModel,
-    _Shared,
-    _Transfer,
-    build_pp_inputs,
-    build_pp_model,
-    check_pp_hooks_ran,
+from d9d_autograd_dev.split_backward.definitions import (
+    Shared,
+    Transfer,
+    build_inputs,
+    build_model,
+    check_grad_hooks_ran,
     extract_grad,
-    register_pp_hooks,
+    register_grad_hooks,
 )
+
+from d9d_dev.pipelining.definitions import PipelineModel
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
 
@@ -39,7 +39,7 @@ def _assert_no_live_buffers(stage_object: PipelineStage):
 def _do_standard_backward(stages: list[PipelineModel], x: torch.Tensor, y: torch.Tensor):
     x_in = x
     for stage in stages:
-        x_in = stage(_Transfer(x=x_in), _Shared(y=y)).x
+        x_in = stage(Transfer(x=x_in), Shared(y=y)).x
     loss = x_in.sum()
     loss.backward()
     snapshot = [
@@ -85,21 +85,21 @@ def test_e2e(
     n_stages = stages_per_rank * pp_mesh.size()
     if n_microbatches < n_stages and isinstance(schedule_config, PipelineScheduleDualPipeVConfig):
         pytest.skip("DualPipeV too small microbatch")
-    x, y = build_pp_inputs(x_with_grad=False)
-    full_stage_modules = [build_pp_model() for _ in range(n_stages)]
+    x, y = build_inputs(x_with_grad=False)
+    full_stage_modules = [build_model(PipelineModel) for _ in range(n_stages)]
     if freeze_w1:
         for module in full_stage_modules:
             module.w1.requires_grad = False
     snapshot = _do_standard_backward(full_stage_modules, x, y)
 
-    hooks = [register_pp_hooks(x) for x in full_stage_modules]
+    hooks = [register_grad_hooks(x) for x in full_stage_modules]
 
     def _model_provider(stage_info: PipelineStageInfo):
         return full_stage_modules[stage_info.current_stage]
 
     loss_seen_microbatches = []
 
-    def _loss_fn(microbatch: _Transfer, microbatch_idx: int):
+    def _loss_fn(microbatch: Transfer, microbatch_idx: int):
         loss_seen_microbatches.append(microbatch_idx)
         return microbatch.x.sum()
 
@@ -112,8 +112,8 @@ def test_e2e(
 
     not_this_rank_stages = [i for i in range(len(full_stage_modules)) if i not in this_rank_stages]
 
-    inputs_microbatches = tuple(_Transfer(x=x_mb) for x_mb in torch.tensor_split(x, n_microbatches, dim=0))
-    shared_microbatches = tuple(_Shared(y=y_mb) for y_mb in torch.tensor_split(y, n_microbatches, dim=0))
+    inputs_microbatches = tuple(Transfer(x=x_mb) for x_mb in torch.tensor_split(x, n_microbatches, dim=0))
+    shared_microbatches = tuple(Shared(y=y_mb) for y_mb in torch.tensor_split(y, n_microbatches, dim=0))
 
     schedule_info.schedule.step(
         inputs_microbatches=inputs_microbatches,
@@ -141,7 +141,7 @@ def test_e2e(
         assert len(stage_object._forward_comp._cache) == 0
         _assert_no_live_buffers(stage_object)
 
-        check_pp_hooks_ran(this_hooks, n_microbatches, override_w1=0 if freeze_w1 else None)
+        check_grad_hooks_ran(this_hooks, n_microbatches, override_w1=0 if freeze_w1 else None)
 
     for not_this_stage_i in not_this_rank_stages:
         not_this_stage = full_stage_modules[not_this_stage_i]
@@ -149,14 +149,14 @@ def test_e2e(
         assert not_this_stage.w1.grad is None
         assert not_this_stage.w2.grad is None
         assert not_this_stage.w3.grad is None
-        check_pp_hooks_ran(not_this_hooks, 0)
+        check_grad_hooks_ran(not_this_hooks, 0)
 
 
 @pytest.mark.local
 @pytest.mark.parametrize("freeze_w1", [True, False])
 def test_e2e_local(freeze_w1: bool):
-    x, y = build_pp_inputs(x_with_grad=False)
-    model = build_pp_model()
+    x, y = build_inputs(x_with_grad=False)
+    model = build_model(PipelineModel)
 
     if freeze_w1:
         model.w1.requires_grad = False
@@ -168,7 +168,7 @@ def test_e2e_local(freeze_w1: bool):
         assert stage_info.current_stage == 0
         return model
 
-    def _loss_fn(result: _Transfer, microbatch_idx: int):
+    def _loss_fn(result: Transfer, microbatch_idx: int):
         assert microbatch_idx == 0
         return result.x.sum()
 
@@ -186,8 +186,8 @@ def test_e2e_local(freeze_w1: bool):
     assert schedule_info.has_last_stage
 
     schedule_info.schedule.step(
-        inputs_microbatches=(_Transfer(x=x),),
-        shared_microbatches=(_Shared(y=y),),
+        inputs_microbatches=(Transfer(x=x),),
+        shared_microbatches=(Shared(y=y),),
         handler=FunctionStepHandler(_loss_fn),
     )
 

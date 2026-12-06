@@ -1,6 +1,5 @@
 import pytest
 import torch
-from d9d.autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 from d9d.nn.moe.grouped_mm import (
     AnyGroupedMmBackendConfig,
     EagerGroupedMmBackendConfig,
@@ -11,6 +10,7 @@ from d9d.nn.moe.grouped_mm import (
     TorchGroupedMmBackendConfig,
     build_grouped_mm_backend,
 )
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 
 _NUM_GROUPS = 8
 _IN_FEATURES = 128

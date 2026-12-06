@@ -19,6 +19,8 @@ resolution-markers = [
 [manifest]
 members = [
     "d9d",
+    "d9d-autograd",
+    "d9d-autograd-dev",
     "d9d-dev",
     "d9d-kernels",
     "d9d-kernels-dev",
@@ -1077,6 +1079,7 @@ name = "d9d"
 version = "0.28.0"
 source = { editable = "packages/d9d" }
 dependencies = [
+    { name = "d9d-autograd" },
     { name = "d9d-kernels" },
     { name = "d9d-pytree" },
     { name = "pydantic" },
@@ -1130,6 +1133,7 @@ visualization = [
 requires-dist = [
     { name = "aim", marker = "extra == 'tracker-aim'", specifier = ">=3.0.0,<4.0.0" },
     { name = "cut-cross-entropy", marker = "extra == 'cce'", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
+    { name = "d9d-autograd", editable = "packages/d9d-autograd" },
     { name = "d9d-kernels", editable = "packages/d9d-kernels" },
     { name = "d9d-pytree", editable = "packages/d9d-pytree" },
     { name = "deep-ep", marker = "extra == 'backend-expert-parallel-deepep'", git = "https://github.com/deepseek-ai/DeepEP?rev=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" },
@@ -1153,12 +1157,39 @@ requires-dist = [
 provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-2", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
 
 [[package]]
+name = "d9d-autograd"
+version = "0.28.0"
+source = { editable = "packages/d9d-autograd" }
+dependencies = [
+    { name = "torch" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "torch", specifier = ">=2.14.0" }]
+
+[[package]]
+name = "d9d-autograd-dev"
+version = "0.0.0"
+source = { editable = "packages/d9d-autograd-dev" }
+dependencies = [
+    { name = "d9d-autograd" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "d9d-autograd", editable = "packages/d9d-autograd" },
+    { name = "pytest", specifier = ">=9.0.2,<10.0.0" },
+]
+
+[[package]]
 name = "d9d-dev"
 version = "0.0.0"
 source = { editable = "packages/d9d-dev" }
 dependencies = [
     { name = "coverage" },
     { name = "d9d" },
+    { name = "d9d-autograd-dev" },
     { name = "liger-kernel" },
     { name = "matplotlib" },
     { name = "pandas" },
@@ -1172,6 +1203,7 @@ dependencies = [
 requires-dist = [
     { name = "coverage", specifier = ">=7.13.1,<8.0.0" },
     { name = "d9d", editable = "packages/d9d" },
+    { name = "d9d-autograd-dev", editable = "packages/d9d-autograd-dev" },
     { name = "liger-kernel", specifier = ">=0.7.0,<0.8.0" },
     { name = "matplotlib", specifier = ">=3.10.8,<4.0.0" },
     { name = "pandas", specifier = ">=3.0.0,<4.0.0" },

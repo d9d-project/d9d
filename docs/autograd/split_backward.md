@@ -2,7 +2,7 @@
 
 ## About
 
-The `d9d.autograd.split_backward` package splits a backward pass into two phases: the gradients of the inputs and the gradients of the weights. Split-backward pipeline schedules, such as Zero Bubble, run the two phases at different times. The package has two parts. The split backward functions run the phases. The global grad context tells custom autograd functions which gradients the current phase needs.
+The `d9d_autograd.split_backward` package of `d9d-autograd` splits a backward pass into two phases: the gradients of the inputs and the gradients of the weights. Split-backward pipeline schedules, such as Zero Bubble, run the two phases at different times. The package has two parts. The split backward functions run the phases. The global grad context tells custom autograd functions which gradients the current phase needs. `d9d-autograd` depends only on PyTorch, so you can install it without d9d.
 
 ## The Two Phases
 
@@ -45,7 +45,7 @@ When you write a custom operation, assign a `GradDirection` to each input. Call 
 
 ```python
 import torch
-from d9d.autograd.split_backward import GradDirection, needs_input_grad
+from d9d_autograd.split_backward import GradDirection, needs_input_grad
 
 
 class MyCustomOp(torch.autograd.Function):
@@ -75,7 +75,7 @@ The d9d pipelining schedules run the split backward pass for you. If you use the
 To split the backward pass in your own schedule, call the two phases. They set the global grad context themselves:
 
 ```python
-from d9d.autograd.split_backward import stage_backward_input, stage_backward_weight
+from d9d_autograd.split_backward import stage_backward_input, stage_backward_weight
 
 # Phase 1: the input gradients. Send them to the previous stage, and keep `pending` until phase 2.
 input_grads, pending = stage_backward_input(outputs, output_grads, inputs, weights=model.parameters())
@@ -88,7 +88,7 @@ If you run the backward pass without these functions, set the context yourself:
 
 ```python
 import torch
-from d9d.autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 
 with GLOBAL_GRAD_CONTEXT.with_directions(GradDirection.inputs):
     torch.autograd.backward(outputs, grad_tensors=output_grads, inputs=stage_inputs, retain_graph=True)
@@ -96,4 +96,4 @@ with GLOBAL_GRAD_CONTEXT.with_directions(GradDirection.inputs):
 
 ## API Reference
 
-::: d9d.autograd.split_backward
+::: d9d_autograd.split_backward

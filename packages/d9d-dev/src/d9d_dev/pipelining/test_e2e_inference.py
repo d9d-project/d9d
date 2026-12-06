@@ -10,14 +10,9 @@ from d9d.pipelining.factory import (
     build_schedule,
 )
 from d9d.pipelining.runtime import OfflinePipelineExecutor
+from d9d_autograd_dev.split_backward.definitions import Shared, Transfer, build_inputs, build_model
 
-from d9d_dev.pipelining.definitions import (
-    PipelineModel,
-    _Shared,
-    _Transfer,
-    build_pp_inputs,
-    build_pp_model,
-)
+from d9d_dev.pipelining.definitions import PipelineModel
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
 
@@ -25,7 +20,7 @@ def _do_standard_forward(stages: list[PipelineModel], x: torch.Tensor, y: torch.
     with torch.no_grad():
         x_in = x
         for stage in stages:
-            x_in = stage(_Transfer(x=x_in), _Shared(y=y)).x
+            x_in = stage(Transfer(x=x_in), Shared(y=y)).x
     return x_in
 
 
@@ -53,7 +48,7 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
     microbatch_xs = [torch.randn(size, 8, device="cuda") for size in microbatch_sizes]
     microbatch_ys = [torch.randn(size, 8, device="cuda") for size in microbatch_sizes]
 
-    full_stage_modules = [build_pp_model().eval() for _ in range(n_stages)]
+    full_stage_modules = [build_model(PipelineModel).eval() for _ in range(n_stages)]
     for m in full_stage_modules:
         m.requires_grad_(False)
 
@@ -70,7 +65,7 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
     collected_results: dict[int, torch.Tensor] = {}
     output_refs: list[weakref.ref[torch.Tensor]] = []
 
-    def _result_fn(microbatch_outputs: _Transfer, microbatch_idx: int):
+    def _result_fn(microbatch_outputs: Transfer, microbatch_idx: int):
         collected_results[microbatch_idx] = microbatch_outputs.x.detach().clone()
         output_refs.append(weakref.ref(microbatch_outputs.x))
 
@@ -84,8 +79,8 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
     for pack_size in (len(microbatch_sizes), 1):
         collected_results.clear()
         schedule_info.schedule.step(
-            inputs_microbatches=tuple(_Transfer(x=x) for x in microbatch_xs[:pack_size]),
-            shared_microbatches=tuple(_Shared(y=y) for y in microbatch_ys[:pack_size]),
+            inputs_microbatches=tuple(Transfer(x=x) for x in microbatch_xs[:pack_size]),
+            shared_microbatches=tuple(Shared(y=y) for y in microbatch_ys[:pack_size]),
             handler=FunctionStepHandler(_result_fn),
         )
 
@@ -104,8 +99,8 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
 
 @pytest.mark.local
 def test_inference_e2e_local():
-    x, y = build_pp_inputs(x_with_grad=False)
-    model = build_pp_model().eval()
+    x, y = build_inputs(x_with_grad=False)
+    model = build_model(PipelineModel).eval()
     model.requires_grad_(False)
 
     ref_output = _do_standard_forward([model], x, y)
@@ -118,7 +113,7 @@ def test_inference_e2e_local():
 
     collected_results: dict[int, torch.Tensor] = {}
 
-    def _result_fn(microbatch_outputs: _Transfer, microbatch_idx: int):
+    def _result_fn(microbatch_outputs: Transfer, microbatch_idx: int):
         # Offline executor processes everything in one go, always index 0
         collected_results[microbatch_idx] = microbatch_outputs.x.detach().clone()
 
@@ -131,8 +126,8 @@ def test_inference_e2e_local():
     assert isinstance(schedule_info.schedule, OfflinePipelineExecutor)
 
     schedule_info.schedule.step(
-        inputs_microbatches=(_Transfer(x=x),),
-        shared_microbatches=(_Shared(y=y),),
+        inputs_microbatches=(Transfer(x=x),),
+        shared_microbatches=(Shared(y=y),),
         handler=FunctionStepHandler(_result_fn),
     )
 

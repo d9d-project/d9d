@@ -1,10 +1,9 @@
 from typing import Any
 
 import torch
+from d9d_autograd.split_backward import GradDirection, needs_input_grad
 from grouped_gemm import backend
 from torch.autograd import Function
-
-from d9d.autograd.split_backward import GradDirection, needs_input_grad
 
 from ..groups import ExpertTokenGroups
 from ..protocol import GroupedMmBackend

@@ -2,34 +2,35 @@ import gc
 
 import pytest
 import torch
-from d9d.autograd.split_backward import (
+from d9d_autograd.split_backward import (
     stage_backward_full,
     stage_backward_input,
     stage_backward_weight,
 )
 
-from d9d_dev.pipelining.definitions import (
-    _Shared,
-    _Transfer,
-    build_pp_inputs,
-    build_pp_model,
-    check_pp_hooks_ran,
+from d9d_autograd_dev.split_backward.definitions import (
+    Shared,
+    SplitBackwardModel,
+    Transfer,
+    build_inputs,
+    build_model,
+    check_grad_hooks_ran,
     do_standard_backward,
-    register_pp_hooks,
+    register_grad_hooks,
 )
 
 
 @pytest.mark.local
 def test_custom_backward_correctness():
-    model = build_pp_model()
+    model = build_model(SplitBackwardModel)
 
-    x, y = build_pp_inputs(x_with_grad=True)
+    x, y = build_inputs(x_with_grad=True)
 
     orig_snapshot = do_standard_backward(model, x, y)
 
-    hook_state = register_pp_hooks(model)
+    hook_state = register_grad_hooks(model)
 
-    loss = model(_Transfer(x=x), _Shared(y=y)).x.mean()
+    loss = model(Transfer(x=x), Shared(y=y)).x.mean()
 
     results = stage_backward_full(outputs=[loss], output_grads=[torch.ones_like(loss)], inputs=[x, y])
 
@@ -37,7 +38,7 @@ def test_custom_backward_correctness():
     assert x.grad is None
     assert y.grad is None
 
-    check_pp_hooks_ran(hook_state, 1)
+    check_grad_hooks_ran(hook_state, 1)
 
     assert len(results) == 2
     assert torch.allclose(results[0], orig_snapshot["x"])
@@ -50,21 +51,21 @@ def test_custom_backward_correctness():
 
 @pytest.mark.local
 def test_split_backward_correctness():
-    model = build_pp_model()
+    model = build_model(SplitBackwardModel)
 
-    x, y = build_pp_inputs(x_with_grad=True)
+    x, y = build_inputs(x_with_grad=True)
 
     orig_snapshot = do_standard_backward(model, x, y)
 
-    loss = model(_Transfer(x=x), _Shared(y=y)).x.mean()
+    loss = model(Transfer(x=x), Shared(y=y)).x.mean()
 
-    hook_state = register_pp_hooks(model)
+    hook_state = register_grad_hooks(model)
 
     input_grads, pending = stage_backward_input(
         outputs=[loss], output_grads=[torch.ones_like(loss)], inputs=[x, y], weights=model.parameters()
     )
 
-    check_pp_hooks_ran(hook_state, 0)
+    check_grad_hooks_ran(hook_state, 0)
 
     # check that we do not set input .grad variables - these are not needed to be stored at regular .grad container
     assert x.grad is None
@@ -86,7 +87,7 @@ def test_split_backward_correctness():
     # B. Backward Weight Phase
     stage_backward_weight(pending)
 
-    check_pp_hooks_ran(hook_state, 1)
+    check_grad_hooks_ran(hook_state, 1)
 
     # check that we still do not set input .grad variables - these are not needed to be stored at
     # regular .grad container
