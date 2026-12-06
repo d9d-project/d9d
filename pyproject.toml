@@ -224,6 +224,7 @@ suppress-none-returning = true
 "packages/d9d/src/d9d/kernel/*.py" = [
     "N803"  # for uppercase kernel arg names
 ]
+"packages/d9d-kernels/src/d9d_kernels/dsa/{forward,backward,selected_kl,selected_scores,scores}.py" = ["N803"]
 "packages/*-dev/*.py" = [
     "S101", # asserts allowed in tests...
     "D", "DOC",  # no docs for tests sorry
@@ -265,7 +266,15 @@ rules = { all = "ignore" }
 # since triton 3.8, `JITFunction.__call__`/`ConstexprFunction.__call__` are typed with a `self: JITFunction[Callable[P, R]]`
 # self-type that ty fails to match, so every call of a triton function inside a kernel is reported
 [[tool.ty.overrides]]
-include = ["packages/d9d/src/d9d/kernel/**"]
+include = [
+    "packages/d9d/src/d9d/kernel/**",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/attention.py",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/forward.py",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/backward.py",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/selected_scores.py",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/selected_kl.py",
+    "packages/d9d-kernels/src/d9d_kernels/dsa/scores.py",
+]
 rules = { invalid-argument-type = "ignore" }
 
 [tool.semantic_release]

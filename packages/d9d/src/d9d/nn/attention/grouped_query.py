@@ -1,4 +1,7 @@
+from typing import Literal, overload
+
 import torch
+from d9d_kernels.dsa import IndexedKeys
 from torch import nn
 
 from ..late_init import ModuleLateInit
@@ -51,9 +54,17 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
                 RMSNorm layers (DeepSeek V3 style).
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
+
+        Raises:
+            ValueError: If the query heads cannot be divided into equal key/value groups.
         """
         super().__init__()
 
+        if num_key_value_heads <= 0 or num_attention_heads <= 0 or num_attention_heads % num_key_value_heads:
+            raise ValueError(
+                f"num_attention_heads ({num_attention_heads}) must be a positive multiple of "
+                f"num_key_value_heads ({num_key_value_heads})."
+            )
         self._head_dim = head_dim
         self._num_key_value_groups = num_attention_heads // num_key_value_heads
         self._scaling = head_dim**-0.5
@@ -90,6 +101,11 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         )
         self._is_causal = is_causal
 
+    @property
+    def scaling(self) -> float:
+        """Softmax scaling factor applied to the attention logits."""
+        return self._scaling
+
     def _apply_rope(
         self,
         query_states: torch.Tensor,
@@ -104,28 +120,32 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             return torch.cat([q_rope, q_nope], dim=-1), torch.cat([k_rope, k_nope], dim=-1)
         return self.rope(query_states, key_states, cos, sin)
 
-    def forward(
+    def project_query_key_value(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        varlen: VarlenMetadata | None,
-    ) -> torch.Tensor:
-        """Computes the attention operation.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Projects the inputs into the query, key and value states consumed by the attention kernel.
+
+        The optional QK-Norm and RoPE are already applied to the returned states.
 
         Args:
-            hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
-            attention_mask: Optional attention mask passed to the SDPA backend.
-            position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
-                ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
-            varlen: The segment boundaries of a concatenated row, or ``None``. With it,
-                attention is block-diagonal over the segments.
+            hidden_states: Input tensor. Shape: `(batch, seq_len, hidden_size)`.
+            position_embeddings: Tuple of `(cos, sin)` tensors for RoPE application.
 
         Returns:
-            The attention output tensor. Shape: ``(batch, seq_len, hidden_size)``.
+            A tuple of query, key and value states. Shapes: `(batch, seq_len, n_q_heads, head_dim)`
+            for the queries and `(batch, seq_len, n_kv_heads, head_dim)` for the keys and values.
         """
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self._head_dim)
+        # Expose projections as an independent FSDP forward method for dense indexer warm-up.
+        return self._project_qkv(hidden_states, position_embeddings)
+
+    def _project_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_shape = (*hidden_states.shape[:-1], -1, self._head_dim)
 
         query_states = self.q_proj(hidden_states).view(hidden_shape)
         if self.q_norm is not None:
@@ -138,17 +158,80 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         value_states = self.v_proj(hidden_states).view(hidden_shape)
 
         cos, sin = position_embeddings
-        query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
-
-        outputs = self.kernel(
-            query_states,
-            key_states,
-            value_states,
-            attention_mask=attention_mask,
-            varlen=varlen,
-            is_causal=self._is_causal,
-            scale=self._scaling,
+        query_states, key_states = self._apply_rope(
+            query_states, key_states, cos.to(query_states.dtype), sin.to(query_states.dtype)
         )
+
+        return query_states, key_states, value_states
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | IndexedKeys | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        is_causal: bool | None = None,
+        return_query_key: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | IndexedKeys | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        is_causal: bool | None = None,
+        return_query_key: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | IndexedKeys | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        is_causal: bool | None = None,
+        return_query_key: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Computes the attention operation.
+
+        Args:
+            hidden_states: Input tensor. Shape: `(batch, seq_len, hidden_size)`.
+            varlen: Segment boundaries of a packed row.
+            is_causal: Overrides the configured causal mode for this call.
+            return_query_key: Also return the rotated queries and keys for attention distillation.
+            attention_mask: Optional mask associated with the inputs.
+            position_embeddings: Tuple of `(cos, sin)` tensors for RoPE application.
+                Each tensor should be of shape `(batch, seq_len, rope_dim)` when partial RoPE is used,
+                or `(batch, seq_len, head_dim)` otherwise.
+
+        Returns:
+            The attention output tensor of shape `(batch, seq_len, hidden_size)`, optionally followed by Q and K.
+        """
+        input_shape = hidden_states.shape[:-1]
+
+        query_states, key_states, value_states = self._project_qkv(hidden_states, position_embeddings)
+
+        causal = self._is_causal if is_causal is None else is_causal
+        if isinstance(attention_mask, IndexedKeys):
+            if varlen is not None:
+                attention_mask = attention_mask.within_segments(varlen.segment_ids(hidden_states.size(1)))
+            outputs = attention_mask.attend(query_states, key_states, value_states, self._scaling, is_causal=causal)
+        else:
+            outputs = self.kernel(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask=attention_mask,
+                varlen=varlen,
+                is_causal=causal,
+                scale=self._scaling,
+            )
 
         outputs = outputs.reshape(*input_shape, -1)
 
@@ -156,7 +239,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             outputs = outputs * torch.sigmoid(self.gate_proj(hidden_states))
 
         outputs = self.o_proj(outputs)
-        return outputs
+        return (outputs, query_states, key_states) if return_query_key else outputs
 
     def reset_parameters(self) -> None:
         """Resets module parameters."""

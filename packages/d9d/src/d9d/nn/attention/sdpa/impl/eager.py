@@ -64,8 +64,7 @@ class EagerSdpa(nn.Module, SdpaBackend):
             mask = mask | (-diff > right)
 
         if varlen is not None:
-            boundaries = varlen.cu_seqlens[1:-1]
-            segment_id = torch.bucketize(positions, boundaries, right=True)
+            segment_id = varlen.segment_ids(seq_len)
             mask = mask | (segment_id.unsqueeze(1) != segment_id.unsqueeze(0))
 
         return mask
@@ -104,7 +103,8 @@ class EagerSdpa(nn.Module, SdpaBackend):
             probs = F.softmax(combined, dim=-1)
             scores = probs[..., :-1]
         else:
-            scores = F.softmax(logits, dim=-1)
+            empty = logits.isneginf().all(dim=-1, keepdim=True)
+            scores = F.softmax(logits.masked_fill(empty, 0), dim=-1).masked_fill(empty, 0)
 
         out = torch.matmul(scores.to(value.dtype), value)
 

@@ -76,10 +76,40 @@ class TorchSdpa(nn.Module, SdpaBackend):
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
-        ctx = torch.nn.attention.sdpa_kernel(self._backends) if self._backends is not None else contextlib.nullcontext()
+        backends = self._backends
+        output_dtype = query_states.dtype
+        # Efficient SDPA requires a bias in the operand dtype. Preserve finite FP32 biases
+        # (e.g. -1e5 in FP16 training) without rounding them to an exclusion.
+        if (
+            query_states.is_cuda
+            and attention_mask is not None
+            and attention_mask.dtype == torch.float32
+            and output_dtype in {torch.bfloat16, torch.float16}
+        ):
+            supported = [
+                backend
+                for backend, enabled in (
+                    (SDPBackend.CUDNN_ATTENTION, torch.backends.cuda.cudnn_sdp_enabled()),
+                    (SDPBackend.MATH, torch.backends.cuda.math_sdp_enabled()),
+                )
+                if (backend in backends if backends is not None else enabled)
+            ]
+            if supported:
+                backends = supported
+            else:
+                query_states, key_states, value_states = (
+                    state.float() for state in (query_states, key_states, value_states)
+                )
+
+        ctx = torch.nn.attention.sdpa_kernel(backends) if backends is not None else contextlib.nullcontext()
         is_gqa = query_states.shape[1] != key_states.shape[1]
 
-        with ctx:
+        with (
+            ctx,
+            torch.autocast(query_states.device.type, enabled=False)
+            if query_states.dtype != output_dtype
+            else contextlib.nullcontext(),
+        ):
             out = F.scaled_dot_product_attention(
                 query_states,
                 key_states,
@@ -92,4 +122,4 @@ class TorchSdpa(nn.Module, SdpaBackend):
 
         out = out.transpose(1, 2).contiguous()
 
-        return out
+        return out.to(output_dtype) if query_states.dtype != output_dtype else out
