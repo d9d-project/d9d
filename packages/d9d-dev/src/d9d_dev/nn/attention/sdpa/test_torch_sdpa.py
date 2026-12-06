@@ -91,3 +91,13 @@ def test_backends(backend_type) -> None:
 
     op_names = {event.name for event in prof.events()}
     assert _BACKEND_TO_ATEN_OP[backend_type] in op_names
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("backends", [None, [TorchSdpaBackendType.EFFICIENT_ATTENTION]])
+def test_finite_fp32_bias_in_fp16_training(backends):
+    q, k, v = build_qkv(1, 16, 4, 1, 32, torch.float16)
+    bias = torch.full((1, 1, 16, 16), -1e5, device=q.device)
+    actual = _make_backend(backends)(q, k, v, bias, None, False, 32**-0.5)
+    reference = _make_backend([TorchSdpaBackendType.MATH])(q.float(), k.float(), v.float(), bias, None, False, 32**-0.5)
+    torch.testing.assert_close(actual.float(), reference, rtol=0.01, atol=0.006)

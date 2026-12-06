@@ -19,3 +19,8 @@ class VarlenMetadata:
 
     cu_seqlens: torch.Tensor
     max_seqlen: int
+
+    def segment_ids(self, seq_len: int) -> torch.Tensor:
+        """Returns the segment index of each token in the packed row."""
+        positions = torch.arange(seq_len, device=self.cu_seqlens.device)
+        return torch.bucketize(positions, self.cu_seqlens[1:-1], right=True)
