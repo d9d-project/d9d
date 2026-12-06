@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.29.0 (2026-12-06)
+
+### Features
+
+- Move autograd into the d9d-autograd package ([#182](https://github.com/d9d-project/d9d/pull/182),
+  [`7faf044`](https://github.com/d9d-project/d9d/commit/7faf044a46ba7d1058bfff31a93f1437ce794e6b))
+
+
 ## v0.28.0 (2026-12-06)
 
 ### Features

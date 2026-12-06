@@ -1,6 +1,6 @@
 [project]
 name = "d9d"
-version = "0.28.0"
+version = "0.29.0"
 description = "A composable framework for distributed training in PyTorch"
 authors = [
     {name = "Maksim Afanasev", email = "mr.applexz@gmail.com"}
@@ -29,9 +29,9 @@ dependencies = [
     "tqdm>=4.0.0",
     "triton>=3.6.0",
     "torch>=2.14.0",
-    "d9d-autograd==0.28.0",
-    "d9d-kernels==0.28.0",
-    "d9d-pytree==0.28.0",
+    "d9d-autograd==0.29.0",
+    "d9d-kernels==0.29.0",
+    "d9d-pytree==0.29.0",
 ]
 
 [project.optional-dependencies]
