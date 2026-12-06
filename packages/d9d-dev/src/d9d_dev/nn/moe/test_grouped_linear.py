@@ -1,8 +1,8 @@
 import pytest
 import torch
-from d9d.autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 from d9d.nn.moe import GroupedLinear
 from d9d.nn.moe.grouped_mm import ExpertTokenGroups
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 
 
 @pytest.mark.local

@@ -2,9 +2,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from d9d_autograd.split_backward import GradDirection, needs_input_grad
 from torch.autograd import Function
-
-from d9d.autograd.split_backward import GradDirection, needs_input_grad
 
 from ..alignment import GroupedMmPadding
 from ..config import GroupedMmParameters

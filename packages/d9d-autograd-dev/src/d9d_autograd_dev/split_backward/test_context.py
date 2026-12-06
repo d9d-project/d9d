@@ -2,7 +2,7 @@ from typing import ClassVar
 
 import pytest
 import torch
-from d9d.autograd.split_backward import GLOBAL_GRAD_CONTEXT, GlobalGradContext, GradDirection, needs_input_grad
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GlobalGradContext, GradDirection, needs_input_grad
 from torch.autograd import Function
 
 

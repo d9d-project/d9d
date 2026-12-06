@@ -4,14 +4,14 @@ from typing import Generic, cast
 
 import d9d_pytree as pytree
 import torch
-from torch import nn
-
-from d9d.autograd.split_backward import (
+from d9d_autograd.split_backward import (
     PendingWeightBackward,
     stage_backward_full,
     stage_backward_input,
     stage_backward_weight,
 )
+from torch import nn
+
 from d9d.pipelining.api import TPipelineInput, TStageTransfer
 
 

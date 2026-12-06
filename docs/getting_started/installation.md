@@ -26,12 +26,12 @@ This page shows how to install d9d from PyPI or from a checkout of the repositor
 
 ## From a Checkout
 
-The `main` branch can be ahead of the latest release. To get these changes, install d9d from a checkout. The repository holds several packages: `d9d` and the packages below it, `d9d-pytree` and `d9d-kernels`. d9d requires them in the same version, so you must install all of them:
+The `main` branch can be ahead of the latest release. To get these changes, install d9d from a checkout. The repository holds several packages: `d9d` and the packages below it, `d9d-pytree`, `d9d-autograd` and `d9d-kernels`. d9d requires them in the same version, so you must install all of them:
 
 ```bash
 git clone https://github.com/d9d-project/d9d.git
 cd d9d
-pip install -e packages/d9d-pytree -e packages/d9d-kernels -e packages/d9d
+pip install -e packages/d9d-pytree -e packages/d9d-autograd -e packages/d9d-kernels -e packages/d9d
 ```
 
 To work on d9d itself, follow the development setup in [CONTRIBUTING.md](https://github.com/d9d-project/d9d/blob/main/CONTRIBUTING.md).
@@ -42,7 +42,7 @@ Install an extra with its name in brackets. The quotes keep the shell from expan
 
 ```bash
 pip install "d9d[tracker-aim]"
-pip install -e packages/d9d-pytree -e packages/d9d-kernels -e "packages/d9d[tracker-aim]"  # From a checkout.
+pip install -e packages/d9d-pytree -e packages/d9d-autograd -e packages/d9d-kernels -e "packages/d9d[tracker-aim]"  # From a checkout.
 ```
 
 The extras are:
