@@ -24,7 +24,6 @@ def _backward_row(
     Out: tl.tensor,
     Lse: tl.tensor,
     Grad: tl.tensor,
-    Dq: tl.tensor,
     Dk: tl.tensor,
     Dv: tl.tensor,
     S: tl.constexpr,
@@ -41,6 +40,7 @@ def _backward_row(
     SCALE: tl.constexpr,
     BD: tl.constexpr,
     BV: tl.constexpr,
+    Dq: tl.tensor,
     TILE: tl.constexpr,
     INTERLEAVE: tl.constexpr,
 ):
@@ -97,7 +97,6 @@ def _backward_group(
     Out: tl.tensor,
     Lse: tl.tensor,
     Grad: tl.tensor,
-    Dq: tl.tensor,
     Dk: tl.tensor,
     Dv: tl.tensor,
     S: tl.constexpr,
@@ -114,14 +113,19 @@ def _backward_group(
     SCALE: tl.constexpr,
     BD: tl.constexpr,
     BV: tl.constexpr,
+    Dq: tl.tensor,
     TILE: tl.constexpr,
     HEADS: tl.constexpr,
     TMA: tl.constexpr,
     INTERLEAVE: tl.constexpr,
+    QUERY_START: tl.tensor,
+    SPLITS: tl.constexpr,
+    QUERY_CHUNK: tl.constexpr,
 ):
-    query = _query_position(S, INTERLEAVE)
+    local_query = _query_position(S, INTERLEAVE)
+    query = local_query + QUERY_START
     group_tile = tl.program_id(1).to(tl.int64)
-    batch = tl.program_id(2).to(tl.int64)
+    batch = tl.program_id(2).to(tl.int64) // SPLITS
     row = batch * S + query
     kv_head = group_tile // tl.cdiv(GROUP, HEADS)
     local_heads = group_tile % tl.cdiv(GROUP, HEADS) * HEADS + tl.arange(0, HEADS)
@@ -136,8 +140,10 @@ def _backward_group(
     delta = tl.sum(grad.to(tl.float32) * out.to(tl.float32), 1)
     lse = tl.load(Lse + row * H + heads, local_heads < GROUP, 0)
     dq = tl.full((HEADS, BD), 0, tl.float32)
-    for start in range(tl.cdiv(COUNT, TILE)):
-        slots = start * TILE + tl.arange(0, TILE).to(tl.int64)
+    tiles_per_split = tl.cdiv(COUNT, TILE * SPLITS)
+    first_tile = tl.program_id(2) % SPLITS * tiles_per_split
+    for tile in range(tiles_per_split):
+        slots = (first_tile + tile) * TILE + tl.arange(0, TILE).to(tl.int64)
         keys = tl.load(Idx + row * COUNT + slots, slots < COUNT, -1)
         valid = (keys >= 0) & (keys < S)
         k, v = _group_rows(K, V, batch, keys, valid, kv_head, dims, values, S, H // GROUP, D, DV, KS, VS, TMA)
@@ -161,4 +167,8 @@ def _backward_group(
         tl.atomic_add(
             Dv + kv_rows[:, None] * DV + values[None, :], dv, valid[:, None] & (values[None, :] < DV), sem="relaxed"
         )
-    tl.store(Dq + (row * H + heads[:, None]) * D + dims[None, :], dq, q_mask)
+    if SPLITS == 1:
+        tl.store(Dq + (row * H + heads[:, None]) * D + dims[None, :], dq, q_mask)
+    else:
+        partial_row = batch * QUERY_CHUNK + local_query
+        tl.atomic_add(Dq + (partial_row * H + heads[:, None]) * D + dims[None, :], dq, q_mask, sem="relaxed")

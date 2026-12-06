@@ -220,3 +220,32 @@ def test_tiled_index_scores_match_fp32_reference(dtype):
     ref.masked_fill_(pos > pos[start : start + count, None], -torch.inf)
     torch.testing.assert_close(scores, ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(prefix, ref[..., : start + count], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.local
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA.")
+def test_causal_topk_across_query_chunks(monkeypatch):
+    from d9d.nn.attention.dsa import selection
+
+    seq, count, boundary = 2072, 2048, 2065
+    monkeypatch.setattr(selection, "_SCORE_BUDGET", seq * 32)
+    pos = torch.arange(seq, device="cuda", dtype=torch.int32)
+    # Split the position across two BF16 components so every key has a distinct score.
+    k = torch.stack((pos // 64, pos % 64), dim=-1).to(torch.bfloat16).unsqueeze(0)
+    q = k.new_tensor([64, 1]).expand(1, seq, 1, 2)
+    segments = (pos >= boundary).int()
+    ids = selection.select_keys(q, k, torch.ones_like(q[..., 0]), count, None, segments=segments)
+    expected = pos[:, None] - torch.arange(count - 1, -1, -1, device=pos.device, dtype=pos.dtype)
+    expected.masked_fill_(expected < (segments * boundary)[:, None], -1)
+    assert_close(ids[0].sort().values, expected)
+
+
+@pytest.mark.local
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA.")
+def test_causal_topk_empty_batch():
+    from d9d.nn.attention.dsa.selection import select_keys
+
+    q = torch.empty(0, 65536, 8, 64, device="cuda", dtype=torch.bfloat16)
+    indices = select_keys(q, q[:, :, 0], q[..., 0], 2048, None)
+    assert indices.shape == (0, 65536, 2048)
+    assert indices.dtype == torch.int32

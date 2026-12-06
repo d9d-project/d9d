@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
-from d9d_kernels.dsa.scores import causal_index_scores
+from d9d_kernels.dsa.scores import causal_index_scores, grouped_causal_topk
 from d9d_kernels.dsa.topk import topk_selector
 
 
@@ -121,6 +121,9 @@ def select_keys(
     batch, seq = q.shape[:2]
     count = min(seq, top_k)
     result = torch.empty((batch, seq, count), device=q.device, dtype=torch.int32 if causal else torch.int64)
+    select = topk_selector(q.device, seq, count) if causal else None
+    if result.numel() == 0:
+        return result
     fused = (
         causal
         and q.is_cuda
@@ -132,12 +135,30 @@ def select_keys(
     )
     if fused:
         q, k, weights = q.contiguous(), k.contiguous(), weights.contiguous()
-    chunk = max(1, _SCORE_BUDGET // max(1, batch * seq * (1 if fused else q.size(2))))
+    # The fused scorer writes one FP32 score per key. A 64 MiB block amortizes top-k launches on long prefixes.
+    budget = 4 * _SCORE_BUDGET if fused else _SCORE_BUDGET
+    chunk = max(1, budget // max(1, batch * seq * (1 if fused else q.size(2))))
+    grouped = (
+        fused
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+        and q.dtype == k.dtype == weights.dtype == torch.bfloat16
+        and q.shape[2:] == (8, 64)
+        and count == 2048
+        and seq >= 65536
+        and bias is None
+        and segments is None
+    )
+    if grouped:
+        # One maximum per eight keys. Use dense scores until pruning can halve the candidate width.
+        # Both temporary score tensors are capped at 256 MiB for a single query chunk.
+        chunk = min(2048, max(1, (1 << 26) // (batch * max(16 * count, (seq + 7) // 8))))
     positions = torch.arange(seq, device=q.device)
-    select = topk_selector(q.device, seq, count) if causal else None
     for start in range(0, seq, chunk):
         end = min(start + chunk, seq)
         width = max(count, end) if causal else seq
+        if grouped and width >= 16 * count:
+            result[:, start:end] = grouped_causal_topk(q, k, weights, start, end - start, width, count)
+            continue
         if fused:
             scores = causal_index_scores(q, k, weights, start, end - start, key_count=width)
         else:
@@ -153,4 +174,5 @@ def select_keys(
         if segments is not None:
             scores.masked_fill_(segments[:width] != segments[start:end, None], -torch.inf)
         result[:, start:end] = select(scores, count) if select is not None else scores.topk(count).indices
+        del scores
     return result

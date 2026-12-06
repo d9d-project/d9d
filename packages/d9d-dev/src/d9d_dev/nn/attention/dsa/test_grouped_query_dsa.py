@@ -509,6 +509,32 @@ def test_bf16_shared_key_gradient_is_independent_of_chunk_size(monkeypatch, sele
 
 
 @pytest.mark.local
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires the fused KL kernel on SM80 or later.",
+)
+@pytest.mark.parametrize("budget", [16, 27])
+def test_fused_kl_respects_derivative_budget_with_one_chunk(monkeypatch, budget):
+    from d9d.nn.attention.dsa import loss
+
+    q = torch.randn(1, 9, 1, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = q.detach().squeeze(2)
+    gates = torch.ones_like(q[..., 0])
+    ids = torch.arange(3, device=q.device).expand(1, 9, 3)
+    saved = []
+
+    def pack(tensor):
+        saved.append((tensor.shape, tensor.dtype))
+        return tensor
+
+    monkeypatch.setattr(loss, "_TARGET_PROBABILITY_BUDGET", budget)
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        objective = loss.projected_indexer_kl_loss((q, k, gates), q.detach(), k.unsqueeze(2), 1.0, None, ids)
+    assert ((ids.shape, torch.float32) in saved) == (ids.numel() <= budget)
+    assert torch.autograd.grad(objective, q)[0].isfinite().all()
+
+
+@pytest.mark.local
 def test_broadcast_padding_mask_keeps_a_shared_head():
     from d9d.nn.attention.dsa.selection import expand_attention_bias
     from d9d_kernels.dsa import IndexedKeys

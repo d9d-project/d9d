@@ -80,7 +80,13 @@ def projected_indexer_kl_loss(
     if selected_indices is not None:
         per_key = max(heads, q.size(2)) if fused else max(kv_heads * dim, k.size(-1), heads, q.size(2))
         elements_per_query = selected_indices.size(2) * per_key
-    chunk = max(1, _TARGET_PROBABILITY_BUDGET // max(1, batch * elements_per_query))
+    # Fused KL saves one FP32 derivative per selected slot unless the layer exceeds its retention budget.
+    checkpoint_fused = (
+        fused_kl and selected_indices is not None and selected_indices.numel() > _TARGET_PROBABILITY_BUDGET
+    )
+    # Each checkpointed chunk accumulates a full-length key gradient. Larger chunks reduce those writes.
+    budget = 4 * _TARGET_PROBABILITY_BUDGET if checkpoint_fused else _TARGET_PROBABILITY_BUDGET
+    chunk = max(1, budget // max(1, batch * elements_per_query))
     batches = torch.arange(batch, device=q.device)[:, None, None]
 
     @torch.autocast(device_type=q.device.type, enabled=False)
@@ -130,11 +136,9 @@ def projected_indexer_kl_loss(
         return _kl_sum(scores, logits, chunk_bias)
 
     loss = q.new_zeros((), dtype=torch.float32)
-    # The fused backward keeps one fp32 derivative per selected slot across all chunks.
-    keep_grad = fused_kl and selected_indices is not None and selected_indices.numel() <= _TARGET_PROBABILITY_BUDGET
     for start in range(0, seq, chunk):
         args = (q[:, start : start + chunk], k, weights[:, start : start + chunk], start)
-        if torch.is_grad_enabled() and chunk < seq and not keep_grad:
+        if torch.is_grad_enabled() and (checkpoint_fused or (not fused_kl and chunk < seq)):
             loss = loss + checkpoint(chunk_loss, *args, use_reentrant=False, preserve_rng_state=False)
         else:
             loss = loss + chunk_loss(*args)

@@ -123,7 +123,7 @@ _LAUNCH_CONFIGS = {
     _forward_row: [_config(32, 4), _config(32, 2)],
     _forward_group: [_config(64, 4), _config(32, 2)],
     _backward_row: [_config(32, 4, 1), _config(32, 4, 16), _config(16, 2, 16)],
-    _backward_group: [_config(32, 4, 1), _config(32, 4, 16)],
+    _backward_group: [_config(32, 4, 1), _config(32, 4, 16), _config(64, 8, 1)],
 }
 _measured: dict[tuple[Any, ...], triton.Config] = {}
 
@@ -163,6 +163,39 @@ def _launch(
             _measured[key] = tuner.best_config
             return
     cast(Callable[..., None], kernel[grid])(q, k, v, *args, **meta, **config.all_kwargs())
+
+
+_KEY_SPLITS = 16
+_MIN_SPLIT_SEQUENCE = 1 << 16
+_SPLIT_DQ_ELEMENTS = 1 << 26
+
+
+def _split_key_backward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, dq: torch.Tensor, *args: Any) -> None:
+    batch, seq, heads, dim = q.shape
+    # Limit the FP32 partial query gradients to 256 MiB and reuse them across query chunks.
+    chunk = min(seq, max(1, _SPLIT_DQ_ELEMENTS // (batch * heads * dim)))
+    partial = q.new_empty((batch, chunk, heads, dim), dtype=torch.float32)
+    for start in range(0, seq, chunk):
+        rows = min(seq - start, chunk)
+        active = partial[:, :rows]
+        active.zero_()
+        grid = (rows, k.size(2), batch * _KEY_SPLITS)
+        cast(Callable[..., None], _backward_group[grid])(
+            q,
+            k,
+            v,
+            *args,
+            partial,
+            TILE=32,
+            HEADS=16,
+            TMA=False,
+            INTERLEAVE=1,
+            SPLITS=_KEY_SPLITS,
+            QUERY_START=start,
+            QUERY_CHUNK=chunk,
+            num_warps=2,
+        )
+        dq[:, start : start + rows].copy_(active)
 
 
 class _IndexedAttention(torch.autograd.Function):
@@ -231,7 +264,6 @@ class _IndexedAttention(torch.autograd.Function):
             out,
             lse,
             grad,
-            dq,
             dk,
             dv,
             seq,
@@ -251,7 +283,19 @@ class _IndexedAttention(torch.autograd.Function):
         )
         with torch.cuda.device(q.device):
             # FP16 score gradients can overflow before multiplication by the keys.
-            if ctx.grouped and q.dtype == torch.bfloat16:
+            grouped = ctx.grouped and q.dtype == torch.bfloat16
+            # On Hopper, splitting wide selections improves locality of the K/V gradient updates.
+            if (
+                grouped
+                and not ctx.tma
+                and seq >= _MIN_SPLIT_SEQUENCE
+                and indices.size(-1) == 2048
+                and group == 4
+                and dim == value_dim == 128
+                and batch <= 65535 // _KEY_SPLITS
+            ):
+                _split_key_backward(q, k, v, dq, *args)
+            elif grouped:
                 tile_heads = max(16, min(64, triton.next_power_of_2(group)))
                 grid = (seq, k.size(2) * triton.cdiv(group, tile_heads), batch)
                 _launch(
@@ -261,11 +305,15 @@ class _IndexedAttention(torch.autograd.Function):
                     _descriptor(k, bd) if ctx.tma else k,
                     _descriptor(v, bv) if ctx.tma else v,
                     *args,
+                    dq,
                     HEADS=tile_heads,
                     TMA=ctx.tma,
+                    QUERY_START=0,
+                    QUERY_CHUNK=seq,
+                    SPLITS=1,
                 )
             else:
-                _launch(_backward_row, (seq, heads, batch), q, k, v, *args)
+                _launch(_backward_row, (seq, heads, batch), q, k, v, *args, dq)
         return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None
 
 

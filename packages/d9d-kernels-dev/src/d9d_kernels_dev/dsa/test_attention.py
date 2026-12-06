@@ -8,16 +8,26 @@ pytestmark = [pytest.mark.local, pytest.mark.skipif(not torch.cuda.is_available(
 
 
 @pytest.mark.parametrize(
-    ("heads", "kv_heads", "dim", "value_dim"), [(4, 4, 192, 128), (12, 3, 64, 40), (67, 1, 32, 16), (64, 1, 384, 256)]
+    ("heads", "kv_heads", "dim", "value_dim", "count"),
+    [(4, 4, 192, 128, 35), (12, 3, 64, 40, 35), (67, 1, 32, 16, 35), (64, 1, 384, 256, 35), (8, 2, 128, 128, 2048)],
 )
 @pytest.mark.parametrize("with_bias", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_indexed_attention_output_and_gradients(heads, kv_heads, dim, value_dim, with_bias, dtype):
-    batch, seq, count = 2, 73, 35
+def test_indexed_attention_output_and_gradients(heads, kv_heads, dim, value_dim, count, with_bias, dtype, monkeypatch):
+    from d9d_kernels.dsa import attention
+
+    batch, seq = 2, 73
     q = torch.randn(batch, seq, heads, dim, device="cuda", dtype=dtype, requires_grad=True)
     k = torch.randn(batch, seq, kv_heads, dim, device="cuda", dtype=q.dtype, requires_grad=True)
     v = torch.randn(batch, seq, kv_heads, value_dim * 2, device="cuda", dtype=q.dtype)[..., :value_dim].requires_grad_()
-    indices = torch.rand(batch, seq, seq, device="cuda").topk(count).indices.int()
+    indices = torch.rand(batch, seq, seq, device="cuda").topk(min(seq, count)).indices.int()
+    if count > seq:
+        # Exercise a partial final query chunk and distribute valid keys across all key splits.
+        monkeypatch.setattr(attention, "_MIN_SPLIT_SEQUENCE", seq)
+        monkeypatch.setattr(attention, "_SPLIT_DQ_ELEMENTS", batch * 28 * heads * dim)
+        padded = indices.new_full((batch, seq, count), -1)
+        padded[..., torch.linspace(0, count - 1, seq, device=q.device).long()] = indices
+        indices = padded
     indices[:, 0] = -1
     indices[:, 1, 1:] = -1
     selected = torch.zeros(batch, seq, seq + 1, device="cuda", dtype=torch.bool)

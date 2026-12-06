@@ -53,6 +53,8 @@ def test_attention_codegen(capability, grouped, tma, backward):
         "Lse": "*fp32",
     }
     if backward:
+        if grouped:
+            constants.update(SPLITS=1, QUERY_START=0, QUERY_CHUNK=0)
         constants["GS"] = (seq * heads * value_dim, heads * value_dim, value_dim, 1)
         parameters.update(Grad="*bf16", Dq="*bf16", Dk="*fp32", Dv="*fp32")
     if grouped:

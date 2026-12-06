@@ -37,6 +37,8 @@ Triton times a small set of tile sizes and warp counts on first use. Backward al
 
 Pass `TorchSdpaBackendConfig()` or `EagerSdpaBackendConfig()` to use an explicit dense mask. The layer also uses the dense path for FP32, deterministic algorithms and differentiable attention biases. For H100 training with 128- or 192-wide Q/K heads and no external mask, the default can use fused masked SDPA when the selection covers at least a quarter of the sequence, the sequence is a multiple of eight, and the square mask has at most 2²⁶ entries. A single sequence with full top-k coverage and no external mask runs ordinary causal attention. When top-k covers the longest segment in a packed row, the layer uses segment-local causal indices directly.
 
+On Hopper, an eight-head BF16 indexer of width 64 with top-k 2048 uses grouped selection for unpacked causal sequences of at least 65,536 tokens without an external mask. For long prefixes it ranks groups of eight adjacent keys by their maximum, then selects the top 2048 keys from the best 2048 groups.
+
 The selector uses PyTorch top-k by default on Hopper. On B200 and B300 it uses DeepSelect when its optional CUDA extension is installed, top-k is at most 4096 and the FP32 score rows meet the extension's alignment and width requirements. Other shapes use PyTorch. Set `D9D_DSA_TOPK_BACKEND=torch` to force PyTorch, or `D9D_DSA_TOPK_BACKEND=deepselect` to use an extension built for the local GPU. H100 requires an SM90a build. [DeepSelect build and installation](https://github.com/deepseek-ai/DeepSelect)
 
 #### Training the indexer

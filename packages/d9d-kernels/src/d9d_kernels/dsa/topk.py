@@ -12,8 +12,10 @@ def _torch_topk(scores: torch.Tensor, count: int) -> torch.Tensor:
     return indices.to(torch.int32).masked_fill_(values.isneginf(), -1)
 
 
-def topk_selector(device: torch.device, seq: int, count: int) -> Callable[[torch.Tensor, int], torch.Tensor]:
-    """Chooses a top-k implementation once for all query chunks of a forward pass.
+def topk_selector(
+    device: torch.device, seq: int, count: int, *, prefix_width: int | None = None
+) -> Callable[[torch.Tensor, int], torch.Tensor]:
+    """Chooses a top-k implementation for full scores or a pruned key prefix.
 
     Returns:
         A function returning selected int32 indices with -1 for excluded keys.
@@ -37,6 +39,9 @@ def topk_selector(device: torch.device, seq: int, count: int) -> Callable[[torch
             raise
         return _torch_topk
     alignment, _ = deep_select.get_stride_requirement()
+    # Pruning changes the physical row width. Keep PyTorch's NaN ordering when the original FP32 row is unaligned.
+    if prefix_width is not None and prefix_width * 4 % alignment:
+        return _torch_topk
 
     def select(scores: torch.Tensor, count: int) -> torch.Tensor:
         # DeepSelect traps on NaNs. PyTorch ranks them alongside the largest scores.
