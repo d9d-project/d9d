@@ -5,7 +5,7 @@ import torch
 from d9d.dist_context import METRIC_DOMAIN, DeviceMeshParameters, MetricDim
 from d9d.metric.catalogue.aggregation import WeightedMeanMetric
 from d9d.metric.catalogue.container import ComposeMetric
-from d9d.pytree import tree_map
+from d9d_pytree import tree_map
 from torch.testing import assert_close
 
 

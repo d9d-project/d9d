@@ -2,7 +2,7 @@ import math
 from collections.abc import Iterator
 from typing import Any
 
-from d9d.pytree import PyTree
+from d9d_pytree import PyTree
 
 from ..protocol import DataLoaderProtocol, MicrobatchPackStream
 from ..types import MicrobatchPack

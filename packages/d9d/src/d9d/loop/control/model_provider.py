@@ -6,12 +6,12 @@ import abc
 import dataclasses
 from typing import Generic, TypeVar
 
+from d9d_pytree import ScalarTree
 from torch import nn
 
 from d9d.dist_context import DistributedContext
 from d9d.model_state.mapper import ModelStateMapper
 from d9d.pipelining.api import PipelineStageInfo
-from d9d.pytree import ScalarTree
 
 from ..event import EventBus
 

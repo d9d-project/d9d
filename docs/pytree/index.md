@@ -2,7 +2,7 @@
 
 ## About
 
-The `d9d.pytree` package traverses nested tensor structures (pytrees) recursively. It is a thin wrapper around [`optree`](https://github.com/metaopt/optree) that also descends into dataclasses. d9d uses it wherever it applies an operation to every tensor in a nested structure. Examples are moving a microbatch to the device, moving metric results to the CPU and flattening a metric tree for logging.
+The `d9d-pytree` package (`import d9d_pytree`) traverses nested tensor structures (pytrees) recursively. It is a thin wrapper around [`optree`](https://github.com/metaopt/optree) that also descends into dataclasses. d9d uses it wherever it applies an operation to every tensor in a nested structure. Examples are moving a microbatch to the device, moving metric results to the CPU and flattening a metric tree for logging. It depends only on PyTorch and `optree`, so you can install it without d9d.
 
 ## Supported Containers
 
@@ -24,7 +24,7 @@ Pass a dataclass, nested in containers or in other dataclasses, to any function 
 ```python
 import dataclasses
 import torch
-from d9d import pytree
+import d9d_pytree as pytree
 
 
 @dataclasses.dataclass
@@ -42,4 +42,4 @@ on_cuda = pytree.tree_map_only(torch.Tensor, lambda t: t.cuda(), batch)
 
 ## API Reference
 
-::: d9d.pytree
+::: d9d_pytree

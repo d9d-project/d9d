@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from typing import Any, Protocol, runtime_checkable
 
-from d9d.pytree import PyTree
+from d9d_pytree import PyTree
 
 from .types import MicrobatchPack
 

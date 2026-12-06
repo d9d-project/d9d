@@ -10,17 +10,20 @@ Most conventions are already documented. Always read relevant files (especially 
 - @CONTRIBUTING.md - the canonical reference. Treat its Design Principles as hard rules when writing or changing code.
 - `deps/0001-dep-process.md` and `deps/TEMPLATE.md` - when a D9D Enhancement Proposal is needed, how it moves from draft to merge, and what goes into each section. The `dep` skill runs the whole process.
 - `pyproject.toml` - authoritative source for enabled `ruff` rules, `ty` config and the uv workspace. The dependencies of each package are in `packages/<name>/pyproject.toml`.
-- `docs/` - user-facing documentation, mirrors the package layout in `packages/d9d/src/d9d/`.
+- `docs/` - user-facing documentation. It mirrors the package layout in `packages/d9d/src/d9d/`, and the packages below d9d get their own pages, e.g. `docs/pytree/`.
   - `docs/index.md` - user-facing intro, the same as `README.md`.
   - `docs/toc.md` - annotated map of every subsystem and its docs page.
 
 ## Where things live
 
-- `packages/` - the packages of the uv workspace. The published packages `d9d` and `d9d-kernels` are released together under the same version, each with its own `pyproject.toml` and its code in `src/`. The tests and benchmarks of each are a separate workspace package `packages/<name>-dev/`, also with the code in `src/`, installed into the development environment and never published.
+- `packages/` - the packages of the uv workspace. The published packages `d9d`, `d9d-pytree` and `d9d-kernels` are released together under the same version, each with its own `pyproject.toml` and its code in `src/`. The tests and benchmarks of each are a separate workspace package `packages/<name>-dev/`, also with the code in `src/`, installed into the development environment and never published.
   - `packages/d9d/src/d9d/` - library source. Mirror its layout when adding docs in `docs/`.
   - `packages/d9d-dev/` - the `d9d-dev` package with the tests of d9d (`import d9d_dev`). `-m local` (single process) and `-m distributed` (require `torchrun`).
-  - `packages/d9d-kernels/` - the `d9d-kernels` package (`import d9d_kernels`) for GPU kernels that must not import `d9d`. It is empty for now: the kernels still live in `packages/d9d/src/d9d/kernel/`.
+  - `packages/d9d-pytree/` - the `d9d-pytree` package (`import d9d_pytree`): PyTree traversal and the `PyTree`/`TensorTree` aliases.
+  - `packages/d9d-kernels/` - the `d9d-kernels` package (`import d9d_kernels`) for GPU kernels. It is empty for now: the kernels still live in `packages/d9d/src/d9d/kernel/`.
   - `packages/d9d-kernels-dev/` - the `d9d-kernels-dev` package with the tests and benchmarks of the kernels (`import d9d_kernels_dev`).
+  - `packages/d9d-pytree-dev/` - the tests of `d9d-pytree`.
+  - Only `d9d`, `d9d-dev` and `example/` can import `d9d`. The other packages lie below it (`TID251`).
 - `deps/` - enhancement proposals.
 - `example/` - runnable training examples.
 
@@ -29,7 +32,6 @@ Most conventions are already documented. Always read relevant files (especially 
 Top-level packages of the library.
 
 - `dist_context/` - the `DistributedContext` (the `DeviceMesh` source of truth), its domains and `DeviceMeshParameters`.
-- `pytree/` - PyTree traversal and the `PyTree`/`TensorTree` aliases.
 - `autograd/` - extensions of the autograd engine: `split_backward` (separate backward passes for input and weight gradients, and the gradient context that custom autograd functions check).
 - `offload/` - moving GPU state to host memory and back (the base of sleep/wake).
 - `loop/` - execution engine: the `Trainer`/`Inference` lifecycle, dependency injection, config schemas, and run/control/event machinery (`auto`, `component`, `config`, `control`, `event`, `run`, `sleep`), and the `determinism` module.

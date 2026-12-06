@@ -1,8 +1,8 @@
 import dataclasses
 
+import d9d_pytree as pytree
 import pytest
 import torch
-from d9d import pytree
 
 
 @dataclasses.dataclass

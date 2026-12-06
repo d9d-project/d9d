@@ -102,7 +102,7 @@ from d9d.loop.control import (
 )
 from d9d.models.io import SequenceHeadShared, SequenceInput, SequenceShared
 from d9d.nn.head import LM_IGNORE_INDEX, SequenceCausalLMHeadShared, SequenceCausalLMOutput
-from d9d.pytree import ScalarTree
+from d9d_pytree import ScalarTree
 
 
 @dataclasses.dataclass

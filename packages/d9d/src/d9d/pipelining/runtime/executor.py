@@ -2,10 +2,10 @@ import dataclasses
 import logging
 from typing import TYPE_CHECKING, Any
 
+import d9d_pytree as pytree
 from torch.autograd.profiler import record_function
 from torch.distributed import ProcessGroup
 
-from d9d import pytree
 from d9d.pipelining.api import PipelineSchedule, PipelineStepHandler
 from d9d.pipelining.api.tensor import TensorSpec
 from d9d.pipelining.stage import PipelineStage

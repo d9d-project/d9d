@@ -1,9 +1,9 @@
 import typing
 
+from d9d_pytree import PyTree
 from torch.profiler import record_function
 
 from d9d.data import MicrobatchPack
-from d9d.pytree import PyTree
 from d9d.rng import fork_rng_child
 
 from ...control import BaseTask, BuildForwardInputsContext
