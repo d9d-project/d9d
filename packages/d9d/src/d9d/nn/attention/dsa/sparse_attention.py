@@ -12,8 +12,9 @@ from d9d.nn.attention.grouped_query import GroupedQueryAttention
 from d9d.nn.attention.multi_head_latent import MultiHeadLatentAttention
 from d9d.nn.late_init import ModuleLateInit
 
-from ..selected import detached_projections
+from ..selected import Microblocks, detached_projections
 from ..types import VarlenMetadata
+from .kpool import KPoolIndexer, PoolSelection, pool_kl, select_pools
 from .lightning_indexer import LightningIndexer
 from .loss import projected_indexer_kl_loss
 from .selection import expand_attention_bias, select_keys
@@ -36,6 +37,7 @@ class IndexSelection(NamedTuple):
     indices: torch.Tensor | None
     projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     warmup: bool
+    pools: PoolSelection | None = None
 
     def loss(
         self, q: torch.Tensor, k: torch.Tensor, scale: float, bias: torch.Tensor | None, segments: torch.Tensor | None
@@ -50,6 +52,8 @@ class IndexSelection(NamedTuple):
         """
         if self.projections is None:
             raise ValueError("Request indexer loss from the producer when sharing its projections for training.")
+        if self.pools is not None:
+            return pool_kl(self.projections, self.pools, q.detach(), k.detach(), scale)
         return projected_indexer_kl_loss(
             self.projections,
             q.detach(),
@@ -65,14 +69,14 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
     """The routing and indexer training that DeepSeek sparse GQA and MLA share."""
 
     attention: GroupedQueryAttention | MultiHeadLatentAttention
-    indexer: LightningIndexer | None
+    indexer: LightningIndexer | KPoolIndexer | None
     _num_heads: int
     _use_kernel: bool
 
     def _attention_mask(
-        self, indices: torch.Tensor, bias: torch.Tensor | None, dtype: torch.dtype
+        self, indices: torch.Tensor, bias: torch.Tensor | None, dtype: torch.dtype, block_size: int = 1
     ) -> IndexedKeys | torch.Tensor:
-        selected = IndexedKeys(indices, bias)
+        selected = IndexedKeys(indices, bias, block_size=block_size)
         use_kernel = (
             self._use_kernel
             and indices.is_cuda
@@ -95,7 +99,7 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
 
     def _select(
         self,
-        indexer: LightningIndexer,
+        indexer: LightningIndexer | KPoolIndexer,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
@@ -107,26 +111,45 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
         seq = hidden_states.size(1)
         x = hidden_states.detach()
         query_inputs = self._query_inputs(x)
-        history = seq if varlen is None else varlen.max_seqlen
-        rank_keys = indexer.top_k < history
-        token_projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if rank_keys or return_indexer_loss:
-            cos, sin = position_embeddings
-            with nullcontext() if return_indexer_loss else detached_projections(hidden_states.device):
-                token_projections = indexer(x, query_inputs, (cos.detach(), sin.detach()))
+        match indexer:
+            case KPoolIndexer():
+                if bias is not None:
+                    raise ValueError(
+                        "KPool takes document boundaries through varlen and does not support pairwise biases."
+                    )
+                layout = Microblocks.build(seq, hidden_states.device, varlen)
+                with nullcontext() if return_indexer_loss else detached_projections(x.device):
+                    projections = indexer(x, query_inputs, layout)
+                blocks = (
+                    None if indexer_warmup else select_pools(projections, layout, indexer.top_k, segments is not None)
+                )
+                ids = None if blocks is None else layout.tokens(blocks, 0)
+                return IndexSelection(
+                    ids, projections if return_indexer_loss else None, indexer_warmup, PoolSelection(layout, blocks)
+                )
+            case LightningIndexer():
+                history = seq if varlen is None else varlen.max_seqlen
+                rank_keys = indexer.top_k < history
+                token_projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+                if rank_keys or return_indexer_loss:
+                    cos, sin = position_embeddings
+                    with nullcontext() if return_indexer_loss else detached_projections(hidden_states.device):
+                        token_projections = indexer(x, query_inputs, (cos.detach(), sin.detach()))
 
-        indices = None
-        if rank_keys and token_projections is not None and not indexer_warmup:
-            index_q, index_k, index_weights = token_projections
-            indices = select_keys(index_q, index_k, index_weights, indexer.top_k, bias, segments=segments)
-        elif not indexer_warmup and segments is not None and varlen is not None:
-            # Every key fits. Enumerate only the query's segment, without scoring the pack.
-            positions = torch.arange(seq, device=hidden_states.device, dtype=torch.int32)
-            offsets = torch.arange(history, device=positions.device, dtype=positions.dtype)
-            keys = positions[:, None] - offsets
-            indices = keys.masked_fill_(keys < varlen.cu_seqlens[segments, None], -1).unsqueeze(0)
+                indices = None
+                if rank_keys and token_projections is not None and not indexer_warmup:
+                    index_q, index_k, index_weights = token_projections
+                    indices = select_keys(index_q, index_k, index_weights, indexer.top_k, bias, segments=segments)
+                elif not indexer_warmup and segments is not None and varlen is not None:
+                    # Every key fits. Enumerate only the query's segment, without scoring the pack.
+                    positions = torch.arange(seq, device=hidden_states.device, dtype=torch.int32)
+                    offsets = torch.arange(history, device=positions.device, dtype=positions.dtype)
+                    keys = positions[:, None] - offsets
+                    indices = keys.masked_fill_(keys < varlen.cu_seqlens[segments, None], -1).unsqueeze(0)
 
-        return IndexSelection(indices, token_projections if return_indexer_loss else None, indexer_warmup)
+                return IndexSelection(indices, token_projections if return_indexer_loss else None, indexer_warmup)
+            case _:
+                raise TypeError(f"indexer ({type(indexer).__name__}) must be a LightningIndexer or a KPoolIndexer.")
 
     @overload
     def forward(
@@ -185,7 +208,7 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             The attention output and any requested KL, paired with the selection if requested.
 
         Raises:
-            ValueError: If the producer and consumer routing modes differ.
+            ValueError: If the producer and consumer routing modes differ or a KPool layer receives a pairwise bias.
         """
         batch, seq, _ = hidden_states.shape
         segments = None if varlen is None or varlen.max_seqlen == seq else varlen.segment_ids(seq)
@@ -209,6 +232,8 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             )
         elif self.indexer is not None:
             raise ValueError("Only a shared layer accepts an external selection.")
+        if routing.pools is not None and bias is not None:
+            raise ValueError("KPool takes document boundaries through varlen and does not support pairwise biases.")
         if routing.warmup != indexer_warmup:
             raise ValueError("Producer and consumer must use the same warm-up mode.")
         if indexer_warmup:
@@ -236,7 +261,7 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             dtype = (
                 torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else hidden_states.dtype
             )
-            mask = self._attention_mask(indices, bias, dtype)
+            mask = self._attention_mask(indices, bias, dtype, 4 if routing.pools is not None else 1)
         elif bias is not None:
             positions = torch.arange(seq, device=hidden_states.device)
             mask = bias.masked_fill(positions > positions[:, None], -torch.inf)
@@ -252,6 +277,7 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             observer = None
             if (
                 projections is not None
+                and routing.pools is None
                 and isinstance(mask, IndexedKeys)
                 and mask.bias is None
                 and indices is not None

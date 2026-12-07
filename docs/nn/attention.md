@@ -97,6 +97,14 @@ indexer_loss = torch.stack(losses).mean()
 
 For dense warm-up, obtain `(kl, route)` with `producer(x, rope, pack, indexer_warmup=True, return_routing=True)`. Each consumer takes its own layer input in `consumer.indexer_loss(x, rope, pack, routing=route)`. For attention alone, omit `return_indexer_loss` everywhere and unpack the producer result as `x, route`.
 
+#### Pooled Index Keys
+
+Set `index_kpool=4` on an MLA producer to rank complete four-token blocks by the pooled key of each block, learned per channel. `index_top_k` still counts tokens, so a budget of 2048 selects up to 512 blocks. Each query also attends to the zero to three visible tokens in its incomplete block. Blocks start anew at each packed document. Use `varlen` to separate documents. Pairwise attention biases are unsupported in this mode. [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)
+
+Set `absorb_kv_projection=True` to fold the key part of `kv_up_proj` into each query and attend to the shared KV latent. The layer then reads `kv_up_proj.weight` directly, so forward hooks and adapters of `kv_up_proj` do not apply. On H100, a fused bf16 kernel runs this mode for 16 heads, a 512-channel KV latent and 64 RoPE channels.
+
+The d9d auxiliary objective sums each teacher head's attention probabilities within each selected complete block, then averages over heads. The student learns this conditional distribution over blocks. During warm-up it learns over all complete blocks.
+
 ### Qwen Sparse Attention
 
 `QwenSparseAttention` routes each query to complete four-token blocks within its document. `token_budget` counts tokens: with `token_budget=2048`, it selects up to 512 blocks and includes up to three visible tokens from the current incomplete block. Use `return_indexer_loss=True` to receive the GQA output and the mean block-level KL. During dense distillation, `layer.indexer_loss(hidden_states, position_embeddings, varlen)` trains the indexer against all visible blocks. [Qwen3.8-Next technical report](https://arxiv.org/html/2608.30320v1#S2.SS1.SSS2)

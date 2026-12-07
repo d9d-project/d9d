@@ -1,3 +1,4 @@
+from d9d.nn.attention.dsa.kpool import KPoolIndexer
 from d9d.nn.attention.dsa.lightning_indexer import LightningIndexer
 from d9d.nn.attention.dsa.sparse_attention import DeepSeekSparseAttention
 from d9d.nn.attention.multi_head_latent import MultiHeadLatentAttention
@@ -26,6 +27,7 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
         sdpa_backend: AnySdpaBackendConfig | None = None,
         *,
         reuse_indices: bool = False,
+        index_kpool: int = 1,
         absorb_kv_projection: bool = False,
     ) -> None:
         """Constructs the ``MultiHeadLatentSparseAttention`` object.
@@ -43,6 +45,7 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
             index_head_dim: Per-head dimension of the lightning indexer (``d_I``).
             index_top_k: Number of tokens each query attends to after selection (``k``).
             rope_style: Rotary embedding layout style alignment.
+            index_kpool: Index individual tokens (1) or pool four normalized keys (4).
             reuse_indices: Receive the producer layer's selection and omit this layer's indexer.
             absorb_kv_projection: Attend to the shared KV latent with the key projection folded into each query
                 (see ``MultiHeadLatentAttention``). It pays off on H100 for 16 heads, a KV rank of 512, a RoPE
@@ -81,8 +84,14 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
         )
         # The indexer reuses the (cos, sin) embeddings of the main attention, so its RoPE
         # sub-vector spans the decoupled RoPE dimension of MLA, as in DeepSeek-V3.2.
+        if index_kpool not in {1, 4}:
+            raise ValueError(f"index_kpool ({index_kpool}) must be 1 or 4.")
         if reuse_indices:
             self.indexer = None
+        elif index_kpool == 4:
+            self.indexer = KPoolIndexer(
+                hidden_size, q_lora_rank or hidden_size, index_n_heads, index_head_dim, index_top_k
+            )
         else:
             self.indexer = LightningIndexer(
                 hidden_size=hidden_size,

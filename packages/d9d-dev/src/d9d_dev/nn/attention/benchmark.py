@@ -15,10 +15,22 @@ from d9d.nn.positional.rope import prepare_rotary_cos_sin_emb
 from d9d_kernel_dev.benchmark import measure
 
 
-def build_layer(name: str, budget: int):
+def build_layer(name: str, budget: int, index_kpool: int):
     if name == "mla":
         return MultiHeadLatentSparseAttention(
-            2048, 16, 128, 64, 128, 512, None, 1e-6, 8, 64, budget, RotaryEmbeddingStyle.HALF
+            2048,
+            16,
+            128,
+            64,
+            128,
+            512,
+            None,
+            1e-6,
+            8,
+            64,
+            budget,
+            RotaryEmbeddingStyle.HALF,
+            index_kpool=index_kpool,
         ), 2048
     common = {
         "hidden_size": 4096,
@@ -44,12 +56,15 @@ def main():
     parser.add_argument("--seq", type=int, default=262144)
     parser.add_argument("--budget", type=int, default=2048)
     parser.add_argument("--reps", type=int, default=10)
+    parser.add_argument("--index-kpool", type=int, choices=[1, 4], default=1, help="MLA index pooling factor")
     args = parser.parse_args()
+    if args.index_kpool != 1 and args.layer != "mla":
+        parser.error("--index-kpool requires --layer mla")
     os.environ.setdefault("D9D_BACKEND_AUTO_SDPA", '{"kind":"torch"}')
     torch.manual_seed(7)
     device = torch.device("cuda")
     dtype = torch.bfloat16
-    layer, hidden = build_layer(args.layer, args.budget)
+    layer, hidden = build_layer(args.layer, args.budget, args.index_kpool)
     layer = layer.to(device, dtype)
     layer.reset_parameters()
     x = torch.randn(1, args.seq, hidden, device=device, dtype=dtype, requires_grad=True)

@@ -12,7 +12,7 @@ from d9d_dev.nn.helper import check_grad_distance_all_local_dist, sync_grads_man
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("kind", ["gqa", "mla"])
+@pytest.mark.parametrize("kind", ["gqa", "mla", "kpool"])
 @pytest.mark.parametrize("shards", [4, 8])
 def test_sharded_training(kind, shards, dist_ctx_factory):
     ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=shards)))
@@ -36,6 +36,7 @@ def test_sharded_training(kind, shards, dist_ctx_factory):
                 v_head_dim=16,
                 kv_lora_rank=32,
                 q_lora_rank=16,
+                index_kpool=4 if kind == "kpool" else 1,
                 qk_down_norm_eps=1e-6,
             )
         ref = ref.cuda().bfloat16()

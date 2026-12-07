@@ -287,7 +287,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             ids = attention_mask.indices
             positions = torch.arange(q.size(1), device=q.device, dtype=ids.dtype)[:, None]
             causal = IndexedKeys(ids.masked_fill(ids > positions, -1), None, attention_mask.block_size)
-            result = causal.attend(latent_q, torch.cat((shared, k_rope), -1), shared, self._scaling)
+            result = causal.attend(latent_q, torch.cat((shared, k_rope), -1), self._kv_lora_rank, self._scaling)
             values = torch.einsum("bshr,hvr->bshv", result, wv).flatten(2)
             # An empty selection contributes zero even if a value projection weight is non-finite.
             values = values.masked_fill((causal.indices.amax(-1) < 0).unsqueeze(-1), 0.0)
