@@ -1,6 +1,6 @@
 [project]
 name = "d9d-pytree"
-version = "0.31.0"
+version = "0.32.0"
 description = "Typed traversal of nested tensor structures (PyTrees) in PyTorch, from the d9d training framework"
 authors = [
     {name = "Maksim Afanasev", email = "mr.applexz@gmail.com"}

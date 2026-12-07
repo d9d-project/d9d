@@ -1,6 +1,6 @@
 [project]
 name = "d9d-kernel"
-version = "0.31.0"
+version = "0.32.0"
 description = "GPU kernels for training in PyTorch, from the d9d training framework"
 authors = [
     {name = "Maksim Afanasev", email = "mr.applexz@gmail.com"}
@@ -17,7 +17,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "d9d-autograd==0.31.0",
+    "d9d-autograd==0.32.0",
     "torch>=2.14.0",
     "triton>=3.6.0",
 ]

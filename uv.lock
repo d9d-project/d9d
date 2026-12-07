@@ -1071,7 +1071,7 @@ wheels = [
 
 [[package]]
 name = "d9d"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "packages/d9d" }
 dependencies = [
     { name = "d9d-autograd" },
@@ -1145,7 +1145,7 @@ provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "track
 
 [[package]]
 name = "d9d-autograd"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "packages/d9d-autograd" }
 dependencies = [
     { name = "torch" },
@@ -1200,7 +1200,7 @@ requires-dist = [
 
 [[package]]
 name = "d9d-kernel"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "packages/d9d-kernel" }
 dependencies = [
     { name = "d9d-autograd" },
@@ -1238,7 +1238,7 @@ requires-dist = [
 
 [[package]]
 name = "d9d-pytree"
-version = "0.31.0"
+version = "0.32.0"
 source = { editable = "packages/d9d-pytree" }
 dependencies = [
     { name = "optree" },

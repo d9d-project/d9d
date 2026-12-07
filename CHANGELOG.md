@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.32.0 (2026-12-07)
+
+### Features
+
+- **kernel**: Replace Cut Cross-Entropy with a linear cross-entropy kernel
+  ([#192](https://github.com/d9d-project/d9d/pull/192),
+  [`cb4fd0d`](https://github.com/d9d-project/d9d/commit/cb4fd0d1a33a14813f7b94e8f9b538164908e159))
+
+### Performance Improvements
+
+- **kernel**: Compute only the enabled direction in the RMSNorm backward pass
+  ([#193](https://github.com/d9d-project/d9d/pull/193),
+  [`8dc6566`](https://github.com/d9d-project/d9d/commit/8dc6566d4d1fbe48b00205c53ab0440e9a55f148))
+
+
 ## v0.31.0 (2026-12-07)
 
 ### Features
