@@ -1,15 +1,13 @@
 # Benchmarks rms_norm against other implementations and saves the results for the docs. Run it from the root of
 # the repository with:
 #   uv run python -m d9d_kernel_dev.rms_norm.benchmark docs/kernel/benchmark
-import argparse
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 from d9d_kernel.rms_norm import rms_norm
 
-from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_benchmark
+from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, relative_l2, run_from_command_line
 from d9d_kernel_dev.rms_norm.reference_impl import rms_norm_liger_kernel, rms_norm_torch, rms_norm_torch_functional
 
 
@@ -51,8 +49,22 @@ class RmsNormBenchmark(KernelBenchmark):
         accesses = {Mode.forward: 2, Mode.backward: 3, Mode.forward_backward: 5}[mode]
         return accesses * element_bytes * x * config["hidden_size"]
 
+    def output_grad(self, out: torch.Tensor) -> torch.Tensor:
+        return torch.randn_like(out)
+
+    def reference(self, inputs: Mapping[str, Any], output_grad: torch.Tensor | None) -> dict[str, Any]:
+        requires_grad = output_grad is not None
+        x = inputs["x"].detach().float().requires_grad_(requires_grad)
+        weight = inputs["weight"].detach().float().requires_grad_(requires_grad)
+        out = rms_norm_torch(x, weight, eps=inputs["eps"], zero_centered=inputs["zero_centered"])
+        if output_grad is None:
+            return {"out": out}
+        out.backward(output_grad.float())
+        return {"out": out.detach(), "x": x.grad, "weight": weight.grad}
+
+    def errors(self, actual: Mapping[str, Any], reference: Mapping[str, Any]) -> dict[str, float]:
+        return {name: relative_l2(actual[name], value) for name, value in reference.items()}
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmarks rms_norm against other implementations.")
-    parser.add_argument("output_dir", type=Path, help="The directory of the results of all kernels.")
-    run_benchmark(RmsNormBenchmark(), parser.parse_args().output_dir)
+    run_from_command_line("Benchmarks rms_norm against other implementations.", [RmsNormBenchmark()])

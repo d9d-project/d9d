@@ -83,7 +83,8 @@ def measure(
     start of its first GPU operation to the end of its last one, as the CUDA profiler reports it.
 
     The GPU sleeps before each run while the host launches the callable, so the time is the time of the kernels
-    alone, as in a model whose host runs ahead of the GPU.
+    alone, as in a model whose host runs ahead of the GPU. A callable that waits for the GPU, e.g. in ``.item()``,
+    launches the rest of its kernels after the wait, and the time includes the gaps between them.
 
     Args:
         fn: The callable to time.
@@ -132,7 +133,7 @@ def measure(
         run()
 
     n_repeats = max(min_repeats, int(repeat_ms / estimate_ms))
-    while True:
+    for _ in range(2):
         torch.cuda.synchronize()
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as profiler:
             host_ms = [run() for _ in range(n_repeats)]
@@ -141,7 +142,8 @@ def measure(
                 flush.sum()
             torch.cuda.synchronize()
         # The profiler slows down the host. If the host launched fn slower than the GPU slept, the GPU waited for it,
-        # so the runs repeat with a longer sleep.
+        # so the runs repeat once with twice the sleep. If the host is still slower, fn waits for the GPU itself, e.g.
+        # in .item(), so its host time grows with the sleep and no sleep hides its launches. Then the runs stand.
         slow_host_ms = sorted(host_ms)[int(0.9 * (len(host_ms) - 1))]
         if slow_host_ms < sleep_ms:
             break
