@@ -1,0 +1,300 @@
+{
+ "kernel": "msa_index_scores",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Query throughput",
+  "unit": "queries/s"
+ },
+ "x_name": "sequence_length",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 17370000.0,
+     "low": 17180000.0,
+     "high": 17460000.0,
+     "ms": 0.05895,
+     "extra_mib": 2.035,
+     "errors": {
+      "out": 1.391e-07
+     }
+    },
+    {
+     "x": 2048,
+     "value": 22080000.0,
+     "low": 21960000.0,
+     "high": 22190000.0,
+     "ms": 0.09274,
+     "extra_mib": 4.07,
+     "errors": {
+      "out": 1.397e-07
+     }
+    },
+    {
+     "x": 4096,
+     "value": 34200000.0,
+     "low": 34030000.0,
+     "high": 34360000.0,
+     "ms": 0.1198,
+     "extra_mib": 8.141,
+     "errors": {
+      "out": 1.395e-07
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 24920000.0,
+     "low": 24600000.0,
+     "high": 25320000.0,
+     "ms": 0.04109,
+     "extra_mib": 10.0,
+     "errors": {
+      "out": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 30490000.0,
+     "low": 30090000.0,
+     "high": 31030000.0,
+     "ms": 0.06717,
+     "extra_mib": 28.0,
+     "errors": {
+      "out": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 22700000.0,
+     "low": 22610000.0,
+     "high": 22800000.0,
+     "ms": 0.1805,
+     "extra_mib": 88.0,
+     "errors": {
+      "out": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 17300000.0,
+     "low": 17090000.0,
+     "high": 17460000.0,
+     "ms": 0.0592,
+     "extra_mib": 1.25,
+     "errors": {
+      "out": 1.394e-07,
+      "q": 0.001659,
+      "k": 2.449e-06
+     }
+    },
+    {
+     "x": 2048,
+     "value": 20780000.0,
+     "low": 20610000.0,
+     "high": 20920000.0,
+     "ms": 0.09854,
+     "extra_mib": 2.5,
+     "errors": {
+      "out": 1.387e-07,
+      "q": 0.00166,
+      "k": 2.462e-06
+     }
+    },
+    {
+     "x": 4096,
+     "value": 23050000.0,
+     "low": 22930000.0,
+     "high": 23180000.0,
+     "ms": 0.1777,
+     "extra_mib": 5.0,
+     "errors": {
+      "out": 1.384e-07,
+      "q": 0.001658,
+      "k": 2.479e-06
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "backward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 15850000.0,
+     "low": 15750000.0,
+     "high": 15990000.0,
+     "ms": 0.06459,
+     "extra_mib": 6.0,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001658,
+      "k": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 19130000.0,
+     "low": 19000000.0,
+     "high": 19270000.0,
+     "ms": 0.1071,
+     "extra_mib": 20.0,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001664,
+      "k": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 15160000.0,
+     "low": 15120000.0,
+     "high": 15190000.0,
+     "ms": 0.2701,
+     "extra_mib": 72.0,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001658,
+      "k": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward_backward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 8637000.0,
+     "low": 8586000.0,
+     "high": 8689000.0,
+     "ms": 0.1186,
+     "extra_mib": 3.285,
+     "errors": {
+      "out": 1.391e-07,
+      "q": 0.001667,
+      "k": 2.463e-06
+     }
+    },
+    {
+     "x": 2048,
+     "value": 10870000.0,
+     "low": 10820000.0,
+     "high": 10900000.0,
+     "ms": 0.1885,
+     "extra_mib": 6.57,
+     "errors": {
+      "out": 1.388e-07,
+      "q": 0.001654,
+      "k": 2.46e-06
+     }
+    },
+    {
+     "x": 4096,
+     "value": 13990000.0,
+     "low": 13940000.0,
+     "high": 14040000.0,
+     "ms": 0.2928,
+     "extra_mib": 13.14,
+     "errors": {
+      "out": 1.394e-07,
+      "q": 0.001659,
+      "k": 2.478e-06
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward_backward",
+   "config": {
+    "block_size": 128,
+    "blocks": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 9949000.0,
+     "low": 9866000.0,
+     "high": 10030000.0,
+     "ms": 0.1029,
+     "extra_mib": 16.5,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001655,
+      "k": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 11770000.0,
+     "low": 11680000.0,
+     "high": 11850000.0,
+     "ms": 0.174,
+     "extra_mib": 49.0,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001656,
+      "k": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 9062000.0,
+     "low": 9039000.0,
+     "high": 9085000.0,
+     "ms": 0.452,
+     "extra_mib": 162.0,
+     "errors": {
+      "out": 0.0,
+      "q": 0.001657,
+      "k": 0.0
+     }
+    }
+   ]
+  }
+ ]
+}

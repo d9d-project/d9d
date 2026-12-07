@@ -1,0 +1,108 @@
+{
+ "kernel": "qsa_block_scores",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Query throughput",
+  "unit": "queries/s"
+ },
+ "x_name": "sequence_length",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "block_size": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 240600000.0,
+     "low": 237000000.0,
+     "high": 244300000.0,
+     "ms": 0.004256,
+     "extra_mib": 1.0,
+     "errors": {
+      "scores": 1.257e-07,
+      "mask_mismatch": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 238800000.0,
+     "low": 237000000.0,
+     "high": 241500000.0,
+     "ms": 0.008576,
+     "extra_mib": 4.0,
+     "errors": {
+      "scores": 1.265e-07,
+      "mask_mismatch": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 186900000.0,
+     "low": 182100000.0,
+     "high": 190800000.0,
+     "ms": 0.02192,
+     "extra_mib": 16.0,
+     "errors": {
+      "scores": 1.257e-07,
+      "mask_mismatch": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward",
+   "config": {
+    "block_size": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 19420000.0,
+     "low": 19240000.0,
+     "high": 19570000.0,
+     "ms": 0.05274,
+     "extra_mib": 8.0,
+     "errors": {
+      "scores": 0.0,
+      "mask_mismatch": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 22330000.0,
+     "low": 22210000.0,
+     "high": 22470000.0,
+     "ms": 0.09171,
+     "extra_mib": 32.0,
+     "errors": {
+      "scores": 0.0,
+      "mask_mismatch": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 13860000.0,
+     "low": 13810000.0,
+     "high": 13890000.0,
+     "ms": 0.2956,
+     "extra_mib": 128.0,
+     "errors": {
+      "scores": 0.0,
+      "mask_mismatch": 0.0
+     }
+    }
+   ]
+  }
+ ]
+}
