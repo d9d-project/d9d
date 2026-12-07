@@ -2,7 +2,8 @@
 //
 // A fence holds JSON: {"data": "<kernel>/<device>.json", "mode": "forward", "config": {"hidden_size": 4096}}.
 // The data path is relative to docs/kernel/benchmark/, where d9d_kernel_dev.benchmark saves the results.
-// With "metric": "memory", the chart shows the extra memory of a call instead of the metric of the benchmark.
+// With "metric": "memory", the chart shows the extra memory of a call instead of the metric of the benchmark. With
+// "metric": "error" and "error": "<name>", it shows the named error of a call against the reference.
 
 const ECHARTS_URL = "https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js";
 
@@ -15,9 +16,20 @@ const MODE_NAMES = { forward: "forward pass", backward: "backward pass", forward
 function chartMetric(results, spec) {
   switch (spec.metric) {
     case undefined:
-      return { field: "value", name: results.metric.name.toLowerCase(), unit: results.metric.unit, better: "higher" };
+      return {
+        value: (point) => point.value,
+        name: results.metric.name.toLowerCase(),
+        unit: results.metric.unit,
+        better: "higher",
+        axis: "value",
+      };
     case "memory":
-      return { field: "extra_mib", name: "extra memory", unit: "MiB", better: "lower" };
+      return { value: (point) => point.extra_mib, name: "extra memory", unit: "MiB", better: "lower", axis: "value" };
+    case "error":
+      if (spec.error === undefined) {
+        throw new Error('"metric": "error" needs "error": "<name>"');
+      }
+      return { value: (point) => point.errors?.[spec.error], name: `${spec.error} error`, unit: "", better: "lower", axis: "log" };
     default:
       throw new Error(`unknown metric (${spec.metric})`);
   }
@@ -105,7 +117,12 @@ function chartOption(results, spec, colors) {
       backgroundColor: colors.background,
       borderColor: colors.grid,
       textStyle: { color: colors.text, fontFamily: colors.font },
-      valueFormatter: (value) => (value === undefined ? "-" : `${value.toFixed(1)} ${unit}`),
+      valueFormatter: (value) => {
+        if (value === undefined) {
+          return "-";
+        }
+        return metric.axis === "log" ? value.toExponential(1) : `${value.toFixed(1)} ${unit}`;
+      },
     },
     toolbox: {
       right: 0,
@@ -122,7 +139,7 @@ function chartOption(results, spec, colors) {
       axisLabel: { color: colors.textLight },
     },
     yAxis: {
-      type: "value",
+      type: metric.axis,
       name: unit,
       nameTextStyle: { color: colors.textLight, align: "left" },
       axisLabel: { color: colors.textLight },
@@ -131,7 +148,7 @@ function chartOption(results, spec, colors) {
     series: series.map((entry) => {
       const isD9d = entry.provider === D9D_PROVIDER;
       const color = isD9d ? colors.accent : PROVIDER_COLORS[paletteIndex++ % PROVIDER_COLORS.length];
-      const byX = new Map(entry.points.map((point) => [point.x, point[metric.field]]));
+      const byX = new Map(entry.points.map((point) => [point.x, metric.value(point)]));
       return {
         name: entry.provider,
         type: "line",

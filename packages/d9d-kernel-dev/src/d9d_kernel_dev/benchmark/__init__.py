@@ -6,6 +6,7 @@ from .runner import (
     KernelBenchmark,
     Metric,
     Mode,
+    relative_l2,
     run_benchmark,
     run_from_command_line,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "Mode",
     "Timing",
     "measure",
+    "relative_l2",
     "run_benchmark",
     "run_from_command_line",
 ]

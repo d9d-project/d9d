@@ -54,8 +54,9 @@ COMPUTE_THROUGHPUT = Metric(name="Compute throughput", unit="TFLOPS", scale=1e-1
 class KernelBenchmark(abc.ABC):
     """Abstract base class for the benchmark of one kernel against other implementations.
 
-    A subclass sets the class attributes and builds the inputs. The runner times every provider on every point
-    of the grid: each mode, each configuration and each value on the x axis.
+    A subclass sets the class attributes, builds the inputs and computes the reference result. The runner times
+    every provider on every point of the grid: each mode, each configuration and each value on the x axis. It also
+    measures the extra memory of a call and compares the result of a call with the reference.
 
     Attributes:
         name: The name of the kernel. It names the directory of the results.
@@ -75,7 +76,7 @@ class KernelBenchmark(abc.ABC):
     x_name: str
     x_values: Sequence[int]
     configs: Sequence[Mapping[str, int]]
-    providers: Mapping[str, Callable[..., torch.Tensor]]
+    providers: Mapping[str, Callable[..., Any]]
 
     @abc.abstractmethod
     def build_inputs(self, x: int, config: Mapping[str, int], requires_grad: bool) -> dict[str, Any]:
@@ -85,9 +86,44 @@ class KernelBenchmark(abc.ABC):
     def work(self, mode: Mode, x: int, config: Mapping[str, int]) -> float:
         """Returns the work of one call in the unit of the metric before scaling, e.g. bytes or FLOPs."""
 
+    @abc.abstractmethod
+    def output_grad(self, out: torch.Tensor) -> torch.Tensor:
+        """Returns the gradient of the output that the backward pass gets."""
+
+    @abc.abstractmethod
+    def reference(self, inputs: Mapping[str, Any], output_grad: torch.Tensor | None) -> dict[str, Any]:
+        """Computes the result for the inputs of one point in a higher precision.
+
+        Args:
+            inputs: The inputs that the providers get.
+            output_grad: The gradient of the output, or ``None`` in the forward mode.
+
+        Returns:
+            The output under ``"out"`` and, with ``output_grad``, the gradient of each input that requires grad,
+            under the name of the input.
+        """
+
+    @abc.abstractmethod
+    def errors(self, actual: Mapping[str, Any], reference: Mapping[str, Any]) -> dict[str, float]:
+        """Compares the result of a provider with the reference, as named errors, e.g. ``{"weight": 2e-3}``.
+
+        Args:
+            actual: The result of the provider, with the keys of ``reference()``.
+            reference: The result of ``reference()``.
+
+        Returns:
+            The errors by name.
+        """
+
+
+def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
+    """Computes the relative L2 error of a tensor, ``|actual - reference| / |reference|``, over all elements."""
+    reference = reference.double()
+    return ((actual.double() - reference).norm() / reference.norm()).item()
+
 
 def _step(
-    fn: Callable[..., torch.Tensor], mode: Mode, inputs: dict[str, Any]
+    fn: Callable[..., Any], mode: Mode, inputs: dict[str, Any], grad: torch.Tensor | None
 ) -> tuple[Callable[[], object], Callable[[], None] | None]:
     # Returns the callable to time and the setup that runs before each call.
     leaves = [value for value in inputs.values() if isinstance(value, torch.Tensor) and value.requires_grad]
@@ -106,13 +142,24 @@ def _step(
             return forward, None
         case Mode.backward:
             out = fn(**inputs)
-            grad = torch.randn_like(out)
             return lambda: out.backward(grad, retain_graph=True), drop_grads
         case Mode.forward_backward:
-            grad = torch.randn_like(fn(**inputs))
             return lambda: fn(**inputs).backward(grad), drop_grads
         case _:
             raise ValueError(f"Unknown mode ({mode}).")
+
+
+def _result(fn: Callable[..., Any], inputs: dict[str, Any], grad: torch.Tensor | None) -> dict[str, Any]:
+    # Returns the output and, with a gradient of the output, the gradients of the inputs, as reference() does.
+    if grad is None:
+        with torch.no_grad():
+            return {"out": fn(**inputs)}
+    leaves = {name: value for name, value in inputs.items() if isinstance(value, torch.Tensor) and value.requires_grad}
+    for leaf in leaves.values():
+        leaf.grad = None
+    out = fn(**inputs)
+    out.backward(grad)
+    return {"out": out.detach(), **{name: leaf.grad for name, leaf in leaves.items()}}
 
 
 def _extra_memory_bytes(step: Callable[[], object], setup: Callable[[], None] | None) -> int:
@@ -128,17 +175,44 @@ def _extra_memory_bytes(step: Callable[[], object], setup: Callable[[], None] | 
     return torch.cuda.max_memory_allocated() - allocated
 
 
+@dataclasses.dataclass(frozen=True)
+class _Measurement:
+    timing: Timing
+    extra_memory_bytes: int
+    errors: dict[str, float]
+
+
+def _copy(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    return None if tensor is None else tensor.clone()
+
+
+def _measure(benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]) -> _Measurement:
+    fn = benchmark.providers[provider]
+    inputs = benchmark.build_inputs(x, config, requires_grad=mode != Mode.forward)
+    grad = None
+    if mode != Mode.forward:
+        with torch.no_grad():
+            grad = benchmark.output_grad(fn(**inputs))
+    # Some providers write the input gradient into the output gradient, e.g. Liger Kernel with in_place=True, so the
+    # timed runs and the compared run get copies, and the reference gets the original.
+    step, setup = _step(fn, mode, inputs, _copy(grad))
+    timing = measure(step, setup=setup)
+    extra_memory_bytes = _extra_memory_bytes(step, setup)
+    # The graph of the backward mode would stay alive next to the result and the reference.
+    del step, setup
+    errors = benchmark.errors(_result(fn, inputs, _copy(grad)), benchmark.reference(inputs, grad))
+    return _Measurement(timing=timing, extra_memory_bytes=extra_memory_bytes, errors=errors)
+
+
 def _measure_point(
     benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]
-) -> tuple[Timing, int] | None:
-    # Returns the run time and the extra memory of one call, or None if the provider ran out of memory.
+) -> _Measurement | None:
+    # Returns None if the provider or the reference ran out of memory.
     # Without the reset, torch.compile() reuses the kernels it tuned for the first shape.
     torch.compiler.reset()
     torch.cuda.empty_cache()
     try:
-        inputs = benchmark.build_inputs(x, config, requires_grad=mode != Mode.forward)
-        step, setup = _step(benchmark.providers[provider], mode, inputs)
-        return measure(step, setup=setup), _extra_memory_bytes(step, setup)
+        return _measure(benchmark, provider, mode, x, config)
     except torch.OutOfMemoryError:
         return None
 
@@ -153,12 +227,12 @@ def _device_slug(device_name: str) -> str:
 
 def _time_point(
     benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]
-) -> dict[str, float] | None:
+) -> dict[str, Any] | None:
     # Returns the point of the results, or None if the provider ran out of memory.
     measured = _measure_point(benchmark, provider, mode, x, config)
     if measured is None:
         return None
-    timing, extra_memory_bytes = measured
+    timing = measured.timing
     work = benchmark.work(mode, x, config) * benchmark.metric.scale
     return {
         "x": x,
@@ -166,7 +240,8 @@ def _time_point(
         "low": _round(work / (timing.high_ms * 1e-3)),
         "high": _round(work / (timing.low_ms * 1e-3)),
         "ms": _round(timing.median_ms),
-        "extra_mib": _round(extra_memory_bytes / 2**20),
+        "extra_mib": _round(measured.extra_memory_bytes / 2**20),
+        "errors": {name: _round(error) for name, error in measured.errors.items()},
     }
 
 
@@ -192,8 +267,9 @@ def _saved_points(path: Path) -> dict[tuple[str, str, tuple[tuple[str, int], ...
 def run_benchmark(benchmark: KernelBenchmark, output_dir: Path, resume: bool = False) -> Path:
     """Times every provider on the grid of a benchmark, prints the results and saves them.
 
-    Each point also holds the extra memory of one call: its peak over the memory of the inputs, in MiB. The results
-    are saved after each point, so an interrupted run keeps the points that it timed.
+    Each point also holds the extra memory of one call, its peak over the memory of the inputs in MiB, and the errors
+    of one call against ``reference()``. The results are saved after each point, so an interrupted run keeps the
+    points that it timed.
 
     Args:
         benchmark: The benchmark to run.
@@ -250,7 +326,8 @@ def run_benchmark(benchmark: KernelBenchmark, output_dir: Path, resume: bool = F
                     table[x].append(f"{point['value']:>16.1f}")
                     # ruff: ignore[print] - the benchmark reports its progress
                     print(
-                        f"{progress} {point['value']} {unit}, {point['ms']} ms, {point.get('extra_mib')} MiB, {status}",
+                        f"{progress} {point['value']} {unit}, {point['ms']} ms, {point.get('extra_mib')} MiB, "
+                        f"errors {point.get('errors')}, {status}",
                         flush=True,
                     )
                     _save(path, results)

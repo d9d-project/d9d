@@ -4,18 +4,30 @@ from typing import ClassVar
 import pytest
 import torch
 
-from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_benchmark
+from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, relative_l2, run_benchmark
+
+
+class _InPlaceDouble(torch.autograd.Function):
+    # Writes the input gradient into the output gradient, as Liger Kernel does.
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.mul_(2)
 
 
 class _DoubleBenchmark(KernelBenchmark):
     name = "double"
     dtype = torch.float32
     metric = MEMORY_THROUGHPUT
-    modes = (Mode.forward,)
+    modes = (Mode.forward_backward,)
     x_name = "n"
     x_values = (1024, 2048)
     configs = ({"width": 64},)
-    providers: ClassVar = {"first": lambda x: x * 2, "second": lambda x: x + x}
+    # The second provider is off by 1e-3 relative to the reference, in its output and in its gradient.
+    providers: ClassVar = {"exact": lambda x: x * 2, "off": lambda x: x * 2.002, "in_place": _InPlaceDouble.apply}
 
     def __init__(self, fail_at=None):
         self.timed = []
@@ -25,10 +37,19 @@ class _DoubleBenchmark(KernelBenchmark):
         if (x, len(self.timed)) == self._fail_at:
             raise KeyboardInterrupt
         self.timed.append(x)
-        return {"x": torch.randn(x, config["width"], device="cuda")}
+        return {"x": torch.randn(x, config["width"], device="cuda", requires_grad=requires_grad)}
 
     def work(self, mode, x, config):
         return 2 * x * config["width"] * 4
+
+    def output_grad(self, out):
+        return torch.randn_like(out)
+
+    def reference(self, inputs, output_grad):
+        return {"out": inputs["x"].detach() * 2, "x": output_grad * 2}
+
+    def errors(self, actual, reference):
+        return {name: relative_l2(actual[name], value) for name, value in reference.items()}
 
 
 def _points(path):
@@ -43,17 +64,20 @@ def test_run_benchmark_saves_each_point_and_resumes(tmp_path):
         run_benchmark(_DoubleBenchmark(fail_at=(2048, 3)), tmp_path)
     path = next((tmp_path / "double").glob("*.json"))
     interrupted = _points(path)
-    assert set(interrupted) == {("first", 1024), ("first", 2048), ("second", 1024)}
+    assert set(interrupted) == {("exact", 1024), ("exact", 2048), ("off", 1024)}
 
     resumed = _DoubleBenchmark()
     run_benchmark(resumed, tmp_path, resume=True)
-    assert resumed.timed == [2048]
+    assert resumed.timed == [2048, 1024, 2048]
     points = _points(path)
-    assert set(points) == {*interrupted, ("second", 2048)}
+    assert set(points) == {*interrupted, ("off", 2048), ("in_place", 1024), ("in_place", 2048)}
     assert all(points[key] == point for key, point in interrupted.items())
 
     fresh = _DoubleBenchmark()
     run_benchmark(fresh, tmp_path)
-    assert fresh.timed == [1024, 2048, 1024, 2048]
-    # Each provider allocates only its fp32 output.
-    assert all(point["extra_mib"] == x * 64 * 4 / 2**20 for (_, x), point in _points(path).items())
+    assert fresh.timed == [1024, 2048] * 3
+    for (provider, x), point in _points(path).items():
+        # A call allocates its output and the gradient of its input.
+        assert point["extra_mib"] == 2 * x * 64 * 4 / 2**20
+        expected = 1e-3 if provider == "off" else 0.0
+        assert point["errors"] == pytest.approx({"out": expected, "x": expected}, abs=1e-6)
