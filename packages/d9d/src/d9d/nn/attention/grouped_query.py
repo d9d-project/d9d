@@ -10,7 +10,7 @@ from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AttentionWindow, self_attention
 from .sdpa.backend import AnySdpaBackendConfig, EagerSdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from .selected import selected_self_attention
-from .types import VarlenMetadata
+from .types import KeySelection, VarlenMetadata
 
 
 class GroupedQueryAttention(nn.Module, ModuleLateInit):
@@ -176,7 +176,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
         *,
-        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        attention_mask: torch.Tensor | IndexedKeys | KeySelection | None = None,
         return_query_key: Literal[False] = False,
     ) -> torch.Tensor: ...
 
@@ -187,7 +187,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
         *,
-        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        attention_mask: torch.Tensor | IndexedKeys | KeySelection | None = None,
         return_query_key: Literal[True],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
@@ -197,7 +197,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         varlen: VarlenMetadata | None,
         *,
-        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        attention_mask: torch.Tensor | IndexedKeys | KeySelection | None = None,
         return_query_key: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Computes the attention operation.
@@ -208,7 +208,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
                 ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
             varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
                 attention is block-diagonal over the segments.
-            attention_mask: A dense mask or additive bias, or the selected keys of an ``IndexedKeys``.
+            attention_mask: A dense mask or additive bias, the selected keys of an ``IndexedKeys``, or a
+                ``KeySelection`` that attends by itself, e.g. ``MiniMaxBlocks``.
             return_query_key: Also return the rotated queries and keys for attention distillation.
 
         Returns:
@@ -219,21 +220,26 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         query_states, key_states, value_states = self._project_qkv(hidden_states, position_embeddings)
 
-        if attention_mask is None:
-            outputs = self_attention(
-                query_states, key_states, value_states, varlen, self._window, self._scaling, self.kernel
-            )
-        else:
-            outputs = selected_self_attention(
-                query_states,
-                key_states,
-                value_states,
-                attention_mask,
-                varlen,
-                self._window,
-                self._scaling,
-                eager=self._eager_selection,
-            )
+        match attention_mask:
+            case None:
+                outputs = self_attention(
+                    query_states, key_states, value_states, varlen, self._window, self._scaling, self.kernel
+                )
+            case torch.Tensor() | IndexedKeys():
+                outputs = selected_self_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask,
+                    varlen,
+                    self._window,
+                    self._scaling,
+                    eager=self._eager_selection,
+                )
+            case _:
+                outputs = attention_mask.attend(
+                    query_states, key_states, value_states, self._scaling, varlen, self._window
+                )
         outputs = outputs.reshape(*input_shape, -1)
 
         if self.gate_proj is not None:
