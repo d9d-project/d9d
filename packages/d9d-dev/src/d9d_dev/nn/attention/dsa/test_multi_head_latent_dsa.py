@@ -35,7 +35,9 @@ def _position_embeddings() -> tuple[torch.Tensor, torch.Tensor]:
     return cos.unsqueeze(0).expand(_BATCH, -1, -1), sin.unsqueeze(0).expand(_BATCH, -1, -1)
 
 
-def _build_mla_dsa(top_k: int, q_lora_rank: int | None = None) -> MultiHeadLatentSparseAttention:
+def _build_mla_dsa(
+    top_k: int, q_lora_rank: int | None = None, *, reuse_indices: bool = False
+) -> MultiHeadLatentSparseAttention:
     torch.manual_seed(42)
     module = MultiHeadLatentSparseAttention(
         hidden_size=_HIDDEN,
@@ -51,6 +53,7 @@ def _build_mla_dsa(top_k: int, q_lora_rank: int | None = None) -> MultiHeadLaten
         index_top_k=top_k,
         rope_style=RotaryEmbeddingStyle.HALF,
         sdpa_backend=EagerSdpaBackendConfig(),
+        reuse_indices=reuse_indices,
     ).to(device=_DEVICE, dtype=_DTYPE)
     module.reset_parameters()
     return module
@@ -232,7 +235,7 @@ def test_projection_hooks_keep_the_rotary_inputs_and_order() -> None:
     assert_close(q[..., _QK_NOPE_HEAD_DIM:], normal[..., _QK_NOPE_HEAD_DIM:] + raw[..., _QK_NOPE_HEAD_DIM:])
 
 
-def _hopper_latent_inputs(dtype: torch.dtype):
+def _hopper_latent_inputs(dtype: torch.dtype, *, pooled: bool = False):
     from d9d_kernel.dsa import IndexedKeys
 
     torch.manual_seed(18)
@@ -247,13 +250,21 @@ def _hopper_latent_inputs(dtype: torch.dtype):
     )
     positions = torch.arange(seq, device=x.device, dtype=torch.int32)
     ids = positions[:, None] - torch.arange(2048, device=x.device, dtype=positions.dtype)
+    if pooled:
+        from d9d.nn.attention.qsa.routing import Microblocks
+
+        layout = Microblocks.build(seq, x.device, None)
+        groups = layout.hi[:, None] - 1 - torch.arange(512, device=x.device, dtype=torch.int32)
+        indices = layout.tokens(groups.clamp_min_(-1).unsqueeze(0), 0)
+        return layer, x, rope, IndexedKeys(indices, None, block_size=4)
     return layer, x, rope, IndexedKeys(ids.clamp_min_(-1).unsqueeze(0), None)
 
 
 @pytest.mark.local
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="Hopper")
-def test_latent_selection_preserves_projected_states_and_gradients() -> None:
-    layer, x, rope, mask = _hopper_latent_inputs(torch.bfloat16)
+@pytest.mark.parametrize("pooled", [False, True])
+def test_latent_selection_preserves_projected_states_and_gradients(pooled: bool) -> None:
+    layer, x, rope, mask = _hopper_latent_inputs(torch.bfloat16, pooled=pooled)
     inputs = (x, *layer.parameters())
 
     def run() -> tuple[torch.Tensor, ...]:
@@ -305,3 +316,54 @@ def test_latent_selection_empty_rows_with_nonfinite_value_weights() -> None:
         output = layer(x, rope, attention_mask=mask)
     assert_close(output[:, :2], torch.zeros_like(output[:, :2]), rtol=0, atol=0)
     assert output[:, 2].isnan().all()
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("top_k", [3, _SEQ])
+def test_shared_indices_train_on_consumer_attention(top_k: int) -> None:
+    producer = _build_mla_dsa(top_k)
+    consumer = _build_mla_dsa(top_k, reuse_indices=True)
+    rope = _position_embeddings()
+    x = torch.randn(_BATCH, _SEQ, _HIDDEN, device=_DEVICE, requires_grad=True)
+    y = torch.randn_like(x, requires_grad=True)
+    (_, _), route = producer(x, rope, return_indexer_loss=True, return_routing=True)
+    out, kl = consumer(y, rope, routing=route, return_indexer_loss=True)
+    from d9d.nn.attention.dsa.loss import indexer_kl_loss
+    from d9d_kernel.dsa import IndexedKeys
+
+    mask = None if route.indices is None else IndexedKeys(route.indices, None).dense_mask(y.dtype)
+    expected, q, k = consumer.attention(y, rope, attention_mask=mask, return_query_key=True)
+    assert producer.indexer is not None
+    target = indexer_kl_loss(
+        producer.indexer,
+        x.detach(),
+        q.detach(),
+        k.detach(),
+        consumer.attention.scaling,
+        None,
+        rope,
+        selected_indices=route.indices,
+    )
+    assert_close(out, expected)
+    assert_close(kl, target)
+    params = tuple(producer.indexer.parameters())
+    for actual, ref in zip(torch.autograd.grad(kl, params), torch.autograd.grad(target, params), strict=True):
+        assert_close(actual, ref)
+    assert consumer.indexer is None
+    with pytest.raises(ValueError, match="requires routing"):
+        consumer(y, rope)
+
+
+@pytest.mark.local
+def test_shared_warmup_route_cannot_be_used_for_sparse_attention() -> None:
+    from d9d.nn.attention import VarlenMetadata
+
+    producer = _build_mla_dsa(3)
+    consumer = _build_mla_dsa(3, reuse_indices=True)
+    rope = tuple(v[:1] for v in _position_embeddings())
+    x = torch.randn(1, _SEQ, _HIDDEN, device=_DEVICE)
+    pack = VarlenMetadata(torch.tensor([0, 3, _SEQ], device=_DEVICE, dtype=torch.int32), _SEQ - 3)
+    _, route = producer(x, rope, pack, indexer_warmup=True, return_routing=True)
+    assert torch.isfinite(consumer.indexer_loss(x, rope, pack, routing=route))
+    with pytest.raises(ValueError, match="same warm-up mode"):
+        consumer(x, rope, pack, routing=route)

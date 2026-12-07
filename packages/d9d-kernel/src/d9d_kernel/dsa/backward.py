@@ -1,5 +1,9 @@
 """Gradients of attention over the selected key indices."""
 
+from collections.abc import Callable
+from typing import cast
+
+import torch
 import triton
 import triton.language as tl
 
@@ -181,3 +185,199 @@ def _backward_group(
     else:
         partial_row = batch * QUERY_CHUNK + local_query
         tl.atomic_add(Dq + (partial_row * H + heads[:, None]) * D + dims[None, :], dq, q_mask, sem="relaxed")
+
+
+@triton.jit
+def _backward_latent(
+    Q: tl.tensor,
+    K: tl.tensor,
+    Idx: tl.tensor,
+    Out: tl.tensor,
+    Lse: tl.tensor,
+    Grad: tl.tensor,
+    Dq: tl.tensor,
+    Dk: tl.tensor,
+    S: tl.constexpr,
+    COUNT: tl.constexpr,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
+    GS: tl.constexpr,
+    SCALE: tl.constexpr,
+    TILE: tl.constexpr,
+    BANDS: tl.constexpr,
+    Bounds: tl.tensor | None = None,
+    Ds: tl.tensor | None = None,
+):
+    query = tl.program_id(0).to(tl.int64)
+    if Bounds is None:
+        batch = tl.program_id(1).to(tl.int64)
+        begin, end = 0, COUNT
+    else:
+        # The key-range schedule runs on a single batch row.
+        batch = tl.full((), 0, tl.int64)
+        band = tl.program_id(1)
+        offsets = Bounds + query * (BANDS + 1) + band
+        begin, end = tl.load(offsets), tl.load(offsets + 1)
+        if begin == end:
+            return
+    row = batch * S + query
+    heads = tl.arange(0, 16).to(tl.int64)
+    latent = tl.arange(0, 512).to(tl.int64)
+    rotary = 512 + tl.arange(0, 64).to(tl.int64)
+    q_ptr = Q + batch * QS[0] + query * QS[1] + heads[:, None] * QS[2]
+    q = tl.load(q_ptr + latent[None, :] * QS[3])
+    q_rope = tl.load(q_ptr + rotary[None, :] * QS[3])
+    grad_ptr = Grad + batch * GS[0] + query * GS[1] + heads[:, None] * GS[2]
+    grad = tl.load(grad_ptr + latent[None, :] * GS[3])
+    out = tl.load(Out + (row * 16 + heads[:, None]) * 512 + latent[None, :])
+    delta = tl.sum(grad.to(tl.float32) * out.to(tl.float32), 1)
+    lse = tl.load(Lse + row * 16 + heads)
+    dq = tl.full((16, 512), 0, tl.float32)
+    dq_rope = tl.full((16, 64), 0, tl.float32)
+    for start in range(begin, end, TILE):
+        slots = start + tl.arange(0, TILE)
+        keys = tl.load(Idx + row * COUNT + slots, slots < end, -1).to(tl.int64)
+        valid = (keys >= 0) & (keys < S)
+        key_ptr = K + batch * KS[0] + keys[:, None] * KS[1]
+        k = tl.load(key_ptr + latent[None, :] * KS[3], valid[:, None], 0)
+        k_rope = tl.load(key_ptr + rotary[None, :] * KS[3], valid[:, None], 0)
+        logits = tl.dot(q_rope, tl.trans(k_rope), tl.dot(q, tl.trans(k))) * SCALE
+        prob = tl.exp(tl.where(valid[None, :], logits - lse[:, None], -float("inf")))
+        ds = (prob * (tl.dot(grad, tl.trans(k)) - delta[:, None]) * SCALE).to(q.dtype)
+        if Bounds is None:
+            dq = tl.dot(ds, k, dq)
+            dq_rope = tl.dot(ds, k_rope, dq_rope)
+        else:
+            score_row = (query * 16 + heads[:, None]) * COUNT
+            tl.store(Ds + score_row + slots[None, :], ds, slots[None, :] < end)
+        # Values are the latent prefix of K. Reduce both paths into the same FP32 accumulator.
+        dk = tl.dot(tl.trans(prob.to(grad.dtype)), grad, tl.dot(tl.trans(ds), q))
+        dk_rope = tl.dot(tl.trans(ds), q_rope)
+        dst = Dk + (batch * S + keys[:, None]) * 576
+        tl.atomic_add(dst + latent[None, :], dk, valid[:, None], sem="relaxed")
+        tl.atomic_add(dst + rotary[None, :], dk_rope, valid[:, None], sem="relaxed")
+    if Bounds is None:
+        dst_q = Dq + (row * 16 + heads[:, None]) * 576
+        tl.store(dst_q + latent[None, :], dq)
+        tl.store(dst_q + rotary[None, :], dq_rope)
+
+
+@triton.jit
+def _order_latent_keys(
+    Idx: tl.tensor,
+    Ordered: tl.tensor,
+    Bounds: tl.tensor,
+    S: tl.constexpr,
+    COUNT: tl.constexpr,
+    PAD: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BANDS: tl.constexpr,
+):
+    query = tl.program_id(0).to(tl.int64)
+    slots = tl.arange(0, triton.next_power_of_2(COUNT))
+    ids = tl.load(Idx + query * COUNT + slots, slots < COUNT, S)
+    keys = tl.sort(tl.where((ids >= 0) & (ids < S), ids, S).to(tl.int32))
+    tl.store(Ordered + query * PAD + slots, keys, slots < PAD)
+    # Padding belongs to the last range, so every score-gradient slot is initialized.
+    bins: tl.constexpr = triton.next_power_of_2(BANDS)
+    ends = tl.cumsum(tl.histogram(tl.minimum(keys // WIDTH, BANDS - 1), bins))
+    bands = tl.arange(0, bins)
+    bounds = Bounds + query * (BANDS + 1)
+    tl.store(bounds, 0)
+    tl.store(bounds + 1 + bands, tl.minimum(ends, PAD), bands < BANDS)
+
+
+@triton.jit
+def _latent_query_grad(
+    K: tl.tensor,
+    Idx: tl.tensor,
+    Ds: tl.tensor,
+    Dq: tl.tensor,
+    S: tl.constexpr,
+    COUNT: tl.constexpr,
+    KS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    query = tl.program_id(0).to(tl.int64)
+    heads = tl.arange(0, 16)
+    latent = tl.arange(0, 512).to(tl.int64)
+    rotary = 512 + tl.arange(0, 64).to(tl.int64)
+    dq = tl.full((16, 512), 0, tl.float32)
+    dq_rope = tl.full((16, 64), 0, tl.float32)
+    for tile in range(COUNT // TILE):
+        slots = tile * TILE + tl.arange(0, TILE)
+        keys = tl.load(Idx + query * COUNT + slots).to(tl.int64)
+        valid = keys < S
+        ds = tl.load(Ds + (query * 16 + heads[:, None]) * COUNT + slots[None, :])
+        key_ptr = K + keys[:, None] * KS[1]
+        k = tl.load(key_ptr + latent[None, :] * KS[3], valid[:, None], 0)
+        k_rope = tl.load(key_ptr + rotary[None, :] * KS[3], valid[:, None], 0)
+        dq = tl.dot(ds, k, dq)
+        dq_rope = tl.dot(ds, k_rope, dq_rope)
+    dst = Dq + (query * 16 + heads[:, None]) * 576
+    tl.store(dst + latent[None, :], dq)
+    tl.store(dst + rotary[None, :], dq_rope)
+
+
+_MIN_BANDED_SEQUENCE = 65536
+_KEY_BAND = 8192
+_QUERY_CHUNK = 2048
+
+
+def latent_gradients(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    grad: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    scale: float,
+    block_size: int,
+) -> None:
+    """Accumulates shared key/value gradients by key range on long KPool sequences."""
+    batch, seq, heads, _ = q.shape
+    count = indices.size(-1)
+    strides = q.stride(), k.stride(), grad.stride()
+    if batch != 1 or block_size != 4 or count != 2051 or not _MIN_BANDED_SEQUENCE <= seq <= 262144:
+        cast(Callable[..., None], _backward_latent[seq, batch])(
+            q, k, indices, out, lse, grad, dq, dk, seq, count, *strides, scale, TILE=16, BANDS=0, num_warps=8
+        )
+        return
+
+    bands = triton.cdiv(seq, _KEY_BAND)
+    chunk = min(_QUERY_CHUNK, seq)
+    padded = triton.cdiv(count, 64) * 64
+    ordered = indices.new_empty((chunk, padded), dtype=torch.int32)
+    bounds = ordered.new_empty((chunk, bands + 1))
+    score_grad = q.new_empty((chunk, heads, padded))
+    for start in range(0, seq, chunk):
+        rows = min(seq - start, chunk)
+        part = slice(start, start + rows)
+        cast(Callable[..., None], _order_latent_keys[rows,])(
+            indices[:, part], ordered, bounds, seq, count, padded, _KEY_BAND, bands, num_warps=8
+        )
+        cast(Callable[..., None], _backward_latent[rows, bands])(
+            q[:, part],
+            k,
+            ordered,
+            out[:, part],
+            lse[:, part],
+            grad[:, part],
+            dq[:, part],
+            dk,
+            seq,
+            padded,
+            *strides,
+            scale,
+            TILE=32,
+            Bounds=bounds,
+            Ds=score_grad,
+            BANDS=bands,
+            num_warps=4,
+            num_stages=2,
+        )
+        cast(Callable[..., None], _latent_query_grad[rows,])(
+            k, ordered, score_grad, dq[:, part], seq, padded, k.stride(), TILE=64, num_warps=4
+        )

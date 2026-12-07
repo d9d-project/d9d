@@ -10,7 +10,7 @@ from torch.utils.checkpoint import checkpoint
 from triton.runtime import JITFunction
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .backward import _backward_group, _backward_row
+from .backward import _backward_group, _backward_row, latent_gradients
 from .device import supports_sparse_triton
 from .forward import _forward_group, _forward_row
 from .owner import key_tile_gradients
@@ -68,6 +68,12 @@ class TeacherScores:
         return finish()
 
 
+def _value_prefix(k: torch.Tensor, width: int) -> torch.Tensor:
+    if not 0 < width <= k.size(-1):
+        raise ValueError("The latent value width must fit in the key.")
+    return k[..., :width]
+
+
 @dataclass(frozen=True)
 class IndexedKeys:
     """Selected token indices and optional broadcast attention bias."""
@@ -101,14 +107,19 @@ class IndexedKeys:
         return mask if self.bias is None else mask + self.bias
 
     def attend(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, *, is_causal: bool = False
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor | int, scale: float, *, is_causal: bool = False
     ) -> torch.Tensor:
         """Applies the selected attention pattern to projected queries, keys and values.
+
+        Pass a value width when the values are the leading channels of each key.
 
         Returns:
             The weighted values of the selected keys.
         """
         batch, seq, heads, dim = q.shape
+        value_width = v if isinstance(v, int) else None
+        if isinstance(v, int):
+            v = _value_prefix(k, v)
         selection = self
         if is_causal:
             queries = torch.arange(seq, device=q.device, dtype=self.indices.dtype)[:, None]
@@ -160,7 +171,7 @@ class IndexedKeys:
         return indexed_attention(
             q,
             k,
-            v,
+            value_width if value_width is not None else v,
             selection.indices,
             selection.bias,
             scale,
@@ -262,7 +273,7 @@ def _launch(
     grid: tuple[int, int, int],
     q: torch.Tensor,
     k: torch.Tensor | TensorDescriptor,
-    v: torch.Tensor | TensorDescriptor,
+    v: torch.Tensor | TensorDescriptor | None,
     *args: Any,
     **meta: Any,
 ) -> None:
@@ -272,6 +283,7 @@ def _launch(
         grid,
         q.device,
         q.dtype,
+        v is None,
         *(a.dtype if isinstance(a, torch.Tensor) else a for a in args),
         *meta.items(),
     )
@@ -279,7 +291,7 @@ def _launch(
     if config is None:
         candidates = _LAUNCH_CONFIGS[kernel]
         if q.size(-1) == 576 and meta.get("HEADS") == 16:
-            config = _config(16, 8, 1) if kernel is _backward_group else _config(32, 8)
+            config = _config(16, 8, 1) if kernel is _backward_group else _config(64 if v is None else 32, 8)
         elif torch.cuda.is_current_stream_capturing():
             config = candidates[0]
         else:
@@ -348,6 +360,7 @@ def _indexed_forward(
     bias: torch.Tensor | None,
     scale: float,
     consume_scores: TeacherScores | None = None,
+    shared_values: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, bool, bool]:
     batch, seq, heads, dim = q.shape
     kv_heads, value_dim = v.shape[-2:]
@@ -404,7 +417,7 @@ def _indexed_forward(
             grid,
             q,
             _descriptor(k, bd) if tma else k,
-            _descriptor(v, bv) if tma else v,
+            None if shared_values else (_descriptor(v, bv) if tma else v),
             *args,
             HEADS=tile_heads,
             TMA=tma,
@@ -420,15 +433,18 @@ class _IndexedAttention(torch.autograd.Function):
         ctx: Any,
         q: torch.Tensor,
         k: torch.Tensor,
-        v: torch.Tensor,
+        v: torch.Tensor | int,
         indices: torch.Tensor,
         bias: torch.Tensor | None,
         scale: float,
         block_size: int,
         consume_scores: TeacherScores | None,
     ) -> torch.Tensor:
-        out, lse, ctx.grouped, ctx.tma = _indexed_forward(q, k, v, indices, bias, scale, consume_scores)
-        ctx.save_for_backward(q, k, v, indices, bias, out, lse)
+        shared_values = isinstance(v, int)
+        if isinstance(v, int):
+            v = k[..., :v]
+        out, lse, ctx.grouped, ctx.tma = _indexed_forward(q, k, v, indices, bias, scale, consume_scores, shared_values)
+        ctx.save_for_backward(q, k, None if shared_values else v, indices, bias, out, lse)
         ctx.block_size = block_size
         ctx.scale = scale
         return out
@@ -436,12 +452,17 @@ class _IndexedAttention(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None, None, None, None, None]:
         (grad,) = grad_outputs
         q, k, v, indices, bias, out, lse = ctx.saved_tensors
         batch, seq, heads, dim = q.shape
-        value_dim = v.size(-1)
         dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+        if v is None:
+            dk = torch.zeros(k.shape, device=k.device, dtype=torch.float32)
+            with torch.cuda.device(q.device):
+                latent_gradients(q, k, indices, out, lse, grad, dq, dk, ctx.scale, ctx.block_size)
+            return dq, dk.to(k.dtype), None, None, None, None, None, None
+        value_dim = v.size(-1)
         group = heads // k.size(2)
         # FP16 score gradients can overflow before multiplication by the keys.
         grouped = ctx.grouped and q.dtype == torch.bfloat16
@@ -537,7 +558,7 @@ class _IndexedAttention(torch.autograd.Function):
 def indexed_attention(
     q: torch.Tensor,
     k: torch.Tensor,
-    v: torch.Tensor,
+    v: torch.Tensor | int,
     indices: torch.Tensor,
     bias: torch.Tensor | None,
     scale: float,
@@ -550,7 +571,8 @@ def indexed_attention(
     Args:
         q: Projected queries. Shape: ``(batch, seq, heads, dim)``.
         k: Projected keys. Shape: ``(batch, seq, kv_heads, dim)``.
-        v: Projected values. Shape: ``(batch, seq, kv_heads, value_dim)``.
+        v: Projected values of shape ``(batch, seq, kv_heads, value_dim)``, or the number of leading
+            key channels shared with the values in absorbed MLA.
         indices: Unique key indices per query, padded with -1. Shape: ``(batch, seq, count)``.
         bias: Optional additive bias broadcast to ``(batch, heads, seq, seq)``.
         scale: Multiplier for the query-key dot product.
@@ -564,8 +586,11 @@ def indexed_attention(
         ValueError: If the input shapes, devices, dtypes or bias are incompatible.
         RuntimeError: If deterministic algorithms are required for gradient accumulation.
     """
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or indices.ndim != 3:
+    if q.ndim != 4 or k.ndim != 4 or (isinstance(v, torch.Tensor) and v.ndim != 4) or indices.ndim != 3:
         raise ValueError("Expected rank-four queries, keys and values and rank-three indices.")
+    value_width = v if isinstance(v, int) else None
+    if isinstance(v, int):
+        v = _value_prefix(k, v)
     batch, seq, heads, dim = q.shape
     if (
         k.shape[:2] != (batch, seq)
@@ -595,4 +620,16 @@ def indexed_attention(
         raise RuntimeError("Indexed attention gradient accumulation requires atomic additions.")
 
     with torch.cuda.device(q.device):
-        return _IndexedAttention.apply(q, k, v, indices.contiguous(), bias, scale, block_size, consume_scores)
+        shared = (
+            value_width == 512
+            and dim == 576
+            and heads == 16
+            and k.size(2) == 1
+            and bias is None
+            and q.dtype == torch.bfloat16
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(q.device) == (9, 0)
+        )
+        return _IndexedAttention.apply(
+            q, k, value_width if shared else v, indices.contiguous(), bias, scale, block_size, consume_scores
+        )

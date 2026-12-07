@@ -268,7 +268,7 @@ def _manual_dsa_reference(
     q = attn.q_proj(x).view(b, s, _HEADS, _HEAD_DIM)
     k = attn.k_proj(x).view(b, s, -1, _HEAD_DIM)
     v = attn.v_proj(x).view(b, s, -1, _HEAD_DIM)
-    q, k = attn._apply_rope(q, k, cos, sin)
+    q, k = attn.rope(q, k, cos, sin)
 
     groups = q.shape[2] // k.shape[2]
     q_h = q.transpose(1, 2)

@@ -28,6 +28,13 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Supports optional [QK Normalization](https://arxiv.org/abs/2302.05442).
 *   Supports optional sigmoid output gating.
 
+A producer can share its projected K/V with later layers, as in [Gemma 4](https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma4/modeling_gemma4.py). Construct each consumer with `reuse_kv=True`. Pass the last producer's pair for the same attention type, positions and packed batch. Consumers have their own query and output projections. Gradients from every consumer flow back to the producer's K/V projections.
+
+```python
+x, kv = producer(x, rope, pack, return_kv=True)
+x = consumer(x, rope, pack, shared_kv=kv)
+```
+
 ### Multi-Head Latent Attention
 
 `MultiHeadLatentAttention` implements Multi-Head Latent Attention (MLA) from [DeepSeek-V2](https://arxiv.org/abs/2405.04434).
@@ -88,6 +95,29 @@ To measure a full training layer on one GPU, run the same benchmark with `--laye
 ```bash
 uv run python -m d9d_dev.nn.attention.qsa.benchmark --layer qsa --seq 262144 --budget 2048 --reps 5
 ```
+
+#### Cross-layer index sharing
+
+With [IndexCache](https://arxiv.org/abs/2603.12201), an MLA producer ranks keys once for several layers. Construct its consumers with `reuse_indices=True`. Every layer projects its own attention Q/K/V. Use the same positions, mask and document boundaries throughout a group. Keep the route local to the current forward.
+
+```python
+(x, kl), route = producer(x, rope, pack, return_indexer_loss=True, return_routing=True)
+losses = [kl]
+for layer in consumers:
+    x, kl = layer(x, rope, pack, routing=route, return_indexer_loss=True)
+    losses.append(kl)
+indexer_loss = torch.stack(losses).mean()
+```
+
+For dense warm-up, obtain `(kl, route)` with `producer(x, rope, pack, indexer_warmup=True, return_routing=True)`. Each consumer takes its own layer input in `consumer.indexer_loss(x, rope, pack, routing=route)`. For attention alone, omit `return_indexer_loss` everywhere and unpack the producer result as `x, route`.
+
+#### Pooled index keys
+
+Set `index_kpool=4` on an MLA producer to rank complete groups of four using per-channel learned pooling. A budget of 2048 selects up to 512 groups. Each query also attends to the zero to three visible tokens in its incomplete group. Groups start anew at each packed document. Use `varlen` to separate documents. Pairwise attention biases are unsupported in this mode. [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)
+
+On H100, the absorbed BF16 MLA path for 16 heads, 128-channel content queries and values, a 512-channel KV latent and 64 RoPE channels reads the latent once per selected key tile. Its backward adds the key and value contributions to the latent gradient in FP32 before writing it. With four-token pools and a budget of 2,048 tokens, backward groups these updates by key range and reduces the query gradients in a separate pass. This schedule applies to a single batch row of 65,536 to 262,144 tokens, including packed documents.
+
+The d9d auxiliary objective sums each teacher head's attention probabilities within each selected complete group, then averages over heads. The student learns this conditional distribution over groups. On Hopper the long-context BF16 path groups queries by their selected pool so that one tile of projected teacher keys serves multiple queries. During warm-up it learns over all complete groups. For independently sharded inner MLA, register `project_query_latent` as an FSDP forward method alongside `project_query_key_value` when using a low-rank query projection.
 
 ### Qwen Sparse Attention
 
@@ -161,6 +191,17 @@ A kernel of your own can take extra inputs, e.g. a learned bias per query and he
 `GatedDeltaNet` implements [Gated DeltaNet (GDN)](https://arxiv.org/abs/2412.06464). It is a linear attention layer. It combines the delta rule with Mamba-style data-dependent gating and short causal convolutions.
 
 It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) and requires the `d9d[linear-attention]` extra.
+
+### Kimi Delta Attention
+
+`d9d.nn.attention.linear.KimiDeltaAttention` applies a learned decay per key channel. Its short convolution and delta-rule state reset at each packed document. Install the `linear-attention` extra for the FLA kernels. CUDA training on Ampere and newer NVIDIA GPUs uses chunked KDA for BF16 and FP16 inputs with head width up to 256. The reference recurrence also supports CPU checks. [Kimi Linear](https://arxiv.org/abs/2510.26692)
+
+```python
+from d9d.nn.attention.linear import KimiDeltaAttention
+
+layer = KimiDeltaAttention(hidden_size=2048, num_heads=16, head_dim=128)
+output = layer(hidden_states, varlen=pack)
+```
 
 ## Variable-Length Attention
 

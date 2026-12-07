@@ -40,6 +40,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         enable_output_gate: bool = False,
         qk_norm_zero_centered: bool = False,
         sdpa_backend: AnySdpaBackendConfig | None = None,
+        *,
+        reuse_kv: bool = False,
     ) -> None:
         """Constructs the ``GroupedQueryAttention`` object.
 
@@ -56,6 +58,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             enable_output_gate: If ``True``, enables sigmoid output gating (Qwen 3.5 style).
             qk_norm_zero_centered: If ``True``, uses zero-centered scaling weights for the optional Q and K
                 RMSNorm layers (DeepSeek V3 style).
+            reuse_kv: Omit K/V projections and receive the producer's rotated keys and values.
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
 
@@ -73,7 +76,6 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         self._num_key_value_groups = num_attention_heads // num_key_value_heads
         self._scaling = head_dim**-0.5
         self._rope_dim: int | None = rope_dim
-        self._nope_dim: int = head_dim - rope_dim if rope_dim is not None else 0
 
         self.q_proj = nn.Linear(hidden_size, num_attention_heads * head_dim, bias=False)
 
@@ -82,9 +84,9 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         else:
             self.gate_proj = None
 
-        self.k_proj = nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
+        self.k_proj = None if reuse_kv else nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
 
-        self.v_proj = nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
+        self.v_proj = None if reuse_kv else nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
 
         self.o_proj = nn.Linear(num_attention_heads * head_dim, hidden_size, bias=False)
 
@@ -93,7 +95,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
 
         if qk_norm_eps is not None:
             self.q_norm = RMSNorm(head_dim, eps=qk_norm_eps, zero_centered=qk_norm_zero_centered)
-            self.k_norm = RMSNorm(head_dim, eps=qk_norm_eps, zero_centered=qk_norm_zero_centered)
+            self.k_norm = None if reuse_kv else RMSNorm(head_dim, eps=qk_norm_eps, zero_centered=qk_norm_zero_centered)
         else:
             self.q_norm = None
             self.k_norm = None
@@ -102,20 +104,6 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
         self._window = window
         self._eager_selection = isinstance(sdpa_backend, EagerSdpaBackendConfig)
-
-    def _apply_rope(
-        self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._rope_dim is not None:
-            q_rope, q_nope = query_states.split([self._rope_dim, self._nope_dim], dim=-1)
-            k_rope, k_nope = key_states.split([self._rope_dim, self._nope_dim], dim=-1)
-            q_rope, k_rope = self.rope(q_rope, k_rope, cos, sin)
-            return torch.cat([q_rope, q_nope], dim=-1), torch.cat([k_rope, k_nope], dim=-1)
-        return self.rope(query_states, key_states, cos, sin)
 
     @property
     def scaling(self) -> float:
@@ -126,12 +114,15 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        *,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Projects the inputs into the query, key and value states consumed by the attention kernel.
 
         The optional QK-Norm and RoPE are already applied to the returned states.
 
         Args:
+            shared_kv: Producer projections for a shared layer.
             hidden_states: Input tensor. Shape: `(batch, seq_len, hidden_size)`.
             position_embeddings: Tuple of `(cos, sin)` tensors for RoPE application.
 
@@ -140,31 +131,48 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             for the queries and `(batch, seq_len, n_kv_heads, head_dim)` for the keys and values.
         """
         # Expose projections as an independent FSDP forward method for dense indexer warm-up.
-        return self._project_qkv(hidden_states, position_embeddings)
+        return self._project_qkv(hidden_states, position_embeddings, shared_kv)
 
     def _project_qkv(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        hidden_shape = (*hidden_states.shape[:-1], -1, self._head_dim)
-
-        query_states = self.q_proj(hidden_states).view(hidden_shape)
+        shape = (*hidden_states.shape[:-1], -1, self._head_dim)
+        q = self.q_proj(hidden_states).view(shape)
         if self.q_norm is not None:
-            query_states = self.q_norm(query_states)
-
-        key_states = self.k_proj(hidden_states).view(hidden_shape)
-        if self.k_norm is not None:
-            key_states = self.k_norm(key_states)
-
-        value_states = self.v_proj(hidden_states).view(hidden_shape)
-
-        cos, sin = position_embeddings
-        query_states, key_states = self._apply_rope(
-            query_states, key_states, cos.to(query_states.dtype), sin.to(query_states.dtype)
-        )
-
-        return query_states, key_states, value_states
+            q = self.q_norm(q)
+        cos, sin = (t.to(q.dtype) for t in position_embeddings)
+        width = self._head_dim if self._rope_dim is None else self._rope_dim
+        if self.k_proj is None or self.v_proj is None:
+            if shared_kv is None:
+                raise ValueError("A shared GQA layer requires shared_kv from a producer.")
+            k, v = shared_kv
+            expected = (*hidden_states.shape[:2], q.size(2) // self._num_key_value_groups, self._head_dim)
+            if (
+                k.shape != expected
+                or v.shape != expected
+                or k.device != q.device
+                or v.device != q.device
+                or k.dtype != q.dtype
+                or v.dtype != q.dtype
+            ):
+                raise ValueError(
+                    "Shared K/V must match the consumer's batch, sequence, KV heads, width, dtype and device."
+                )
+            q_rotated = self.rope.rotate(q[..., :width], cos, sin)
+        else:
+            if shared_kv is not None:
+                raise ValueError("Only a shared GQA layer accepts shared_kv.")
+            k = self.k_proj(hidden_states).view(shape)
+            if self.k_norm is not None:
+                k = self.k_norm(k)
+            v = self.v_proj(hidden_states).view(shape)
+            q_rotated, k_rotated = self.rope(q[..., :width], k[..., :width], cos, sin)
+            k = k_rotated if width == self._head_dim else torch.cat((k_rotated, k[..., width:]), dim=-1)
+        q = q_rotated if width == self._head_dim else torch.cat((q_rotated, q[..., width:]), dim=-1)
+        return q, k, v
 
     @overload
     def forward(
@@ -174,6 +182,8 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         varlen: VarlenMetadata | None = None,
         *,
         attention_mask: torch.Tensor | IndexedKeys | MiniMaxBlocks | None = None,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_kv: Literal[False] = False,
         return_query_key: Literal[False] = False,
     ) -> torch.Tensor: ...
 
@@ -185,8 +195,23 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         varlen: VarlenMetadata | None = None,
         *,
         attention_mask: torch.Tensor | IndexedKeys | MiniMaxBlocks | None = None,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_kv: Literal[False] = False,
         return_query_key: Literal[True],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | MiniMaxBlocks | None = None,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_query_key: Literal[False] = False,
+        return_kv: Literal[True],
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]: ...
 
     def forward(
         self,
@@ -196,12 +221,20 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         *,
         attention_mask: torch.Tensor | IndexedKeys | MiniMaxBlocks | None = None,
         return_query_key: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_kv: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
+    ):
         """Computes the attention operation.
 
         Args:
             hidden_states: Input tensor. Shape: `(batch, seq_len, hidden_size)`.
             varlen: Segment boundaries of a packed row.
+            shared_kv: Rotated keys and projected values from the matching attention type in the same forward.
+            return_kv: Pair the output with keys and values for subsequent layers.
             return_query_key: Also return the rotated queries and keys for attention distillation.
             attention_mask: Optional mask associated with the inputs.
             position_embeddings: Tuple of `(cos, sin)` tensors for RoPE application.
@@ -209,11 +242,16 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
                 or `(batch, seq_len, head_dim)` otherwise.
 
         Returns:
-            The attention output tensor of shape `(batch, seq_len, hidden_size)`, optionally followed by Q and K.
+            The projected attention output, optionally paired with K/V or followed by Q and K.
+
+        Raises:
+            ValueError: If the shared K/V or auxiliary output flags are incompatible with this layer.
         """
+        if return_kv and return_query_key:
+            raise ValueError("Select one auxiliary output: K/V sharing or Q/K distillation.")
         input_shape = hidden_states.shape[:-1]
 
-        query_states, key_states, value_states = self._project_qkv(hidden_states, position_embeddings)
+        query_states, key_states, value_states = self._project_qkv(hidden_states, position_embeddings, shared_kv)
 
         if attention_mask is None:
             outputs = self_attention(
@@ -238,13 +276,16 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             outputs = outputs * torch.sigmoid(self.gate_proj(hidden_states))
 
         outputs = self.o_proj(outputs)
+        if return_kv:
+            return outputs, (key_states, value_states)
         return (outputs, query_states, key_states) if return_query_key else outputs
 
     def reset_parameters(self) -> None:
         """Resets module parameters."""
         self.q_proj.reset_parameters()
-        self.k_proj.reset_parameters()
-        self.v_proj.reset_parameters()
+        if self.k_proj is not None and self.v_proj is not None:
+            self.k_proj.reset_parameters()
+            self.v_proj.reset_parameters()
 
         if self.gate_proj is not None:
             self.gate_proj.reset_parameters()

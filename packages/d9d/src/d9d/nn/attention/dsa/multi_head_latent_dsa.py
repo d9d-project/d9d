@@ -1,3 +1,4 @@
+from d9d.nn.attention.dsa.kpool import KPoolIndexer
 from d9d.nn.attention.dsa.lightning_indexer import LightningIndexer
 from d9d.nn.attention.dsa.sparse_attention import _SparseAttention
 from d9d.nn.attention.multi_head_latent import MultiHeadLatentAttention
@@ -24,6 +25,9 @@ class MultiHeadLatentSparseAttention(_SparseAttention):
         index_top_k: int,
         rope_style: RotaryEmbeddingStyle,
         sdpa_backend: AnySdpaBackendConfig | None = None,
+        *,
+        reuse_indices: bool = False,
+        index_kpool: int = 1,
     ) -> None:
         """Constructs the MultiHeadLatentSparseAttention layer.
 
@@ -40,6 +44,8 @@ class MultiHeadLatentSparseAttention(_SparseAttention):
             index_head_dim: Per-head dimension of the lightning indexer (``d_I``).
             index_top_k: Number of tokens each query attends to after selection (``k``).
             rope_style: Rotary embedding layout style alignment.
+            index_kpool: Index individual tokens (1) or pool four normalized keys (4).
+            reuse_indices: Receive the producer layer's selection and omit this layer's indexer.
             sdpa_backend: Configuration for the Scaled Dot-Product Attention backend. The backend must
                 accept an explicit attention mask; if ``None``, the indexed CUDA kernel is used for supported inputs.
 
@@ -67,11 +73,20 @@ class MultiHeadLatentSparseAttention(_SparseAttention):
         )
         # The indexer reuses the (cos, sin) embeddings of the main attention, so its RoPE
         # sub-vector spans the decoupled RoPE dimension of MLA, as in DeepSeek-V3.2.
-        self.indexer = LightningIndexer(
-            hidden_size=hidden_size,
-            num_heads=index_n_heads,
-            head_dim=index_head_dim,
-            top_k=index_top_k,
-            rope_style=rope_style,
-            rope_dim=qk_rope_head_dim,
-        )
+        if index_kpool not in {1, 4}:
+            raise ValueError("index_kpool must be 1 or 4.")
+        if reuse_indices:
+            self.indexer = None
+        elif index_kpool == 4:
+            self.indexer = KPoolIndexer(
+                hidden_size, q_lora_rank or hidden_size, index_n_heads, index_head_dim, index_top_k
+            )
+        else:
+            self.indexer = LightningIndexer(
+                hidden_size=hidden_size,
+                num_heads=index_n_heads,
+                head_dim=index_head_dim,
+                top_k=index_top_k,
+                rope_style=rope_style,
+                rope_dim=qk_rope_head_dim,
+            )

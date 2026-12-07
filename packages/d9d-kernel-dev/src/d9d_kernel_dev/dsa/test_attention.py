@@ -271,3 +271,78 @@ def test_key_tiles_large_strides(monkeypatch, axis):
     monkeypatch.setattr(attention, "_MIN_SPLIT_SEQUENCE", seq)
     for result, expected in zip(gradients(), reference, strict=True):
         torch.testing.assert_close(result, expected, rtol=0.01, atol=0.005)
+
+
+@pytest.mark.parametrize(
+    ("heads", "dim", "value_dim", "query_dtype"),
+    [(16, 576, 512, torch.bfloat16), (4, 64, 32, torch.bfloat16), (4, 64, 32, torch.float32)],
+)
+def test_shared_values_match_dense_gradient(heads, dim, value_dim, query_dtype):
+    from d9d_kernel.dsa import IndexedKeys
+
+    torch.manual_seed(19)
+    batch, seq = 2, 33
+    q = torch.randn(batch, seq, heads, dim, device="cuda", dtype=query_dtype).requires_grad_()
+    k = torch.randn(batch, seq, 1, dim * 2, device="cuda", dtype=torch.bfloat16)[..., ::2].requires_grad_()
+    rows = torch.arange(seq, device=q.device)
+    ids = rows[:, None] - torch.arange(17, device=q.device)
+    ids[0] = -1
+    ids = ids.to(torch.int32).expand(batch, -1, -1).contiguous()
+    out = IndexedKeys(ids, None).attend(q, k, value_dim, dim**-0.5)
+    grad = torch.randn_like(out)
+    dq, dk = torch.autograd.grad(out, (q, k), grad)
+
+    query = q.detach().float().requires_grad_()
+    key = k.detach().float().requires_grad_()
+    allowed = (rows[None, :] <= rows[:, None]) & (rows[None, :] > rows[:, None] - 17)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        key[..., :value_dim].transpose(1, 2),
+        attn_mask=allowed & (rows[:, None] > 0),
+        enable_gqa=True,
+    ).transpose(1, 2)
+    ref_dq, ref_dk = torch.autograd.grad(ref, (query, key), grad.float())
+    for actual, expected in (
+        (out, ref),
+        (dq, ref_dq),
+        (dk[..., :value_dim], ref_dk[..., :value_dim]),
+        (dk[..., value_dim:], ref_dk[..., value_dim:]),
+    ):
+        assert torch.linalg.vector_norm(actual.float() - expected) < 0.015 * torch.linalg.vector_norm(expected)
+    assert torch.count_nonzero(out[:, 0]) == 0
+
+
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_latent_key_ranges_match_unsorted_backward(monkeypatch, nonfinite):
+    from d9d_kernel.dsa import backward
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("The absorbed MLA fast path requires Hopper.")
+    torch.manual_seed(127)
+    seq = 73
+    q, k, grad = (
+        torch.randn(1, seq, heads, width * 2, device="cuda", dtype=torch.bfloat16)[..., ::2]
+        for heads, width in [(16, 576), (1, 576), (16, 512)]
+    )
+    ids = torch.full((1, seq, 2051), -1, device=q.device, dtype=torch.int64)
+    ids[..., ::11] = torch.randint(seq - 1, ids[..., ::11].shape, device=q.device)
+    ids[..., 1] = 2**34
+    ids[:, 0] = -1
+    ids[:, 1, :2048] = 16
+    if nonfinite:
+        k[:, -1] = torch.nan  # Never selected.
+        q[0, 3, 0, -1] = torch.nan
+        grad[0, 5, 0, 3] = torch.nan
+    inputs = q.requires_grad_(), k.requires_grad_()
+
+    def gradients(block_size):
+        out = indexed_attention(q, k, 512, ids, None, 576**-0.5, block_size=block_size)
+        return torch.autograd.grad(out, inputs, grad)
+
+    reference = gradients(1)
+    monkeypatch.setattr(backward, "_MIN_BANDED_SEQUENCE", seq)
+    monkeypatch.setattr(backward, "_KEY_BAND", 16)
+    monkeypatch.setattr(backward, "_QUERY_CHUNK", 13)
+    for result, expected in zip(gradients(4), reference, strict=True):
+        torch.testing.assert_close(result, expected, rtol=0.01, atol=0.005, equal_nan=True)

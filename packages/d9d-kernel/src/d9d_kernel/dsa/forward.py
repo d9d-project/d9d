@@ -152,11 +152,18 @@ def _forward_group(
     heads = kv_head * GROUP + local_heads
     dims = tl.arange(0, BD).to(tl.int64)
     values = tl.arange(0, BV).to(tl.int64)
-    q = tl.load(
-        Q + batch * QS[0] + query * QS[1] + heads[:, None] * QS[2] + dims[None, :] * QS[3],
-        (local_heads[:, None] < GROUP) & (dims[None, :] < D),
-        0,
-    )
+    q_ptr = Q + batch * QS[0] + query * QS[1] + heads[:, None] * QS[2]
+    if V is None:
+        # The key's content vector supplies V. Only the remaining 64 channels carry RoPE.
+        rotary = 512 + tl.arange(0, 64).to(tl.int64)
+        q = tl.load(q_ptr + values[None, :] * QS[3])
+        q_rope = tl.load(q_ptr + rotary[None, :] * QS[3])
+    else:
+        q = tl.load(
+            q_ptr + dims[None, :] * QS[3],
+            (local_heads[:, None] < GROUP) & (dims[None, :] < D),
+            0,
+        )
     maximum = tl.full((HEADS,), -float("inf"), tl.float32)
     denominator = tl.full((HEADS,), 0, tl.float32)
     acc = tl.full((HEADS, BV), 0, tl.float32)
@@ -164,8 +171,13 @@ def _forward_group(
         slots = start * TILE + tl.arange(0, TILE).to(tl.int64)
         keys = tl.load(Idx + row * COUNT + slots, slots < COUNT, -1)
         valid = (keys >= 0) & (keys < S)
-        k, v = _group_rows(K, V, batch, keys, valid, kv_head, dims, values, S, H // GROUP, D, DV, KS, VS, TMA)
-        raw = tl.dot(q, tl.trans(k))
+        if V is None:
+            v = _load_rows(K + batch * KS[0], keys, valid, kv_head, values, D, KS)
+            k_rope = _load_rows(K + batch * KS[0], keys, valid, kv_head, rotary, D, KS)
+            raw = tl.dot(q_rope, tl.trans(k_rope), tl.dot(q, tl.trans(v)))
+        else:
+            k, v = _group_rows(K, V, batch, keys, valid, kv_head, dims, values, S, H // GROUP, D, DV, KS, VS, TMA)
+            raw = tl.dot(q, tl.trans(k))
         if Scores is not None:
             # The consumer sees one batch row at a time, before the attention scale and masking.
             dest = Scores + (local_row * H + heads[:, None]) * COUNT + slots[None, :]

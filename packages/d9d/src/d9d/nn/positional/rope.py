@@ -151,37 +151,6 @@ def _rotate_every_two(x: torch.Tensor) -> torch.Tensor:
     return torch.stack((-x2, x1), dim=-1).view(*x.shape)
 
 
-def _apply_rotary_pos_emb(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    style: RotaryEmbeddingStyle,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Applies rotary position embeddings to ``q`` and ``k``.
-
-    Returns:
-        A tuple of rotated ``(q, k)`` tensors.
-
-    Raises:
-        ValueError: If the RoPE style is unknown.
-    """
-    cos = cos.unsqueeze(2)
-    sin = sin.unsqueeze(2)
-
-    match style:
-        case RotaryEmbeddingStyle.HALF:
-            rotate_fn = _rotate_half
-        case RotaryEmbeddingStyle.INTERLEAVED:
-            rotate_fn = _rotate_every_two
-        case _:
-            raise ValueError(f"Unknown RoPE style ({style}).")
-
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-    return q_embed, k_embed
-
-
 class RotaryEmbeddingApplicator(nn.Module):
     """Layer that applies rotary position embeddings (RoPE) to Q and K projections."""
 
@@ -193,6 +162,24 @@ class RotaryEmbeddingApplicator(nn.Module):
         """
         super().__init__()
         self._style = style
+
+    def rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Applies the rotary embedding to one projected query or key tensor.
+
+        Returns:
+            The rotated tensor with the input shape.
+
+        Raises:
+            ValueError: If the rotary style is unknown.
+        """
+        match self._style:
+            case RotaryEmbeddingStyle.HALF:
+                rotated = _rotate_half(x)
+            case RotaryEmbeddingStyle.INTERLEAVED:
+                rotated = _rotate_every_two(x)
+            case _:
+                raise ValueError(f"Unknown RoPE style ({self._style}).")
+        return x * cos.unsqueeze(2) + rotated * sin.unsqueeze(2)
 
     def forward(
         self,
@@ -212,8 +199,7 @@ class RotaryEmbeddingApplicator(nn.Module):
         Returns:
             A tuple of the rotated query and key tensors, with the input shapes.
         """
-        query_states, key_states = _apply_rotary_pos_emb(
-            query_states, key_states, position_embedding_cos, position_embedding_sin, style=self._style
+        return (
+            self.rotate(query_states, position_embedding_cos, position_embedding_sin),
+            self.rotate(key_states, position_embedding_cos, position_embedding_sin),
         )
-
-        return query_states, key_states

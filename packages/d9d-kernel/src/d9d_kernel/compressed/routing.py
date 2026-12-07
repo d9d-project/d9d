@@ -7,7 +7,13 @@ from ..dsa.topk import topk_selector
 
 @torch.no_grad()
 def select_compressed_blocks(
-    q: torch.Tensor, k: torch.Tensor, gates: torch.Tensor, count: int, ratio: int
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gates: torch.Tensor,
+    count: int,
+    ratio: int,
+    *,
+    bounds: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Scores completed compressor windows for each query.
 
@@ -32,7 +38,10 @@ def select_compressed_blocks(
     pos = torch.arange(seq, device=q.device, dtype=torch.int32)
     if count == k.size(1):
         ids = pos[:count].expand(batch, seq, -1)
-        return ids.masked_fill(ids >= (pos[:, None] + 1) // ratio, -1)
+        if bounds is None:
+            return ids.masked_fill(ids >= (pos[:, None] + 1) // ratio, -1)
+        lo, hi = bounds
+        return ids.masked_fill((ids < lo[:, None]) | (ids >= hi[:, None]), -1)
     ids = pos.new_empty((batch, seq, count))
     fused = supports_sparse_triton(q) and q.dtype == k.dtype and heads <= 64 and dim <= 128
     if fused:
@@ -53,5 +62,8 @@ def select_compressed_blocks(
                 dots = torch.einsum("brhd,bkd->brhk", q[:, start:end].float(), k[:, :width].float())
                 scores = (dots.relu() * gates[:, start:end, :, None].float()).sum(2)
             scores.masked_fill_(pos[:width] >= (pos[start:end, None] + 1) // ratio, -torch.inf)
+        if bounds is not None:
+            lo, hi = bounds
+            scores.masked_fill_((pos[:width] < lo[start:end, None]) | (pos[:width] >= hi[start:end, None]), -torch.inf)
         ids[:, start:end] = select(scores, count)
     return ids

@@ -44,16 +44,18 @@ class LowRankProjection(nn.Module):
         self.norm = RMSNorm(bottleneck, eps=norm_eps)
         self.up_proj = nn.Linear(bottleneck, out_features, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, latent_only: bool = False) -> torch.Tensor:
         """Applies the low-rank projection to the inputs.
 
         Args:
             x: Input tensor. Shape: ``(..., in_features)``.
+            latent_only: Return the normalized bottleneck before up-projection.
 
         Returns:
             Projected output tensor. Shape: ``(..., out_features)``.
         """
-        return self.up_proj(self.norm(self.down_proj(x)))
+        latent = self.norm(self.down_proj(x))
+        return latent if latent_only else self.up_proj(latent)
 
     def reset_parameters(self):
         """Resets module parameters."""
@@ -155,6 +157,12 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
     def scaling(self) -> float:
         """Softmax scaling factor for attention and distillation."""
         return self._scaling
+
+    def project_query_latent(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Returns the normalized query bottleneck or the original input for direct query projection."""
+        if isinstance(self.q_proj, LowRankProjection):
+            return self.q_proj(hidden_states, latent_only=True)
+        return hidden_states
 
     def project_query_key_value(
         self,
@@ -262,7 +270,10 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             and torch.cuda.get_device_capability(q.device) == (9, 0)
             and not torch.are_deterministic_algorithms_enabled()
             and q.size(1) >= 1 << 14
-            and attention_mask.indices.size(-1) == 2048
+            and (
+                attention_mask.indices.size(-1) == 2048
+                or (attention_mask.block_size == 4 and attention_mask.indices.size(-1) == 2051)
+            )
             and (self._n_heads, self._qk_nope_head_dim, self._qk_rope_head_dim, self._v_head_dim, self._kv_lora_rank)
             == (16, 128, 64, 128, 512)
             and _plain_linear(self.kv_up_proj)
@@ -281,7 +292,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
             ids = attention_mask.indices
             positions = torch.arange(q.size(1), device=q.device, dtype=ids.dtype)[:, None]
             causal = IndexedKeys(ids.masked_fill(ids > positions, -1), None, attention_mask.block_size)
-            result = causal.attend(latent_q, torch.cat((shared, k_rope), -1), shared, self._scaling)
+            result = causal.attend(latent_q, torch.cat((shared, k_rope), -1), self._kv_lora_rank, self._scaling)
             values = torch.einsum("bshr,hvr->bshv", result, wv).flatten(2)
             # An empty selection contributes zero even if a value projection weight is non-finite.
             values = values.masked_fill((causal.indices.amax(-1) < 0).unsqueeze(-1), 0.0)
