@@ -2,6 +2,7 @@
 //
 // A fence holds JSON: {"data": "<kernel>/<device>.json", "mode": "forward", "config": {"hidden_size": 4096}}.
 // The data path is relative to docs/kernel/benchmark/, where d9d_kernel_dev.benchmark saves the results.
+// With "metric": "memory", the chart shows the extra memory of a call instead of the metric of the benchmark.
 
 const ECHARTS_URL = "https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js";
 
@@ -10,6 +11,17 @@ const D9D_PROVIDER = "d9d";
 const PROVIDER_COLORS = ["#f59e0b", "#10b981", "#ef4444", "#3b82f6", "#ec4899", "#14b8a6", "#8b5cf6"];
 
 const MODE_NAMES = { forward: "forward pass", backward: "backward pass", forward_backward: "forward and backward pass" };
+
+function chartMetric(results, spec) {
+  switch (spec.metric) {
+    case undefined:
+      return { field: "value", name: results.metric.name.toLowerCase(), unit: results.metric.unit, better: "higher" };
+    case "memory":
+      return { field: "extra_mib", name: "extra memory", unit: "MiB", better: "lower" };
+    default:
+      throw new Error(`unknown metric (${spec.metric})`);
+  }
+}
 
 let echartsPromise = null;
 const dataPromises = new Map();
@@ -70,7 +82,8 @@ function chartOption(results, spec, colors) {
   const xValues = [...new Set(series.flatMap((entry) => entry.points.map((point) => point.x)))].sort(
     (left, right) => left - right,
   );
-  const unit = results.metric.unit;
+  const metric = chartMetric(results, spec);
+  const unit = metric.unit;
   let paletteIndex = 0;
   return {
     backgroundColor: "transparent",
@@ -79,7 +92,7 @@ function chartOption(results, spec, colors) {
     animation: false,
     title: {
       // A page can show several kernels, so the title names the kernel of the chart.
-      text: `${results.kernel}, ${MODE_NAMES[spec.mode] ?? spec.mode}: ${results.metric.name.toLowerCase()}, higher is better`,
+      text: `${results.kernel}, ${MODE_NAMES[spec.mode] ?? spec.mode}: ${metric.name}, ${metric.better} is better`,
       subtext: [results.device, results.dtype, ...Object.entries(spec.config).map(([key, value]) => `${key} ${value}`)].join(", "),
       left: 0,
       textStyle: { fontSize: 13, fontWeight: 500, color: colors.text },
@@ -118,7 +131,7 @@ function chartOption(results, spec, colors) {
     series: series.map((entry) => {
       const isD9d = entry.provider === D9D_PROVIDER;
       const color = isD9d ? colors.accent : PROVIDER_COLORS[paletteIndex++ % PROVIDER_COLORS.length];
-      const byX = new Map(entry.points.map((point) => [point.x, point.value]));
+      const byX = new Map(entry.points.map((point) => [point.x, point[metric.field]]));
       return {
         name: entry.provider,
         type: "line",

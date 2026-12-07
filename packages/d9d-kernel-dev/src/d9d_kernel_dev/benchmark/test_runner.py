@@ -55,3 +55,5 @@ def test_run_benchmark_saves_each_point_and_resumes(tmp_path):
     fresh = _DoubleBenchmark()
     run_benchmark(fresh, tmp_path)
     assert fresh.timed == [1024, 2048, 1024, 2048]
+    # Each provider allocates only its fp32 output.
+    assert all(point["extra_mib"] == x * 64 * 4 / 2**20 for (_, x), point in _points(path).items())

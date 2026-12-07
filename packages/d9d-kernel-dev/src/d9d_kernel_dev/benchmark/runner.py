@@ -115,16 +115,30 @@ def _step(
             raise ValueError(f"Unknown mode ({mode}).")
 
 
+def _extra_memory_bytes(step: Callable[[], object], setup: Callable[[], None] | None) -> int:
+    # The peak of one call over the memory allocated before it: the inputs and, for the backward pass, the graph of the
+    # forward pass. The call runs after the timed runs, so autotuning and compilation do not count.
+    if setup is not None:
+        setup()
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    step()
+    torch.cuda.synchronize()
+    return torch.cuda.max_memory_allocated() - allocated
+
+
 def _measure_point(
     benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]
-) -> Timing | None:
+) -> tuple[Timing, int] | None:
+    # Returns the run time and the extra memory of one call, or None if the provider ran out of memory.
     # Without the reset, torch.compile() reuses the kernels it tuned for the first shape.
     torch.compiler.reset()
     torch.cuda.empty_cache()
     try:
         inputs = benchmark.build_inputs(x, config, requires_grad=mode != Mode.forward)
         step, setup = _step(benchmark.providers[provider], mode, inputs)
-        return measure(step, setup=setup)
+        return measure(step, setup=setup), _extra_memory_bytes(step, setup)
     except torch.OutOfMemoryError:
         return None
 
@@ -141,9 +155,10 @@ def _time_point(
     benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]
 ) -> dict[str, float] | None:
     # Returns the point of the results, or None if the provider ran out of memory.
-    timing = _measure_point(benchmark, provider, mode, x, config)
-    if timing is None:
+    measured = _measure_point(benchmark, provider, mode, x, config)
+    if measured is None:
         return None
+    timing, extra_memory_bytes = measured
     work = benchmark.work(mode, x, config) * benchmark.metric.scale
     return {
         "x": x,
@@ -151,6 +166,7 @@ def _time_point(
         "low": _round(work / (timing.high_ms * 1e-3)),
         "high": _round(work / (timing.low_ms * 1e-3)),
         "ms": _round(timing.median_ms),
+        "extra_mib": _round(extra_memory_bytes / 2**20),
     }
 
 
@@ -176,7 +192,8 @@ def _saved_points(path: Path) -> dict[tuple[str, str, tuple[tuple[str, int], ...
 def run_benchmark(benchmark: KernelBenchmark, output_dir: Path, resume: bool = False) -> Path:
     """Times every provider on the grid of a benchmark, prints the results and saves them.
 
-    The results are saved after each point, so an interrupted run keeps the points that it timed.
+    Each point also holds the extra memory of one call: its peak over the memory of the inputs, in MiB. The results
+    are saved after each point, so an interrupted run keeps the points that it timed.
 
     Args:
         benchmark: The benchmark to run.
@@ -232,7 +249,10 @@ def run_benchmark(benchmark: KernelBenchmark, output_dir: Path, resume: bool = F
                     points.append(point)
                     table[x].append(f"{point['value']:>16.1f}")
                     # ruff: ignore[print] - the benchmark reports its progress
-                    print(f"{progress} {point['value']} {unit}, {point['ms']} ms, {status}", flush=True)
+                    print(
+                        f"{progress} {point['value']} {unit}, {point['ms']} ms, {point.get('extra_mib')} MiB, {status}",
+                        flush=True,
+                    )
                     _save(path, results)
             rows.extend(f"{x:>12d} " + " ".join(cells) for x, cells in table.items())
     print("\n".join(rows))  # ruff: ignore[print] - the benchmark reports its table to the terminal
