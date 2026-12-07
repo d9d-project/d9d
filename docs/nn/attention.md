@@ -35,6 +35,53 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Uses a pluggable [SDPA backend](#scaled-dot-product-attention-backends).
 *   Uses [rotary position embedding](./positional.md).
 
+### Calling a Sparse Attention Layer
+
+These sparse attention layers implement `d9d.nn.attention.SparseAttention`. Pass hidden states, the layer's rotary embeddings and optional `VarlenMetadata` in that order.
+
+```python
+output = layer(hidden_states, position_embeddings, varlen)
+output, kl = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=True)
+```
+
+The output has the shape of the hidden states. The auxiliary loss is a scalar on the same device.
+
+### DeepSeek Sparse Attention
+
+A `LightningIndexer` ranks causal keys for each query by a weighted sum of per-head ReLU dot products. The attention heads share the selected token indices. `GroupedQuerySparseAttention` applies this selection to grouped-query attention. `MultiHeadLatentSparseAttention` applies it to the expanded per-head keys and values of the training-time MLA projection. `index_top_k` is the number of tokens each query selects.
+
+The indexer rotates the leading dimensions of its queries and keys with the layer's position embeddings. As in DeepSeek-V3.2, MLA projects the indexer queries from its query bottleneck, and the shared index key passes a LayerNorm. For an independently sharded inner MLA with a low-rank query projection, register `project_query_latent` as an FSDP forward method alongside `project_query_key_value`. [DeepSeek-V3.2, section 2.1](https://arxiv.org/abs/2512.02556)
+
+Padding, causal constraints and packed sequence boundaries apply before top-k. Pass the same `VarlenMetadata` to the layer and to `indexer_loss` for packed training. A query with no available keys has zero attention output and contributes zero to the indexer loss.
+
+An additive mask can supply a finite bias or exclude a key with `-inf`. Boolean masks use PyTorch's convention of `True` for allowed keys. With a per-head mask the indexer ranks each key using the largest bias across heads, and each attention head retains its own bias.
+
+#### CUDA Kernels
+
+By default, fp16 and bf16 layers with Q/K widths up to 256 on NVIDIA GPUs of compute capability 8.0 and above read the selected K/V rows directly. [Sparse Attention Kernels](../kernel/sparse_attention.md#how-it-works) describes how the kernels run on each GPU.
+
+Pass `TorchSdpaBackendConfig()` or `EagerSdpaBackendConfig()` to use an explicit dense mask. The layer also uses the dense path for fp32, deterministic algorithms and differentiable attention biases. A single sequence with full top-k coverage and no external mask runs ordinary causal attention.
+
+On Hopper, an eight-head bf16 indexer of width 64 with top-k 2048 selects in two stages for unpacked causal sequences of at least 65536 tokens without an external mask. For long prefixes it ranks blocks of eight adjacent keys by their largest key score. It then selects the top 2048 keys from the best 2048 of these eight-key blocks.
+
+The selector uses PyTorch top-k by default on Hopper. On B200 and B300 it uses DeepSelect when its optional CUDA extension is installed, top-k is at most 4096 and the fp32 score rows meet the extension's alignment and width requirements. Other shapes use PyTorch. Set `D9D_DSA_TOPK_BACKEND=torch` to force PyTorch, or `D9D_DSA_TOPK_BACKEND=deepselect` to use an extension built for the local GPU. H100 requires an SM90a build. [DeepSelect build and installation](https://github.com/deepseek-ai/DeepSelect)
+
+#### Training the Indexer
+
+Use `layer.indexer_loss(hidden_states, position_embeddings, attention_mask=mask)` for dense warm-up. It distills the full causal history. During sparse training, request the auxiliary loss in the layer's forward. The attention and KL then use the exact same top-k indices, including for tied scores and interleaved microbatches. The teacher reuses the attention Q/K projections and averages the distributions of heads with at least one available key. The KL is accumulated in fp32 and only trains the indexer projections.
+
+```python
+output, aux_loss = layer(hidden_states, position_embeddings, attention_mask=mask, return_indexer_loss=True)
+```
+
+Both sparse training and `indexer_loss` enter the regular layer forward so FSDP and HSDP run their parameter hooks. If you shard the inner attention independently, also register `"project_query_key_value"` on it for the projection calls of the indexer target. The indexer needs no registration: the layer calls its `forward()`.
+
+To measure a full training step, including routing, indexer KL and backward, run the layer benchmark on one GPU. `--budget` is the number of tokens each query selects.
+
+```bash
+uv run python -m d9d_dev.nn.attention.benchmark --layer dsa --seq 262144 --budget 2048
+```
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

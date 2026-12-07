@@ -41,6 +41,13 @@ _SDPA_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, Tolerance]] = {
     torch.bfloat16: Tolerance(atol=3e-2, rtol=3e-2),
 }
 
+# An auxiliary KL averages a low-precision softmax over many queries: in bf16 it moves by about 1e-2 from an fp32
+# reference.
+_KL_TOLERANCE_BY_DTYPE: Final[dict[torch.dtype, Tolerance]] = {
+    torch.float32: Tolerance(atol=1e-6, rtol=1e-4),
+    torch.bfloat16: Tolerance(atol=1e-4, rtol=3e-2),
+}
+
 
 def forward_tolerance_for(dtype: torch.dtype) -> Tolerance:
     return _FORWARD_TOLERANCE_BY_DTYPE.get(dtype, Tolerance(atol=1e-5, rtol=1e-5))
@@ -52,3 +59,7 @@ def grad_tolerance_for(dtype: torch.dtype) -> GradTolerance:
 
 def sdpa_tolerance_for(dtype: torch.dtype) -> Tolerance:
     return _SDPA_TOLERANCE_BY_DTYPE[dtype]
+
+
+def kl_tolerance_for(dtype: torch.dtype) -> Tolerance:
+    return _KL_TOLERANCE_BY_DTYPE[dtype]

@@ -1,4 +1,5 @@
 import dataclasses
+from typing import Literal, Protocol, overload
 
 import torch
 
@@ -19,3 +20,43 @@ class VarlenMetadata:
 
     cu_seqlens: torch.Tensor
     max_seqlen: int
+
+    def segment_ids(self, seq_len: int) -> torch.Tensor:
+        """Returns the segment index of each token in the packed row."""
+        positions = torch.arange(seq_len, device=self.cu_seqlens.device)
+        return torch.bucketize(positions, self.cu_seqlens[1:-1], right=True)
+
+
+class SparseAttention(Protocol):
+    """Protocol for causal attention over a batch or a packed row, optionally returning a scalar indexer KL."""
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        return_indexer_loss: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Computes attention with the same shape as the input and the requested auxiliary loss."""
+        ...
+
+    @overload
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        return_indexer_loss: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        return_indexer_loss: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
