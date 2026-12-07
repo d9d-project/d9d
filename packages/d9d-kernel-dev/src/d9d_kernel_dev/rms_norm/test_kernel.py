@@ -1,5 +1,6 @@
 import pytest
 import torch
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 from d9d_kernel.rms_norm import rms_norm
 from torch.testing import assert_close
 
@@ -81,3 +82,33 @@ def test_rms_norm_non_contiguous() -> None:
     assert_close(out_k, out_ref, rtol=1e-5, atol=1e-5)
     assert_close(x_k.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
     assert_close(weight_k.grad, weight_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(
+    ("direction", "computes_x", "computes_weight"),
+    [(GradDirection.inputs, True, False), (GradDirection.weight, False, True)],
+)
+def test_rms_norm_split_backward(direction, computes_x, computes_weight):
+    x = torch.randn((300, 1024), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((1024,), device="cuda", dtype=torch.bfloat16)
+    grad_output = torch.randn_like(x)
+
+    x_full = x.clone().requires_grad_()
+    weight_full = weight.clone().requires_grad_()
+    rms_norm(x_full, weight_full).backward(grad_output)
+
+    x_k = x.clone().requires_grad_()
+    weight_k = weight.clone().requires_grad_()
+    out = rms_norm(x_k, weight_k)
+    with GLOBAL_GRAD_CONTEXT.with_directions(direction):
+        out.backward(grad_output)
+
+    assert (x_k.grad is not None) == computes_x
+    assert (weight_k.grad is not None) == computes_weight
+    # Each direction autotunes its own launch configuration, which changes the order of the sums. The weight gradient
+    # also sums the rows with atomic adds. So the gradients match up to rounding, not bit for bit.
+    if computes_x:
+        torch.testing.assert_close(x_k.grad, x_full.grad)
+    if computes_weight:
+        torch.testing.assert_close(weight_k.grad, weight_full.grad)

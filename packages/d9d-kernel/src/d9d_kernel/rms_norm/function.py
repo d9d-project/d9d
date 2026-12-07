@@ -1,6 +1,7 @@
 from typing import Any
 
 import torch
+from d9d_autograd.split_backward import GradDirection, needs_input_grad
 from torch.autograd import Function
 
 from .op import rms_norm_backward, rms_norm_forward
@@ -21,10 +22,18 @@ class RMSNormFunction(Function):
     @staticmethod
     def backward(  # ty: ignore[incompatible-method-override] - torch declares backward with variadic grad_outputs
         ctx: Any, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, None, None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
         x, weight = ctx.saved_tensors
         inv_rms = ctx.inv_rms
-        grad_x, grad_weight = rms_norm_backward(grad_output, x, weight, inv_rms, zero_centered=ctx.zero_centered)
+        grad_x, grad_weight = rms_norm_backward(
+            grad_output,
+            x,
+            weight,
+            inv_rms,
+            zero_centered=ctx.zero_centered,
+            compute_grad_x=needs_input_grad(ctx, 0, GradDirection.inputs),
+            compute_grad_weight=needs_input_grad(ctx, 1, GradDirection.weight),
+        )
         return grad_x, grad_weight, None, None
 
 

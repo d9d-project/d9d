@@ -1207,12 +1207,14 @@ name = "d9d-kernel"
 version = "0.31.0"
 source = { editable = "packages/d9d-kernel" }
 dependencies = [
+    { name = "d9d-autograd" },
     { name = "torch" },
     { name = "triton" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "d9d-autograd", editable = "packages/d9d-autograd" },
     { name = "torch", specifier = ">=2.14.0" },
     { name = "triton", specifier = ">=3.6.0" },
 ]
