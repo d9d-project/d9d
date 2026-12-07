@@ -135,6 +135,17 @@ A kernel of your own can take extra inputs, e.g. a learned bias per query and he
 
 It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) and requires the `d9d[linear-attention]` extra.
 
+### Kimi Delta Attention
+
+`d9d.nn.attention.linear.KimiDeltaAttention` applies a learned decay per key channel. Its short convolution and delta-rule state reset at each packed document. Install the `linear-attention` extra for the FLA kernels. CUDA training on Ampere and newer NVIDIA GPUs uses chunked KDA for bf16 and fp16 inputs with head width up to 256. The reference recurrence also supports CPU checks. [Kimi Linear](https://arxiv.org/abs/2510.26692)
+
+```python
+from d9d.nn.attention.linear import KimiDeltaAttention
+
+layer = KimiDeltaAttention(hidden_size=2048, num_heads=16, head_dim=128)
+output = layer(hidden_states, varlen=pack)
+```
+
 ## Variable-Length Attention
 
 A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every segment.
