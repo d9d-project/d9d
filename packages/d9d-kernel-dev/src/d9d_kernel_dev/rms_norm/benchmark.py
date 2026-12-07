@@ -1,15 +1,13 @@
 # Benchmarks rms_norm against other implementations and saves the results for the docs. Run it from the root of
 # the repository with:
 #   uv run python -m d9d_kernel_dev.rms_norm.benchmark docs/kernel/benchmark
-import argparse
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 from d9d_kernel.rms_norm import rms_norm
 
-from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_benchmark
+from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_from_command_line
 from d9d_kernel_dev.rms_norm.reference_impl import rms_norm_liger_kernel, rms_norm_torch, rms_norm_torch_functional
 
 
@@ -53,6 +51,4 @@ class RmsNormBenchmark(KernelBenchmark):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmarks rms_norm against other implementations.")
-    parser.add_argument("output_dir", type=Path, help="The directory of the results of all kernels.")
-    run_benchmark(RmsNormBenchmark(), parser.parse_args().output_dir)
+    run_from_command_line("Benchmarks rms_norm against other implementations.", [RmsNormBenchmark()])

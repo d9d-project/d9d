@@ -1,4 +1,5 @@
 import abc
+import argparse
 import dataclasses
 import datetime as dt
 import importlib.metadata
@@ -136,19 +137,75 @@ def _device_slug(device_name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", device_name.lower()).strip("-")
 
 
-def run_benchmark(benchmark: KernelBenchmark, output_dir: Path) -> Path:
+def _time_point(
+    benchmark: KernelBenchmark, provider: str, mode: Mode, x: int, config: Mapping[str, int]
+) -> dict[str, float] | None:
+    # Returns the point of the results, or None if the provider ran out of memory.
+    timing = _measure_point(benchmark, provider, mode, x, config)
+    if timing is None:
+        return None
+    work = benchmark.work(mode, x, config) * benchmark.metric.scale
+    return {
+        "x": x,
+        "value": _round(work / (timing.median_ms * 1e-3)),
+        "low": _round(work / (timing.high_ms * 1e-3)),
+        "high": _round(work / (timing.low_ms * 1e-3)),
+        "ms": _round(timing.median_ms),
+    }
+
+
+def _save(path: Path, results: dict[str, Any]) -> None:
+    # Write a new file and rename it, so that an interrupted write keeps the previous results.
+    partial = path.with_suffix(".json.tmp")
+    partial.write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
+    partial.replace(path)
+
+
+def _series_key(provider: str, mode: str, config: Mapping[str, int]) -> tuple[str, str, tuple[tuple[str, int], ...]]:
+    return provider, mode, tuple(sorted(config.items()))
+
+
+def _saved_points(path: Path) -> dict[tuple[str, str, tuple[tuple[str, int], ...]], dict[int, dict[str, float]]]:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        _series_key(entry["provider"], entry["mode"], entry["config"]): {point["x"]: point for point in entry["points"]}
+        for entry in saved["series"]
+    }
+
+
+def run_benchmark(benchmark: KernelBenchmark, output_dir: Path, resume: bool = False) -> Path:
     """Times every provider on the grid of a benchmark, prints the results and saves them.
+
+    The results are saved after each point, so an interrupted run keeps the points that it timed.
 
     Args:
         benchmark: The benchmark to run.
         output_dir: The directory of the results of all kernels, e.g. ``docs/kernel/benchmark``.
+        resume: If ``True``, the points in the saved results are kept and only the missing points are timed.
+            Otherwise, every point is timed again.
 
     Returns:
         The path of the saved results: ``<output_dir>/<name>/<device>.json``.
     """
     device_name = torch.cuda.get_device_name()
+    kernel_dir = output_dir / benchmark.name
+    kernel_dir.mkdir(parents=True, exist_ok=True)
+    path = kernel_dir / f"{_device_slug(device_name)}.json"
+    saved = _saved_points(path) if resume and path.exists() else {}
+
     series = []
-    rows = [f"{benchmark.name} on {device_name}, {benchmark.metric.name}, {benchmark.metric.unit}"]
+    results = {
+        "kernel": benchmark.name,
+        "device": device_name,
+        "dtype": str(benchmark.dtype).removeprefix("torch."),
+        "metric": {"name": benchmark.metric.name, "unit": benchmark.metric.unit},
+        "x_name": benchmark.x_name,
+        "versions": {package: importlib.metadata.version(package) for package in ("d9d-kernel", "torch", "triton")},
+        "date": dt.datetime.now(tz=dt.UTC).date().isoformat(),
+        "series": series,
+    }
+    unit = benchmark.metric.unit
+    rows = [f"{benchmark.name} on {device_name}, {benchmark.metric.name}, {unit}"]
     for mode in benchmark.modes:
         for config in benchmark.configs:
             rows.extend(
@@ -160,37 +217,40 @@ def run_benchmark(benchmark: KernelBenchmark, output_dir: Path) -> Path:
             table: dict[int, list[str]] = {x: [] for x in benchmark.x_values}
             for provider in benchmark.providers:
                 points = []
+                series.append({"provider": provider, "mode": str(mode), "config": dict(config), "points": points})
+                saved_series = saved.get(_series_key(provider, str(mode), config), {})
                 for x in benchmark.x_values:
-                    timing = _measure_point(benchmark, provider, mode, x, config)
-                    if timing is None:
+                    progress = f"{benchmark.name} {mode} {dict(config)} {provider} {benchmark.x_name}={x}:"
+                    point = saved_series.get(x)
+                    status = "saved" if point is not None else "timed"
+                    if point is None:
+                        point = _time_point(benchmark, provider, mode, x, config)
+                    if point is None:
                         table[x].append(f"{'OOM':>16s}")
+                        print(f"{progress} OOM", flush=True)  # ruff: ignore[print] - the benchmark reports its progress
                         continue
-                    work = benchmark.work(mode, x, config) * benchmark.metric.scale
-                    point = {
-                        "x": x,
-                        "value": _round(work / (timing.median_ms * 1e-3)),
-                        "low": _round(work / (timing.high_ms * 1e-3)),
-                        "high": _round(work / (timing.low_ms * 1e-3)),
-                        "ms": _round(timing.median_ms),
-                    }
                     points.append(point)
                     table[x].append(f"{point['value']:>16.1f}")
-                series.append({"provider": provider, "mode": str(mode), "config": dict(config), "points": points})
+                    # ruff: ignore[print] - the benchmark reports its progress
+                    print(f"{progress} {point['value']} {unit}, {point['ms']} ms, {status}", flush=True)
+                    _save(path, results)
             rows.extend(f"{x:>12d} " + " ".join(cells) for x, cells in table.items())
     print("\n".join(rows))  # ruff: ignore[print] - the benchmark reports its table to the terminal
-
-    results = {
-        "kernel": benchmark.name,
-        "device": device_name,
-        "dtype": str(benchmark.dtype).removeprefix("torch."),
-        "metric": {"name": benchmark.metric.name, "unit": benchmark.metric.unit},
-        "x_name": benchmark.x_name,
-        "versions": {package: importlib.metadata.version(package) for package in ("d9d-kernel", "torch", "triton")},
-        "date": dt.datetime.now(tz=dt.UTC).date().isoformat(),
-        "series": series,
-    }
-    kernel_dir = output_dir / benchmark.name
-    kernel_dir.mkdir(parents=True, exist_ok=True)
-    path = kernel_dir / f"{_device_slug(device_name)}.json"
-    path.write_text(json.dumps(results, indent=1) + "\n")
     return path
+
+
+def run_from_command_line(description: str, benchmarks: Sequence[KernelBenchmark]) -> None:
+    """Parses the command line of a benchmark script and runs its benchmarks.
+
+    The command line takes the directory of the results of all kernels and ``--resume``. See ``run_benchmark()``.
+
+    Args:
+        description: The description of the script.
+        benchmarks: The benchmarks to run.
+    """
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("output_dir", type=Path, help="The directory of the results of all kernels.")
+    parser.add_argument("--resume", action="store_true", help="Keep the saved points and time only the missing ones.")
+    args = parser.parse_args()
+    for benchmark in benchmarks:
+        run_benchmark(benchmark, args.output_dir, resume=args.resume)

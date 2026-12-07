@@ -1,16 +1,14 @@
 # Benchmarks the attention merge kernels against PyTorch and saves the results for the docs. Run it from the root of
 # the repository with:
 #   uv run python -m d9d_kernel_dev.attention_merge.benchmark docs/kernel/benchmark
-import argparse
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 from d9d_kernel.attention_merge import attention_sink_gradient, merge_attention
 
 from d9d_kernel_dev.attention_merge.reference_impl import attention_sink_gradient_torch, merge_attention_torch
-from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_benchmark
+from d9d_kernel_dev.benchmark import MEMORY_THROUGHPUT, KernelBenchmark, Mode, run_from_command_line
 
 # The kernels read and write rows of one query and head, so only total_q * num_heads matters, not the split.
 _NUM_HEADS = 32
@@ -88,8 +86,6 @@ class SinkGradientBenchmark(_AttentionMergeBenchmark):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmarks the attention merge kernels against PyTorch.")
-    parser.add_argument("output_dir", type=Path, help="The directory of the results of all kernels.")
-    output_dir = parser.parse_args().output_dir
-    run_benchmark(MergeBenchmark(), output_dir)
-    run_benchmark(SinkGradientBenchmark(), output_dir)
+    run_from_command_line(
+        "Benchmarks the attention merge kernels against PyTorch.", [MergeBenchmark(), SinkGradientBenchmark()]
+    )
