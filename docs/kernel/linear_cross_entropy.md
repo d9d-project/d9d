@@ -11,7 +11,7 @@
 
 ### Skipping Light Logits
 
-With a positive `grad_threshold`, the backward pass skips tiles of logits with little softmax mass. Each token may lose up to `grad_threshold` times the largest `|grad_loss| * (1 - p_target)` of the call. So tokens with small gradients can lose a large share of theirs. The logits of the targets are never skipped. With `grad_threshold=0`, the default, the gradients are exact.
+With a positive `grad_threshold`, the backward pass skips tiles of logits with little softmax mass. Each token may lose up to `grad_threshold` times the largest `|grad_loss| * (1 - p_target)` of the call. So tokens with small gradients can lose a large share of theirs. The logits of the targets are never skipped. With `grad_threshold=0`, the default of `linear_cross_entropy()`, the gradients are exact. The causal language modeling head uses `2**-5`.
 
 ### Limits
 

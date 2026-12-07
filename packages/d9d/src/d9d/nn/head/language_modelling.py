@@ -25,7 +25,7 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
         split_vocab_size: Mapping[str, int],
         split_order: Sequence[str],
         hidden_size: int,
-        grad_threshold: float = 0.0,
+        grad_threshold: float = 2**-5,
     ):
         """Constructs the ``SplitLanguageModellingHead`` object.
 

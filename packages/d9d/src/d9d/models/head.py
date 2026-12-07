@@ -22,7 +22,7 @@ class CausalLMHeadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["causal_lm"] = "causal_lm"
-    grad_threshold: float = Field(default=0.0, ge=0, lt=1)
+    grad_threshold: float = Field(default=2**-5, ge=0, lt=1)
 
 
 class ClassificationHeadConfig(BaseModel):
