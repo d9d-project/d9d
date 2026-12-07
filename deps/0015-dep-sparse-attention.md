@@ -3,6 +3,7 @@ DEP: 0015
 Title: Sparse attention layer interface
 Author: maloimushiy
 Type: Feature
+Implemented: #190
 ---
 
 # DEP-0015: Sparse attention layer interface
