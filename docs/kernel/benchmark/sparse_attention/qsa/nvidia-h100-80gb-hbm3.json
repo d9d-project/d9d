@@ -1,0 +1,62 @@
+{
+ "kernel": "qsa",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Training throughput",
+  "unit": "tokens/s"
+ },
+ "x_name": "sequence_length",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "before",
+   "mode": "forward_backward",
+   "config": {
+    "token_budget": 2048
+   },
+   "points": [
+    {
+     "x": 262144,
+     "value": 103200.0,
+     "low": 103100.0,
+     "high": 103300.0,
+     "ms": 2541.0,
+     "extra_mib": 19040.0,
+     "errors": {
+      "loss_abs": 0.0,
+      "sampled_dx_rel_l2": 1.908e-05,
+      "sampled_weights_rel_l2": 1.697e-05
+     }
+    }
+   ]
+  },
+  {
+   "provider": "after",
+   "mode": "forward_backward",
+   "config": {
+    "token_budget": 2048
+   },
+   "points": [
+    {
+     "x": 262144,
+     "value": 207700.0,
+     "low": 207400.0,
+     "high": 208100.0,
+     "ms": 1262.0,
+     "extra_mib": 19040.0,
+     "errors": {
+      "loss_abs": 0.0,
+      "sampled_dx_rel_l2": 0.0007774,
+      "sampled_weights_rel_l2": 1.753e-05
+     }
+    }
+   ]
+  }
+ ]
+}
