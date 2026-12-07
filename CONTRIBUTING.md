@@ -32,7 +32,7 @@ Before starting work on a major feature, we highly recommend jumping into our [D
     # All extras at once, or pick specific ones with `--extra <name>`
     uv sync --all-extras
     ```
-    Some extras (`backend-grouped-mm-grouped-gemm`, `backend-expert-parallel-deepep`, `backend-sdpa-flash-attention-2`)
+    Some extras (`backend-grouped-mm-grouped-gemm`, `backend-expert-parallel-deepep`)
     contain CUDA extensions without usable prebuilt wheels, so uv builds them from source against the locked `torch`
     (pinned revisions live in `[tool.uv.sources]` of `pyproject.toml`). This requires the CUDA 13 toolkit installed at
     `/usr/local/cuda`, and the first build takes a while.
