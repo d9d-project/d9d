@@ -105,14 +105,14 @@ function chartOption(results, spec, colors) {
     animation: false,
     title: {
       // A page can show several kernels, so the title names the kernel of the chart.
-      text: `${results.kernel}, ${MODE_NAMES[spec.mode] ?? spec.mode}: ${metric.name}, ${metric.better} is better`,
+      text: `${results.kernel}, ${MODE_NAMES[spec.mode] ?? spec.mode}: ${[metric.name, metric.unit].filter(Boolean).join(", ")}, ${metric.better} is better`,
       subtext: [results.device, results.dtype, ...Object.entries(spec.config).map(([key, value]) => `${key} ${value}`)].join(", "),
       left: 0,
       textStyle: { fontSize: 13, fontWeight: 500, color: colors.text },
       subtextStyle: { fontSize: 11, color: colors.textLight },
     },
-    // A scrolling legend keeps one row, so that many implementations do not cover the name of the axis.
-    legend: { type: "scroll", top: 44, left: 0, right: 0, textStyle: { color: colors.text }, inactiveColor: colors.grid },
+    // Many implementations wrap the legend into a second row, so the unit goes into the title instead of the axis.
+    legend: { top: 44, left: 0, right: 32, textStyle: { color: colors.text }, inactiveColor: colors.grid },
     grid: { top: 96, left: 8, right: 16, bottom: 32, containLabel: true },
     tooltip: {
       trigger: "axis",
@@ -142,8 +142,6 @@ function chartOption(results, spec, colors) {
     },
     yAxis: {
       type: metric.axis,
-      name: unit,
-      nameTextStyle: { color: colors.textLight, align: "left" },
       axisLabel: { color: colors.textLight },
       splitLine: { lineStyle: { color: colors.grid, type: "dashed" } },
     },
