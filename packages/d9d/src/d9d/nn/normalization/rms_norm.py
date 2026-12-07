@@ -39,6 +39,9 @@ class RMSNorm(nn.Module, ModuleLateInit):
         Returns:
             The normalized tensor. Shape: ``(..., hidden_size)``.
         """
+        if x.device.type == "cpu":
+            weight = self.weight.float() + 1 if self._zero_centered else self.weight.float()
+            return torch.nn.functional.rms_norm(x.float(), self.weight.shape, weight, eps=self._eps).to(x.dtype)
         return rms_norm(x, self.weight, eps=self._eps, zero_centered=self._zero_centered)
 
     def reset_parameters(self) -> None:

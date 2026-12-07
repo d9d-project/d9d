@@ -1,11 +1,15 @@
+from typing import Literal, overload
+
 import torch
+from d9d_kernel.dsa import IndexedKeys
 from torch import nn
 
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AttentionWindow, self_attention
-from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
+from .sdpa.backend import AnySdpaBackendConfig, EagerSdpaBackendConfig, SdpaBackend, build_sdpa_backend
+from .selected import selected_self_attention
 from .types import VarlenMetadata
 
 
@@ -101,6 +105,7 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         self._q_lora_rank = q_lora_rank
         self._scaling = self._qk_head_dim**-0.5
         self._window = window
+        self._eager_selection = isinstance(sdpa_backend, EagerSdpaBackendConfig)
 
         self.q_proj: LowRankProjection | nn.Linear
         if q_lora_rank is not None:
@@ -132,33 +137,49 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         """Rank of the Q low-rank path, or ``None`` if Q is projected directly."""
         return self._q_lora_rank
 
-    def forward(
+    @property
+    def scaling(self) -> float:
+        """Softmax scaling factor for attention and distillation."""
+        return self._scaling
+
+    def project_query_key_value(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        varlen: VarlenMetadata | None,
-    ) -> torch.Tensor:
-        """Computes Multi-Head Latent Attention.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Projects the inputs into the query, key and value states consumed by the attention kernel.
+
+        The latent compression and RoPE are already applied to the returned states; the decoupled
+        RoPE key sub-vector is shared across all heads (MQA-style), so keys carry a full head axis.
 
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
             position_embeddings: Tuple ``(cos, sin)`` for the RoPE sub-vectors.
-                Each tensor shape: ``(batch, seq_len, qk_rope_head_dim)``.
-            varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
-                attention is block-diagonal over the segments.
 
         Returns:
-            Output tensor. Shape: ``(batch, seq_len, hidden_size)``.
+            A tuple of query, key and value states. Shapes: ``(batch, seq_len, n_heads, qk_head_dim)``
+            for the queries and keys, and ``(batch, seq_len, n_heads, v_head_dim)`` for the values.
         """
+        # Expose projections as an independent FSDP forward method for dense indexer warm-up.
+        return self._project_qkv(hidden_states, position_embeddings)
+
+    def _project_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, s, _ = hidden_states.shape
         cos, sin = position_embeddings
 
+        # --- Q ---
         q = self.q_proj(hidden_states)
+        cos, sin = cos.to(q.dtype), sin.to(q.dtype)
         q = q.view(b, s, self._n_heads, self._qk_head_dim)
         q_nope, q_rope = q.split([self._qk_nope_head_dim, self._qk_rope_head_dim], dim=-1)
         q_rope, _ = self.rope(q_rope, q_rope, cos, sin)
         q = torch.cat([q_nope, q_rope], dim=-1)
 
+        # --- KV ---
         kv = self.kv_down_proj(hidden_states)
         c_kv, k_rope = kv.split([self._kv_lora_rank, self._qk_rope_head_dim], dim=-1)
         c_kv = self.kv_down_norm(c_kv)
@@ -166,15 +187,70 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         kv_expanded = kv_expanded.view(b, s, self._n_heads, self._qk_nope_head_dim + self._v_head_dim)
         k_nope, v = kv_expanded.split([self._qk_nope_head_dim, self._v_head_dim], dim=-1)
 
-        # k_rope is shared across all heads (MQA-style). expand() does not copy, so contiguous()
-        # materializes the tensor before RoPE.
-        k_rope = k_rope.unsqueeze(2).expand(-1, -1, self._n_heads, -1).contiguous()
+        k_rope = k_rope.unsqueeze(2)
         _, k_rope = self.rope(k_rope, k_rope, cos, sin)
+        k_rope = k_rope.expand(-1, -1, self._n_heads, -1)
         k = torch.cat([k_nope, k_rope], dim=-1)
 
-        out = self_attention(q, k, v, varlen, self._window, self._scaling, self.kernel)
+        return q, k, v
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Computes Multi-Head Latent Attention.
+
+        Args:
+            hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
+            varlen: Segment boundaries of a packed row.
+            return_query_key: Also return the rotated queries and keys for attention distillation.
+            attention_mask: Optional attention mask.
+            position_embeddings: Tuple ``(cos, sin)`` for the RoPE sub-vectors.
+                Each tensor shape: ``(batch, seq_len, qk_rope_head_dim)``.
+
+        Returns:
+            Attention output, optionally followed by the projected queries and keys.
+        """
+        b, s, _ = hidden_states.shape
+
+        q, k, v = self._project_qkv(hidden_states, position_embeddings)
+
+        if attention_mask is None:
+            out = self_attention(q, k, v, varlen, self._window, self._scaling, self.kernel)
+        else:
+            out = selected_self_attention(
+                q, k, v, attention_mask, varlen, self._window, self._scaling, eager=self._eager_selection
+            )
         out = out.reshape(b, s, self._n_heads * self._v_head_dim)
-        return self.o_proj(out)
+        output = self.o_proj(out)
+        return (output, q, k) if return_query_key else output
 
     def reset_parameters(self):
         """Resets module parameters."""
