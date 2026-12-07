@@ -5,6 +5,7 @@ import torch
 from d9d.model_state.mapper.compose import ModelStateMapperParallel
 from d9d.model_state.mapper.leaf import ModelStateMapperRename
 from d9d.nn.attention import MultiHeadLatentAttention
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.positional import RotaryEmbeddingStyle
 from torch import nn
 from transformers import DeepseekV2Config
@@ -112,7 +113,7 @@ def build_hf_deepseekv2(dtype: torch.dtype):
 
 
 def build_d9d(dtype: torch.dtype) -> MultiHeadLatentAttention:
-    """Build MLA with is_causal=False to match HF eager mode (no causal mask when mask=None)."""
+    """Build bidirectional MLA to match HF eager mode (no causal mask when mask=None)."""
     with torch_seed(42):
         return (
             MultiHeadLatentAttention(
@@ -124,7 +125,7 @@ def build_d9d(dtype: torch.dtype) -> MultiHeadLatentAttention:
                 kv_lora_rank=_KV_LORA_RANK,
                 q_lora_rank=_Q_LORA_RANK,
                 qk_down_norm_eps=_NORM_EPS,
-                is_causal=False,
+                window=AttentionWindow(None, None),
                 rope_style=RotaryEmbeddingStyle.INTERLEAVED,
             )
             .cuda()
@@ -154,7 +155,6 @@ def test_consistent_to_hf(dtype: torch.dtype):
     clone_module_weights(module_hf, module_d9d, map_with=mapper)
     out_d9d = module_d9d(
         inputs_d9d.hidden_states + inputs_d9d.pre,
-        attention_mask=None,
         position_embeddings=inputs_d9d.rope,
         varlen=None,
     )

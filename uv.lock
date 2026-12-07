@@ -50,11 +50,6 @@ name = "deep-ep"
 version = "1.2.1+9af0e0d"
 
 [[manifest.dependency-metadata]]
-name = "flash-attn"
-version = "2.8.4"
-requires-dist = ["torch", "einops"]
-
-[[manifest.dependency-metadata]]
 name = "nv-grouped-gemm"
 requires-dist = ["absl-py", "numpy", "torch"]
 
@@ -1100,9 +1095,6 @@ backend-grouped-mm-grouped-gemm = [
 backend-grouped-mm-quack = [
     { name = "quack-kernels" },
 ]
-backend-sdpa-flash-attention-2 = [
-    { name = "flash-attn" },
-]
 backend-sdpa-flash-attention-4 = [
     { name = "flash-attn-4" },
 ]
@@ -1138,8 +1130,7 @@ requires-dist = [
     { name = "d9d-pytree", editable = "packages/d9d-pytree" },
     { name = "deep-ep", marker = "extra == 'backend-expert-parallel-deepep'", git = "https://github.com/deepseek-ai/DeepEP?rev=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" },
     { name = "fla-core", marker = "extra == 'linear-attention'", specifier = ">=0.4.2" },
-    { name = "flash-attn", marker = "extra == 'backend-sdpa-flash-attention-2'", git = "https://github.com/Dao-AILab/flash-attention?rev=edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d" },
-    { name = "flash-attn-4", marker = "extra == 'backend-sdpa-flash-attention-4'", specifier = ">=4.0.0b32" },
+    { name = "flash-attn-4", marker = "extra == 'backend-sdpa-flash-attention-4'", specifier = ">=4.0.0b42" },
     { name = "mlflow-skinny", marker = "extra == 'tracker-mlflow'", specifier = ">=3.0.0" },
     { name = "nv-grouped-gemm", marker = "extra == 'backend-grouped-mm-grouped-gemm'", specifier = ">=1.1.4" },
     { name = "plotly", marker = "extra == 'visualization'", specifier = ">=6.0.0" },
@@ -1154,7 +1145,7 @@ requires-dist = [
     { name = "triton", specifier = ">=3.6.0" },
     { name = "wandb", marker = "extra == 'tracker-wandb'", specifier = ">=0.25.0" },
 ]
-provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-2", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
+provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
 
 [[package]]
 name = "d9d-autograd"
@@ -1414,17 +1405,8 @@ wheels = [
 ]
 
 [[package]]
-name = "flash-attn"
-version = "2.8.4"
-source = { git = "https://github.com/Dao-AILab/flash-attention?rev=edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d#edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d" }
-dependencies = [
-    { name = "einops" },
-    { name = "torch" },
-]
-
-[[package]]
 name = "flash-attn-4"
-version = "4.0.0b32"
+version = "4.0.0b42"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -1435,9 +1417,9 @@ dependencies = [
     { name = "torch-c-dlpack-ext" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/93/c5/83d5a216d0518bc2ca4320a9f10e7f2cd794bf543863608ca136e28112dc/flash_attn_4-4.0.0b32.tar.gz", hash = "sha256:8fbdca2ef29080a89a396d3be8c53b3925145c266e60cdde0c15d0eb73c8bc09", size = 401487, upload-time = "2026-09-23T08:21:22.003Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a0/ee/2cadadef462a228fd7daa68cb57685695c1e0f1446b73d80f24f93f5aa40/flash_attn_4-4.0.0b42.tar.gz", hash = "sha256:528220f9268ac457348bc0f3471cb411489b0a24860157a23c593588d2fc150c", size = 548224, upload-time = "2026-12-02T08:16:32.771Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/40/d0/b1e9ab8eefc9e67179a372c3e1a8e9f83d963c3a8e5bd4c738e55dd134c0/flash_attn_4-4.0.0b32-py3-none-any.whl", hash = "sha256:9299da3524d579d84eb92954d3243aa095d55ebdafcf80d6a9766fd96fe8a562", size = 426775, upload-time = "2026-09-23T08:21:20.447Z" },
+    { url = "https://files.pythonhosted.org/packages/42/85/ceb427a825034d90dac3a23853fd2970244315cfc3c9ff127b2dcc4747ad/flash_attn_4-4.0.0b42-py3-none-any.whl", hash = "sha256:eb65d0214252ea1f1efc0a7427070e272e7a984360f44d995865748affe23bf6", size = 577205, upload-time = "2026-12-02T08:16:31.281Z" },
 ]
 
 [[package]]

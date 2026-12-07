@@ -1,25 +1,22 @@
-"""Scaled dot-product attention backends and their configurations."""
+"""Scaled dot-product attention over key blocks: the call types, ``sdpa()`` and the merge of key blocks.
 
-from .config import (
-    AnySdpaBackendConfig,
-    EagerSdpaBackendConfig,
-    FlashAttention2SdpaBackendConfig,
-    FlashAttention4SdpaBackendConfig,
-    SdpaParameters,
-    TorchSdpaBackendConfig,
-    TorchSdpaBackendType,
-)
-from .factory import build_sdpa_backend
-from .protocol import SdpaBackend
+The backends that compute each block are in ``d9d.nn.attention.sdpa.backend``.
+"""
+
+from .function import sdpa
+from .merge import merge_sdpa_outputs, sdpa_sink_gradient
+from .self_attention import self_attention
+from .types import SdpaGradients, SdpaKeyBlock, SdpaOutput, SdpaQueries
+from .window import AttentionWindow
 
 __all__ = [
-    "AnySdpaBackendConfig",
-    "EagerSdpaBackendConfig",
-    "FlashAttention2SdpaBackendConfig",
-    "FlashAttention4SdpaBackendConfig",
-    "SdpaBackend",
-    "SdpaParameters",
-    "TorchSdpaBackendConfig",
-    "TorchSdpaBackendType",
-    "build_sdpa_backend",
+    "AttentionWindow",
+    "SdpaGradients",
+    "SdpaKeyBlock",
+    "SdpaOutput",
+    "SdpaQueries",
+    "merge_sdpa_outputs",
+    "sdpa",
+    "sdpa_sink_gradient",
+    "self_attention",
 ]

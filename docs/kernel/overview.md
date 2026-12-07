@@ -12,4 +12,5 @@ d9d layers, e.g. `RMSNorm`, call these kernels.
 
 ## Kernels
 
+*   **[Attention Merge](./attention_merge.md)**: The merge of attention results by their log-sum-exp and the gradient of an attention sink.
 *   **[RMSNorm](./rms_norm.md)**: Fused forward and backward passes of RMS normalization.

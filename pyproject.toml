@@ -32,8 +32,6 @@ d9d-pytree = { workspace = true }
 deep-ep = { git = "https://github.com/deepseek-ai/DeepEP", rev = "9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" }
 # PyPI only has cut-cross-entropy 25.1.1; this commit is the 25.9.3 version bump
 cut-cross-entropy = { git = "https://github.com/apple/ml-cross-entropy", rev = "b7a02791b234e187b524fb1dba6a812d521b203a" }
-# flash-attn <= 2.8.3.post1 on PyPI hardcodes -std=c++17, while torch >= 2.13 headers require C++20; fixed upstream here
-flash-attn = { git = "https://github.com/Dao-AILab/flash-attention", rev = "edb5c76ee329b18ed95d1f7ea9aa522a1331ab7d" }
 
 [tool.uv.extra-build-dependencies]
 deep-ep = [
@@ -46,13 +44,6 @@ nv-grouped-gemm = [
     { requirement = "torch", match-runtime = true },
     "ninja",
 ]
-flash-attn = [
-    { requirement = "torch", match-runtime = true },
-    "ninja",
-    "packaging",
-    "psutil",
-    "wheel",
-]
 
 [tool.uv.extra-build-variables]
 # DeepEP 1.x compiles deep_ep.cpp with the host compiler, which does not see the CCCL headers moved to include/cccl in CUDA 13
@@ -61,8 +52,6 @@ deep-ep = { CPLUS_INCLUDE_PATH = "/usr/local/cuda/include/cccl" }
 # Its setup.py hardcodes -std=c++17 for nvcc, but torch headers require C++20; nvcc keeps the last -std it sees.
 # Its vendored CUTLASS has a typo (set_slice3x3) in an uninstantiated template, which GCC >= 14 rejects via -Wtemplate-body
 nv-grouped-gemm = { GROUPED_GEMM_FORCE_BUILD = "TRUE", NVCC_APPEND_FLAGS = "-std=c++20 -Xcompiler -Wno-template-body" }
-# Same prebuilt-wheel guessing as nv-grouped-gemm
-flash-attn = { FLASH_ATTENTION_FORCE_BUILD = "TRUE" }
 
 # Static metadata lets `uv lock` resolve CUDA extensions without compiling them
 [[tool.uv.dependency-metadata]]
@@ -73,11 +62,6 @@ requires-dist = []
 [[tool.uv.dependency-metadata]]
 name = "nv-grouped-gemm"
 requires-dist = ["absl-py", "numpy", "torch"]
-
-[[tool.uv.dependency-metadata]]
-name = "flash-attn"
-version = "2.8.4"
-requires-dist = ["torch", "einops"]
 
 [tool.pytest.ini_options]
 markers = [

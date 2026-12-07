@@ -9,7 +9,7 @@ const ECHARTS_URL = "https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min
 const D9D_PROVIDER = "d9d";
 const PROVIDER_COLORS = ["#f59e0b", "#10b981", "#ef4444", "#3b82f6", "#ec4899", "#14b8a6", "#8b5cf6"];
 
-const MODE_NAMES = { forward: "Forward", backward: "Backward", forward_backward: "Forward and backward" };
+const MODE_NAMES = { forward: "forward pass", backward: "backward pass", forward_backward: "forward and backward pass" };
 
 let echartsPromise = null;
 const dataPromises = new Map();
@@ -78,7 +78,8 @@ function chartOption(results, spec, colors) {
     // Charts draw when their tab opens, so an animation would look like a flicker.
     animation: false,
     title: {
-      text: `${MODE_NAMES[spec.mode] ?? spec.mode}: ${results.metric.name.toLowerCase()}, higher is better`,
+      // A page can show several kernels, so the title names the kernel of the chart.
+      text: `${results.kernel}, ${MODE_NAMES[spec.mode] ?? spec.mode}: ${results.metric.name.toLowerCase()}, higher is better`,
       subtext: [results.device, results.dtype, ...Object.entries(spec.config).map(([key, value]) => `${key} ${value}`)].join(", "),
       left: 0,
       textStyle: { fontSize: 13, fontWeight: 500, color: colors.text },

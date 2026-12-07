@@ -92,4 +92,5 @@ Low-level helpers: nested tensor structures, moving GPU state to host memory and
 ## ⚙️ Kernels
 
 *   **[Kernels Overview](./kernel/overview.md)**: The `d9d-kernel` package of GPU kernels, which you can install without d9d.
+*   **[Attention Merge](./kernel/attention_merge.md)**: The merge of attention results by their log-sum-exp and the gradient of an attention sink.
 *   **[RMSNorm](./kernel/rms_norm.md)**: Fused forward and backward passes of RMS normalization.

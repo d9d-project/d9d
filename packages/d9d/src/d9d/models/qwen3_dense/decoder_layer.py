@@ -3,6 +3,7 @@ from torch import nn
 
 from d9d.nn import ModuleLateInit
 from d9d.nn.attention import GroupedQueryAttention, VarlenMetadata
+from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.ffn import SwiGLU
 from d9d.nn.normalization import RMSNorm
 from d9d.nn.positional import RotaryEmbeddingStyle
@@ -29,7 +30,7 @@ class Qwen3DenseLayer(nn.Module, ModuleLateInit):
             hidden_size=params.hidden_size,
             num_attention_heads=params.num_attention_heads,
             num_key_value_heads=params.num_key_value_heads,
-            is_causal=True,
+            window=AttentionWindow(None, 0),
             qk_norm_eps=params.rms_norm_eps,
             head_dim=params.head_dim,
             rope_style=RotaryEmbeddingStyle.HALF,
@@ -63,7 +64,6 @@ class Qwen3DenseLayer(nn.Module, ModuleLateInit):
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
-            attention_mask=None,
             varlen=varlen,
         )
         hidden_states = residual + hidden_states
