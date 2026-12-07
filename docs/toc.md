@@ -88,3 +88,8 @@ Low-level helpers: nested tensor structures, moving GPU state to host memory and
 *   **[PyTree Traversal](./pytree/index.md)**: Mapping and flattening nested tensor structures, including dataclasses.
 *   **[State Offloading](./offload/index.md)**: Moving GPU training state to host memory and back, the base of sleep and wake.
 *   **[Random Number Generation](./rng/index.md)**: Deriving seeds from a base seed and keys, equal in every process, and forking the global generators with them.
+
+## ⚙️ Kernels
+
+*   **[Kernels Overview](./kernel/overview.md)**: The `d9d-kernel` package of GPU kernels, which you can install without d9d.
+*   **[RMSNorm](./kernel/rms_norm.md)**: Fused forward and backward passes of RMS normalization.

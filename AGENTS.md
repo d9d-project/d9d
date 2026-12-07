@@ -21,8 +21,8 @@ Most conventions are already documented. Always read relevant files (especially 
   - `packages/d9d-dev/` - the `d9d-dev` package with the tests of d9d (`import d9d_dev`). `-m local` (single process) and `-m distributed` (require `torchrun`).
   - `packages/d9d-pytree/` - the `d9d-pytree` package (`import d9d_pytree`): PyTree traversal and the `PyTree`/`TensorTree` aliases.
   - `packages/d9d-autograd/` - the `d9d-autograd` package (`import d9d_autograd`): extensions of the autograd engine, `split_backward` (separate backward passes for input and weight gradients, and the gradient context that custom autograd functions check).
-  - `packages/d9d-kernel/` - the `d9d-kernel` package (`import d9d_kernel`) for GPU kernels. It is empty for now: the kernels still live in `packages/d9d/src/d9d/kernel/`.
-  - `packages/d9d-kernel-dev/` - the `d9d-kernel-dev` package with the tests and benchmarks of the kernels (`import d9d_kernel_dev`).
+  - `packages/d9d-kernel/` - the `d9d-kernel` package (`import d9d_kernel`) for GPU kernels: `rms_norm`. The other kernels still live in `packages/d9d/src/d9d/kernel/`. New kernels go here.
+  - `packages/d9d-kernel-dev/` - the `d9d-kernel-dev` package with the tests and benchmarks of the kernels (`import d9d_kernel_dev`). `d9d_kernel_dev.benchmark` times the kernels. `uv run python -m d9d_kernel_dev.<kernel>.benchmark docs/kernel/benchmark` saves the results of a kernel, which the docs render as interactive charts.
   - `packages/d9d-pytree-dev/`, `packages/d9d-autograd-dev/` - the tests of `d9d-pytree` and `d9d-autograd`.
   - Only `d9d`, `d9d-dev` and `example/` can import `d9d`. The other packages lie below it (`TID251`).
 - `deps/` - enhancement proposals.
@@ -45,7 +45,7 @@ Top-level packages of the library.
 - `metric/` - distributed-aware metrics: `component`, `catalogue` (metric catalogue) and `AsyncMetricCollector` (synchronization on a side CUDA stream).
 - `optim/` - the optimizer and LR scheduler protocols, `stochastic` (stochastic-rounding low-precision optimizers) and `lr_scheduler` (`piecewise` composable schedules).
 - `tracker/` - experiment tracking: the trackers (`provider`, e.g. W&B, TensorBoard, MLflow, Aim) and `TrackerWriter`, which logs GPU values without waiting for the GPU.
-- `kernel/` - custom kernels: `cce`, `moe`, `rms_norm`, `silu_mul`, `stochastic`.
+- `kernel/` - custom kernels not yet moved to `d9d-kernel`: `cce`, `moe`, `silu_mul`, `stochastic`.
 
 ## Working agreements for agents
 

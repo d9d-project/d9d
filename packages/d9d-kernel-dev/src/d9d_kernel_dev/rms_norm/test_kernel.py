@@ -1,9 +1,9 @@
 import pytest
 import torch
-from d9d.kernel.rms_norm import rms_norm
+from d9d_kernel.rms_norm import rms_norm
 from torch.testing import assert_close
 
-from d9d_dev.kernel.rms_norm.reference_impl import rms_norm_torch
+from d9d_kernel_dev.rms_norm.reference_impl import rms_norm_torch
 
 
 @pytest.mark.local

@@ -8,6 +8,7 @@ classifiers = ["Private :: Do Not Upload"]
 dependencies = [
     "d9d-kernel",
     "pytest>=9.0.2,<10.0.0",
+    "liger-kernel>=0.7.0,<0.8.0",  # for comparing kernels
 ]
 
 [build-system]

@@ -8,7 +8,8 @@ Copyright &copy; 2026 The d9d Project
 docs_dir = "docs"
 extra_javascript = [
     "docs/.infra/js/mathjax.js",
-    "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js"
+    "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js",
+    "javascripts/benchmark.js",
 ]
 
 nav = [
@@ -125,6 +126,10 @@ nav = [
             "rng/index.md",
         ] },
     ] },
+    { "Kernels" = [
+        "kernel/overview.md",
+        "kernel/rms_norm.md",
+    ] },
 ]
 
 
@@ -188,7 +193,11 @@ linenums = true
 anchor_linenums = true
 
 [project.markdown_extensions.pymdownx.superfences]
-custom_fences = [{ name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" }]
+custom_fences = [
+    { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+    # Interactive benchmark charts. docs/javascripts/benchmark.js renders them.
+    { name = "benchmark", class = "d9d-benchmark", format = "pymdownx.superfences.fence_code_format" },
+]
 
 # Includes example files into the pages, so the docs show the code that runs.
 [project.markdown_extensions.pymdownx.snippets]

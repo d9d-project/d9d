@@ -1190,7 +1190,6 @@ dependencies = [
     { name = "coverage" },
     { name = "d9d" },
     { name = "d9d-autograd-dev" },
-    { name = "liger-kernel" },
     { name = "matplotlib" },
     { name = "pandas" },
     { name = "pytest" },
@@ -1204,7 +1203,6 @@ requires-dist = [
     { name = "coverage", specifier = ">=7.13.1,<8.0.0" },
     { name = "d9d", editable = "packages/d9d" },
     { name = "d9d-autograd-dev", editable = "packages/d9d-autograd-dev" },
-    { name = "liger-kernel", specifier = ">=0.7.0,<0.8.0" },
     { name = "matplotlib", specifier = ">=3.10.8,<4.0.0" },
     { name = "pandas", specifier = ">=3.0.0,<4.0.0" },
     { name = "pytest", specifier = ">=9.0.2,<10.0.0" },
@@ -1234,12 +1232,14 @@ version = "0.0.0"
 source = { editable = "packages/d9d-kernel-dev" }
 dependencies = [
     { name = "d9d-kernel" },
+    { name = "liger-kernel" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "d9d-kernel", editable = "packages/d9d-kernel" },
+    { name = "liger-kernel", specifier = ">=0.7.0,<0.8.0" },
     { name = "pytest", specifier = ">=9.0.2,<10.0.0" },
 ]
 

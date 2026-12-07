@@ -228,7 +228,7 @@ suppress-none-returning = true
 "packages/d9d/**" = ["TID251"]
 "packages/d9d-dev/**" = ["TID251"]
 "example/**" = ["TID251"]
-"packages/d9d/src/d9d/kernel/*.py" = [
+"packages/{d9d/src/d9d/kernel,d9d-kernel/src/d9d_kernel}/**/*.py" = [
     "N803"  # for uppercase kernel arg names
 ]
 "packages/*-dev/*.py" = [
@@ -272,7 +272,7 @@ rules = { all = "ignore" }
 # since triton 3.8, `JITFunction.__call__`/`ConstexprFunction.__call__` are typed with a `self: JITFunction[Callable[P, R]]`
 # self-type that ty fails to match, so every call of a triton function inside a kernel is reported
 [[tool.ty.overrides]]
-include = ["packages/d9d/src/d9d/kernel/**"]
+include = ["packages/d9d/src/d9d/kernel/**", "packages/d9d-kernel/src/d9d_kernel/**"]
 rules = { invalid-argument-type = "ignore" }
 
 [tool.semantic_release]
