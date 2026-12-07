@@ -62,12 +62,9 @@ Missing points ran out of memory.
 
 ### Exact Gradients
 
-The implementations compute every logit. Results of the forward and backward passes:
+The implementations compute every logit. `torch.compile()` stores the logits instead of recomputing them, so it is faster and takes more memory. This kernel takes more memory than Cut Cross-Entropy for its chunk buffer and an fp32 accumulator of the gradient of the hidden states.
 
-*   **Speed**: This kernel is up to 23% faster than [Cut Cross-Entropy](https://github.com/apple/ml-cross-entropy) without its filter. It is 27% to 38% slower than `torch.compile()`, which stores the logits instead of recomputing them.
-*   **Errors**: The gradient errors stay between 1.7e-3 and 2.2e-3, close to the bf16 rounding. The other implementations have 2.5 to 11 times larger errors.
-*   **Loss**: Cut Cross-Entropy rounds the logits to bf16 before the softmax. On 4096 tokens of Qwen3-1.7B, its loss of a single token is off by 0.02 nats on average and 0.12 nats at most. The loss of this kernel is off by 1.1e-5 and 1.4e-4 nats.
-*   **Memory**: This kernel takes 260 to 420 MiB more than Cut Cross-Entropy. The difference is the chunk buffer and an fp32 accumulator of the gradient of the hidden states. At 16384 tokens, it takes 4 to 8 times less than `torch.compile()`.
+The charts show the errors of the gradients, not of the loss. Cut Cross-Entropy rounds the logits to bf16 before the softmax. On 4096 tokens of Qwen3-1.7B, its loss of a single token is off by up to 0.12 nats. The loss of this kernel is off by up to 1.4e-4 nats.
 
 === "Qwen3-0.6B"
 
@@ -159,10 +156,7 @@ The implementations compute every logit. Results of the forward and backward pas
 
 ### With Skipping
 
-Two implementations skip logits with little softmax mass in the backward pass. This kernel does so with `grad_threshold=2**-5`, and Cut Cross-Entropy with its default filter. Their forward passes take the time of the exact ones above. The errors of single tokens are in [Skipping Light Logits](#skipping-light-logits). Results of the forward and backward passes:
-
-*   **Speed**: This kernel is 1.5 to 2.1 times as fast as its exact pass. On Qwen3-1.7B and the larger models, it is 6% to 31% faster than Cut Cross-Entropy. On Qwen3-0.6B, it ranges from 3% slower to 7% faster.
-*   **Errors**: The gradient errors stay between 2.0e-3 and 3.4e-3. Cut Cross-Entropy has 4 to 7 times larger errors.
+Two implementations skip logits with little softmax mass in the backward pass. This kernel does so with `grad_threshold=2**-5`, and Cut Cross-Entropy with its default filter. Their forward passes take the time of the exact ones above. The errors of single tokens are in [Skipping Light Logits](#skipping-light-logits).
 
 === "Qwen3-0.6B"
 
