@@ -131,7 +131,7 @@ We use **[ty](https://github.com/astral-sh/ty)** to ensure type safety.
 *   **Coverage:**
     *   **Core Code:** strict type checking is enabled.
     *   **Tests:** Excluded from strict type analysis (`packages/*-dev/**`) - at least for now.
-    *   **External Kernels:** External low-level kernels and wrappers (e.g., `packages/d9d/src/d9d/kernel/cce`, `deep_ep`) are explicitly ignored.
+    *   **External Kernels:** External low-level kernels and wrappers (e.g., `packages/d9d/src/d9d/kernel/moe`, `deep_ep`) are explicitly ignored.
 
 ### Testing
 

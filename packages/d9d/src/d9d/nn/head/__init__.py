@@ -10,9 +10,10 @@ from .io import (
     SequenceEmbeddingOutput,
     SequencePoolingHeadShared,
 )
-from .language_modelling import LM_IGNORE_INDEX, SplitLanguageModellingHead
+from .language_modelling import LM_GRAD_THRESHOLD, LM_IGNORE_INDEX, SplitLanguageModellingHead
 
 __all__ = [
+    "LM_GRAD_THRESHOLD",
     "LM_IGNORE_INDEX",
     "ClassificationHead",
     "EmbeddingHead",

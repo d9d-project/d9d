@@ -1098,9 +1098,6 @@ backend-grouped-mm-quack = [
 backend-sdpa-flash-attention-4 = [
     { name = "flash-attn-4" },
 ]
-cce = [
-    { name = "cut-cross-entropy" },
-]
 linear-attention = [
     { name = "fla-core" },
 ]
@@ -1124,7 +1121,6 @@ visualization = [
 [package.metadata]
 requires-dist = [
     { name = "aim", marker = "extra == 'tracker-aim'", specifier = ">=3.0.0,<4.0.0" },
-    { name = "cut-cross-entropy", marker = "extra == 'cce'", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
     { name = "d9d-autograd", editable = "packages/d9d-autograd" },
     { name = "d9d-kernel", editable = "packages/d9d-kernel" },
     { name = "d9d-pytree", editable = "packages/d9d-pytree" },
@@ -1145,7 +1141,7 @@ requires-dist = [
     { name = "triton", specifier = ">=3.6.0" },
     { name = "wandb", marker = "extra == 'tracker-wandb'", specifier = ">=0.25.0" },
 ]
-provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "cce", "linear-attention", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
+provides-extras = ["tracker-aim", "tracker-wandb", "tracker-tensorboard", "tracker-mlflow", "visualization", "linear-attention", "backend-sdpa-flash-attention-4", "backend-grouped-mm-quack", "backend-grouped-mm-grouped-gemm", "backend-expert-parallel-deepep"]
 
 [[package]]
 name = "d9d-autograd"
@@ -1207,12 +1203,14 @@ name = "d9d-kernel"
 version = "0.31.0"
 source = { editable = "packages/d9d-kernel" }
 dependencies = [
+    { name = "d9d-autograd" },
     { name = "torch" },
     { name = "triton" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "d9d-autograd", editable = "packages/d9d-autograd" },
     { name = "torch", specifier = ">=2.14.0" },
     { name = "triton", specifier = ">=3.6.0" },
 ]
@@ -1222,16 +1220,20 @@ name = "d9d-kernel-dev"
 version = "0.0.0"
 source = { editable = "packages/d9d-kernel-dev" }
 dependencies = [
+    { name = "cut-cross-entropy" },
     { name = "d9d-kernel" },
     { name = "liger-kernel" },
     { name = "pytest" },
+    { name = "transformers" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cut-cross-entropy", git = "https://github.com/apple/ml-cross-entropy?rev=b7a02791b234e187b524fb1dba6a812d521b203a" },
     { name = "d9d-kernel", editable = "packages/d9d-kernel" },
     { name = "liger-kernel", specifier = ">=0.7.0,<0.8.0" },
     { name = "pytest", specifier = ">=9.0.2,<10.0.0" },
+    { name = "transformers", specifier = ">=5.5.0,<6.0.0" },
 ]
 
 [[package]]

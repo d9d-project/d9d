@@ -54,4 +54,3 @@ The extras are:
 *   `d9d[backend-grouped-mm-quack]`: [QuACK](https://github.com/Dao-AILab/quack) kernels as a [grouped GEMM backend](../nn/moe.md#grouped-gemm-backends) for MoE experts.
 *   `d9d[backend-grouped-mm-grouped-gemm]`: The [grouped_gemm](https://github.com/fanshiqing/grouped_gemm/) library as a [grouped GEMM backend](../nn/moe.md#grouped-gemm-backends) for MoE experts. You must build and install it manually first.
 *   `d9d[backend-expert-parallel-deepep]`: [DeepEP](https://github.com/deepseek-ai/DeepEP) for [expert parallelism](../parallel/index.md#expert-parallelism-moe). You must build and install it manually first.
-*   `d9d[cce]`: Fused cross-entropy kernels for the [causal language modelling head](../nn/head.md#causal-language-modelling). You must install [Cut Cross Entropy](https://github.com/apple/ml-cross-entropy) from its repository first.

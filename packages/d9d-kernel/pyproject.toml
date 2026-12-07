@@ -17,6 +17,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
+    "d9d-autograd==0.31.0",
     "torch>=2.14.0",
     "triton>=3.6.0",
 ]

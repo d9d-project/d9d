@@ -7,8 +7,9 @@
 
 const ECHARTS_URL = "https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js";
 
-// The implementation of d9d gets the accent color of the theme. The others get colors that read on both schemes.
-const D9D_PROVIDER = "d9d";
+// The implementation of d9d, e.g. "d9d" or "d9d, grad_threshold=2^-5", gets the accent color of the theme. The others
+// get colors that read on both schemes.
+const D9D_PROVIDER = /^d9d(,|$)/;
 const PROVIDER_COLORS = ["#f59e0b", "#10b981", "#ef4444", "#3b82f6", "#ec4899", "#14b8a6", "#8b5cf6"];
 
 const MODE_NAMES = { forward: "forward pass", backward: "backward pass", forward_backward: "forward and backward pass" };
@@ -146,7 +147,7 @@ function chartOption(results, spec, colors) {
       splitLine: { lineStyle: { color: colors.grid, type: "dashed" } },
     },
     series: series.map((entry) => {
-      const isD9d = entry.provider === D9D_PROVIDER;
+      const isD9d = D9D_PROVIDER.test(entry.provider);
       const color = isD9d ? colors.accent : PROVIDER_COLORS[paletteIndex++ % PROVIDER_COLORS.length];
       const byX = new Map(entry.points.map((point) => [point.x, metric.value(point)]));
       return {
