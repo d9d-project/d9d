@@ -11,6 +11,9 @@ from .io import SequenceCausalLMHeadShared, SequenceCausalLMOutput
 LM_IGNORE_INDEX = -100
 """Label index that the LM head ignores when computing the loss."""
 
+LM_GRAD_THRESHOLD = 2**-5
+"""The default ``grad_threshold`` of the LM head: faster than exact gradients, at a small cost to single tokens."""
+
 
 class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCausalLMOutput]):
     """Language modeling head with a split vocabulary that computes per-token cross-entropy loss.
@@ -25,7 +28,7 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
         split_vocab_size: Mapping[str, int],
         split_order: Sequence[str],
         hidden_size: int,
-        grad_threshold: float = 2**-5,
+        grad_threshold: float = LM_GRAD_THRESHOLD,
     ):
         """Constructs the ``SplitLanguageModellingHead`` object.
 

@@ -153,7 +153,7 @@ def test_linear_cross_entropy_skip_budget(grad_threshold, max_buffer_bytes, temp
         loss.backward(grad_loss)
         return loss.detach(), hidden.grad, weight.grad
 
-    loss, grad_hidden_exact, _ = run()
+    loss, grad_hidden_exact, _ = run(grad_threshold=0.0)
     _, grad_hidden, grad_weight = run(grad_threshold=grad_threshold, max_buffer_bytes=max_buffer_bytes)
 
     dropped = temperature * (grad_hidden - grad_hidden_exact).abs().sum(dim=1)
@@ -176,7 +176,7 @@ def test_linear_cross_entropy_targets_outside_vocabulary():
     targets[1:4] = torch.tensor([100000, 1010, -5])
     hidden = hidden_states.clone().requires_grad_()
 
-    loss = linear_cross_entropy(hidden, weight, targets, ignore_index=_IGNORE_INDEX)
+    loss = linear_cross_entropy(hidden, weight, targets, grad_threshold=0.0, ignore_index=_IGNORE_INDEX)
     loss.backward(grad_loss)
 
     assert loss[1:4].isnan().all()
@@ -190,7 +190,7 @@ def test_linear_cross_entropy_loss_in_place():
     hidden_states, weight, targets, grad_loss = _build_inputs((300,), 96, 1000, torch.bfloat16)
     hidden = hidden_states.clone().requires_grad_()
 
-    loss = linear_cross_entropy(hidden, weight, targets, ignore_index=_IGNORE_INDEX)
+    loss = linear_cross_entropy(hidden, weight, targets, grad_threshold=0.0, ignore_index=_IGNORE_INDEX)
     loss.mul_(2)
     loss.backward(grad_loss)
 
@@ -207,11 +207,11 @@ def test_linear_cross_entropy_split_backward(direction, computes_hidden, compute
 
     hidden_full = hidden_states.clone().requires_grad_()
     weight_full = weight.clone().requires_grad_()
-    linear_cross_entropy(hidden_full, weight_full, targets).backward(grad_loss)
+    linear_cross_entropy(hidden_full, weight_full, targets, grad_threshold=0.0).backward(grad_loss)
 
     hidden = hidden_states.clone().requires_grad_()
     weight_k = weight.clone().requires_grad_()
-    loss = linear_cross_entropy(hidden, weight_k, targets)
+    loss = linear_cross_entropy(hidden, weight_k, targets, grad_threshold=0.0)
     with GLOBAL_GRAD_CONTEXT.with_directions(direction):
         loss.backward(grad_loss)
 
@@ -247,4 +247,4 @@ def test_linear_cross_entropy_invalid_arguments(hidden_shape, weight_shape, targ
     targets = torch.zeros(targets_shape, device="cuda", dtype=torch.long)
 
     with pytest.raises(ValueError, match=match):
-        linear_cross_entropy(hidden_states, weight, targets, **kwargs)
+        linear_cross_entropy(hidden_states, weight, targets, **{"grad_threshold": 0.0, **kwargs})

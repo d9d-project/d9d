@@ -168,7 +168,7 @@ class ExactBenchmark(_LinearCrossEntropyBenchmark):
     name = "linear_cross_entropy"
     modes = (Mode.forward, Mode.forward_backward)
     providers: ClassVar[Mapping[str, Callable[..., Any]]] = {
-        "d9d": linear_cross_entropy,
+        "d9d": functools.partial(linear_cross_entropy, grad_threshold=0.0),
         "cce, no filter": functools.partial(_cce, filter_eps=None),
         "liger-kernel": _liger,
         "torch-eager": linear_cross_entropy_torch,

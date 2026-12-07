@@ -11,7 +11,7 @@
 
 ### Skipping Light Logits
 
-With a positive `grad_threshold`, the backward pass skips tiles of logits with little softmax mass. Each token may lose up to `grad_threshold` times the largest `|grad_loss| * (1 - p_target)` of the call. So tokens with small gradients can lose a large share of theirs. The logits of the targets are never skipped. With `grad_threshold=0`, the default of `linear_cross_entropy()`, the gradients are exact. The causal language modeling head uses `2**-5`.
+With a positive `grad_threshold`, the backward pass skips tiles of logits with little softmax mass. Each token may lose up to `grad_threshold` times the largest `|grad_loss| * (1 - p_target)` of the call. So tokens with small gradients can lose a large share of theirs. The logits of the targets are never skipped. With `grad_threshold=0`, the gradients are exact.
 
 ### Limits
 
@@ -31,7 +31,7 @@ hidden_states = torch.randn(4, 2048, 2048, device="cuda", dtype=torch.bfloat16, 
 weight = torch.randn(151936, 2048, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 targets = torch.randint(0, 151936, (4, 2048), device="cuda")
 
-loss = linear_cross_entropy(hidden_states, weight, targets)
+loss = linear_cross_entropy(hidden_states, weight, targets, grad_threshold=0.0)
 loss.mean().backward()
 ```
 

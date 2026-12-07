@@ -63,9 +63,9 @@ def linear_cross_entropy(
     weight: torch.Tensor,
     targets: torch.Tensor,
     *,
+    grad_threshold: float,
     ignore_index: int = -100,
     temperature: float = 1.0,
-    grad_threshold: float = 0.0,
     max_buffer_bytes: int = 256 << 20,
 ) -> torch.Tensor:
     """Computes the per-token cross-entropy of a linear projection without materializing the logits.
@@ -77,14 +77,14 @@ def linear_cross_entropy(
         hidden_states: Hidden states. Shape: ``(..., hidden_size)``.
         weight: Output projection with the dtype of ``hidden_states``. Shape: ``(vocab_size, hidden_size)``.
         targets: Target vocabulary indices in ``[0, vocab_size)`` or ``ignore_index``. Shape: ``(...)``.
-        ignore_index: Target value of the tokens that get zero loss and no gradient.
-        temperature: The value that divides the logits, e.g. the sampling temperature in reinforcement learning.
         grad_threshold: Gradient that the backward pass may drop to skip work. The gradient mass of a token is
             ``grad_loss.abs() * (1 - p_target)``. For each token, the L1 norm of the dropped softmax gradient stays
             below ``grad_threshold`` times the largest gradient mass of the call. The bound is the same for all
             tokens. So a token with a small gradient, e.g. a confident one, can lose a large share of it. The
             gradients also depend on which tokens share the call. The logits of the targets are never skipped. With
             ``0``, the gradients are exact.
+        ignore_index: Target value of the tokens that get zero loss and no gradient.
+        temperature: The value that divides the logits, e.g. the sampling temperature in reinforcement learning.
         max_buffer_bytes: Upper bound of the buffer for the logit gradients of one vocabulary chunk in the
             backward pass. A chunk holds at least one tile.
 

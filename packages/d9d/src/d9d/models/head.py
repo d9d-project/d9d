@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from d9d.nn.head import ClassificationHead, EmbeddingHead, SplitLanguageModellingHead, TaskHead
+from d9d.nn.head import LM_GRAD_THRESHOLD, ClassificationHead, EmbeddingHead, SplitLanguageModellingHead, TaskHead
 
 from .backbone import DecoderBackbone
 
@@ -22,7 +22,7 @@ class CausalLMHeadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["causal_lm"] = "causal_lm"
-    grad_threshold: float = Field(default=2**-5, ge=0, lt=1)
+    grad_threshold: float = Field(default=LM_GRAD_THRESHOLD, ge=0, lt=1)
 
 
 class ClassificationHeadConfig(BaseModel):
