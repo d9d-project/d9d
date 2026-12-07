@@ -82,6 +82,21 @@ To measure a full training step, including routing, indexer KL and backward, run
 uv run python -m d9d_dev.nn.attention.benchmark --layer dsa --seq 262144 --budget 2048
 ```
 
+#### Cross-Layer Index Sharing
+
+With [IndexCache](https://arxiv.org/abs/2603.12201), an MLA producer ranks keys once for several layers. Construct its consumers with `reuse_indices=True`. Every layer projects its own attention Q/K/V. Use the same positions, mask and document boundaries throughout a group. Keep the route local to the current forward.
+
+```python
+(x, kl), route = producer(x, rope, pack, return_indexer_loss=True, return_routing=True)
+losses = [kl]
+for layer in consumers:
+    x, kl = layer(x, rope, pack, routing=route, return_indexer_loss=True)
+    losses.append(kl)
+indexer_loss = torch.stack(losses).mean()
+```
+
+For dense warm-up, obtain `(kl, route)` with `producer(x, rope, pack, indexer_warmup=True, return_routing=True)`. Each consumer takes its own layer input in `consumer.indexer_loss(x, rope, pack, routing=route)`. For attention alone, omit `return_indexer_loss` everywhere and unpack the producer result as `x, route`.
+
 ### Qwen Sparse Attention
 
 `QwenSparseAttention` routes each query to complete four-token blocks within its document. `token_budget` counts tokens: with `token_budget=2048`, it selects up to 512 blocks and includes up to three visible tokens from the current incomplete block. Use `return_indexer_loss=True` to receive the GQA output and the mean block-level KL. During dense distillation, `layer.indexer_loss(hidden_states, position_embeddings, varlen)` trains the indexer against all visible blocks. [Qwen3.8-Next technical report](https://arxiv.org/html/2608.30320v1#S2.SS1.SSS2)
