@@ -63,7 +63,10 @@ def _record_model_inputs(model_name: str, texts: list[str], n_tokens: int, path:
     for text in texts:
         ids += [*tokenizer(text)["input_ids"], tokenizer.eos_token_id]
     if len(ids) <= n_tokens:
-        raise ValueError(f"The documentation has {len(ids)} tokens, fewer than n_tokens ({n_tokens}) + 1.")
+        raise ValueError(
+            f"The documentation has {len(ids)} tokens, fewer than n_tokens ({n_tokens}) + 1. Lower the largest "
+            "x value of the benchmark."
+        )
     ids = torch.tensor(ids[: n_tokens + 1], device="cuda")
 
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16).cuda().eval()

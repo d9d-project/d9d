@@ -10,7 +10,7 @@ class SequenceCausalLMHeadShared:
     Attributes:
         labels: Target token indices for the loss computation. Shape: ``(batch, seq_len)``.
         temperature: The value that divides the logits. The negated loss is then the log-probability at this
-            temperature, e.g. of tokens sampled at it in reinforcement learning.
+            temperature, e.g. of the tokens that reinforcement learning sampled at it.
     """
 
     labels: torch.Tensor

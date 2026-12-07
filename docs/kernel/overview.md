@@ -8,7 +8,7 @@ The `d9d-kernel` package (`import d9d_kernel`) holds the GPU kernels of d9d, wri
 pip install d9d-kernel
 ```
 
-d9d layers, e.g. `RMSNorm` and the causal language modelling head, call these kernels.
+d9d layers, e.g. `RMSNorm` and the causal language modeling head, call these kernels.
 
 ## Kernels
 

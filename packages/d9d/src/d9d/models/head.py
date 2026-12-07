@@ -14,9 +14,8 @@ class CausalLMHeadConfig(BaseModel):
 
     Attributes:
         kind: Discriminator field. Always ``"causal_lm"``.
-        grad_threshold: Gradient that the backward pass may drop to skip work. For each token, the L1 norm of the
-            dropped softmax gradient stays below ``grad_threshold`` times the largest
-            ``grad_loss.abs() * (1 - p_target)`` of the call. See
+        grad_threshold: Gradient that the backward pass may drop to skip work. For each token, it bounds the
+            dropped softmax gradient by a share of the largest gradient mass of the call. See
             ``d9d_kernel.linear_cross_entropy.linear_cross_entropy()``. With ``0``, the gradients are exact.
     """
 

@@ -79,13 +79,13 @@ def linear_cross_entropy(
         targets: Target vocabulary indices in ``[0, vocab_size)`` or ``ignore_index``. Shape: ``(...)``.
         ignore_index: Target value of the tokens that get zero loss and no gradient.
         temperature: The value that divides the logits, e.g. the sampling temperature in reinforcement learning.
-        grad_threshold: Gradient that the backward pass may drop to skip work. For each token, the L1 norm of the
-            dropped softmax gradient stays below ``grad_threshold`` times the largest
-            ``grad_loss.abs() * (1 - p_target)`` over the tokens in the call. The bound is the same for all tokens,
-            so a token with a small gradient, e.g. a confident one, can lose a large share of it, and the gradients
-            depend on which tokens share the call. The logits of the targets are never dropped. With ``0``, the
-            gradients are exact.
-        max_buffer_bytes: Upper bound of the memory for the logit gradients of one vocabulary chunk in the
+        grad_threshold: Gradient that the backward pass may drop to skip work. The gradient mass of a token is
+            ``grad_loss.abs() * (1 - p_target)``. For each token, the L1 norm of the dropped softmax gradient stays
+            below ``grad_threshold`` times the largest gradient mass of the call. The bound is the same for all
+            tokens. So a token with a small gradient, e.g. a confident one, can lose a large share of it. The
+            gradients also depend on which tokens share the call. The logits of the targets are never skipped. With
+            ``0``, the gradients are exact.
+        max_buffer_bytes: Upper bound of the buffer for the logit gradients of one vocabulary chunk in the
             backward pass. A chunk holds at least one tile.
 
     Returns:
@@ -117,7 +117,7 @@ def linear_cross_entropy(
         ignore_index,
         temperature,
         grad_threshold,
-        # The tile masses are needed only if the backward pass runs.
+        # Only the backward pass reads the tile masses.
         grad_threshold > 0 and torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad),
         max_buffer_bytes,
     )

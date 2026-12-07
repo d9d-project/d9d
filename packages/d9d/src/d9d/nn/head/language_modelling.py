@@ -16,7 +16,7 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
     """Language modeling head with a split vocabulary that computes per-token cross-entropy loss.
 
     Each vocabulary split (e.g. regular and special tokens) has its own linear layer. The forward pass
-    concatenates their weights in ``split_order`` and computes the loss with
+    concatenates their weights in ``split_order``. It computes the loss with
     ``d9d_kernel.linear_cross_entropy.linear_cross_entropy()``, which does not materialize the logits.
     """
 
@@ -34,9 +34,8 @@ class SplitLanguageModellingHead(TaskHead[SequenceCausalLMHeadShared, SequenceCa
             split_order: Order in which vocabulary splits are concatenated. This defines which global
                 indices belong to each split.
             hidden_size: Hidden size.
-            grad_threshold: Gradient that the backward pass may drop to skip work. For each token, the L1 norm of the
-                dropped softmax gradient stays below ``grad_threshold`` times the largest
-                ``grad_loss.abs() * (1 - p_target)`` of the call. See
+            grad_threshold: Gradient that the backward pass may drop to skip work. For each token, it bounds the
+                dropped softmax gradient by a share of the largest gradient mass of the call. See
                 ``d9d_kernel.linear_cross_entropy.linear_cross_entropy()``. With ``0``, the gradients are exact.
 
         Raises:

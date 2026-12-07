@@ -25,8 +25,8 @@ def _build_inputs(
     targets = torch.randint(0, vocab_size, batch_shape, device="cuda")
     hidden_states = torch.randn((*batch_shape, hidden_size), device="cuda") * 2
     if confident:
-        # Hidden states close to the weight of the target give p_target of about 0.999, so that the softmax
-        # gradient of the target nearly cancels.
+        # Hidden states close to the weight of the target give p_target of about 0.999. So the softmax gradient
+        # of the target nearly cancels.
         hidden_states = weight[targets].float() * hidden_size**0.5 + hidden_states * 0.075
     hidden_states = hidden_states.to(dtype)
     # A frequent target collects the gradients of many tokens, and ignored tokens get no loss.
@@ -134,7 +134,7 @@ def test_linear_cross_entropy_deterministic(grad_threshold):
 )
 def test_linear_cross_entropy_skip_budget(grad_threshold, max_buffer_bytes, temperature):
     # With the identity as the weight, the gradient of the hidden states is the gradient of the logits divided by the
-    # temperature, so the dropped gradient of each token is measurable. Peaked logits, as of a trained model, give
+    # temperature. So the dropped gradient of each token is measurable. Peaked logits, as of a trained model, give
     # tiles to skip.
     n_tokens, vocab_size = 512, 4096
     targets = torch.randint(0, vocab_size, (n_tokens,), device="cuda")

@@ -19,9 +19,9 @@ class _Tiling:
     vocab: int
 
 
-# Exact gradients need every tile, and large tiles run the matmuls fastest. Skipping needs small tiles: on the
-# hidden states of Qwen3-1.7B, 0.04% of the softmax probabilities exceed 2^-12, but 44% of the 128 x 128 tiles
-# and 13% of the 32 x 32 tiles hold one.
+# Exact gradients need every tile, and large tiles run the matmuls fastest. Skipping needs small tiles. On the
+# hidden states of Qwen3-1.7B, 0.04% of the softmax probabilities exceed 2^-12. Yet 44% of the 128 x 128 tiles
+# hold one, and only 13% of the 32 x 32 tiles.
 _EXACT_TILING = _Tiling(tokens=128, vocab=128)
 _SKIP_TILING = _Tiling(tokens=32, vocab=32)
 
@@ -278,11 +278,11 @@ def _grad_logits_kernel(
     lse = tl.load(lse_ptr + offs_t, mask=offs_t < n_tokens, other=0.0)
     grad_loss = tl.load(grad_loss_ptr + offs_t, mask=offs_t < n_tokens, other=0.0)
     target = tl.load(targets_ptr + offs_t, mask=offs_t < n_tokens, other=-1) - vocab_start
-    # Subtract the target before the rounding: for a confident token, softmax and target cancel, and their
-    # difference is far below the rounding error of each of them. expm1() computes p - 1 without the cancellation.
+    # Subtract the target before the rounding. For a confident token, p and 1 nearly cancel, and their difference is
+    # far below the rounding error of each of them. expm1() computes p - 1 without the cancellation.
     is_target = offs_v[None, :] == target[:, None]
     shifted = logits * inv_temperature - lse[:, None]
-    # The gradient of the logits before the division by the temperature gets the factor 1 / temperature.
+    # The forward pass divided the logits by the temperature, so their gradient gets the factor 1 / temperature.
     scale = grad_loss * inv_temperature
     grad_logits = tl.where(is_target, libdevice.expm1(shifted), tl.exp(shifted)) * scale[:, None]
     tl.store(
@@ -516,10 +516,9 @@ def linear_cross_entropy_backward(
     """Computes the gradients of ``linear_cross_entropy_forward()``.
 
     The pass recomputes the logits in chunks of the vocabulary. With ``tile_mass``, it skips the tiles of the logits
-    with the smallest softmax mass. For each token, the L1 norm of the skipped softmax gradient stays below
-    ``grad_threshold`` times the largest ``grad_loss.abs() * (1 - p_target)`` over the tokens. The tiles of the
-    targets are never skipped. Without ``tile_mass``, it skips only the tiles of tokens with a zero gradient, and the
-    gradients are exact.
+    with the smallest softmax mass, within the bound of ``grad_threshold`` in ``linear_cross_entropy()``. It never
+    skips the tiles of the targets. Without ``tile_mass``, it skips only the tiles of tokens with a zero gradient, and
+    the gradients are exact.
 
     Args:
         grad_loss: Gradient of the loss. Shape: ``(n_tokens,)``.
@@ -531,7 +530,8 @@ def linear_cross_entropy_backward(
         lse: Log-sum-exp from ``linear_cross_entropy_forward()``. Shape: ``(n_tokens,)``.
         tile_mass: Tile masses from ``linear_cross_entropy_forward()``, or ``None`` for exact gradients.
         temperature: The temperature of the forward pass.
-        grad_threshold: The share of the largest gradient mass that each token may lose. Used with ``tile_mass``.
+        grad_threshold: Gradient that the backward pass may drop to skip work, as in ``linear_cross_entropy()``.
+            Used with ``tile_mass``.
         max_buffer_bytes: Upper bound of the buffer for the logit gradients of one vocabulary chunk. The chunk
             holds at least one tile.
         compute_grad_hidden: Whether to compute the gradient of ``hidden_states``.
@@ -574,17 +574,17 @@ def linear_cross_entropy_backward(
         if loss is None:
             raise ValueError("Pass the loss together with tile_mass: the budget of the skipping needs it.")
         # The gradient of a token has the mass 2 * |grad_loss| * (1 - p_target). Each token may lose grad_threshold
-        # times the largest of these masses in the call, so a token with a small gradient can lose a large share of
+        # times the largest of these masses in the call. So a token with a small gradient can lose a large share of
         # it. A budget relative to each token would let one confident token stop the skipping of its whole tile.
         # expm1() keeps 1 - p_target = 1 - exp(-loss) precise.
         budget = grad_threshold * (grad_loss.abs() * -torch.expm1(-loss)).max() / grad_tile.clamp(min=1e-30)
         # Skip the lightest tiles of each token tile while their total mass stays within the budget. The masses
-        # bound the mass of every token, so the skipped softmax gradient of each token stays within the budget.
+        # bound the mass of every token, so the dropped softmax gradient of each token stays within the budget.
         sorted_mass, order = torch.sort(tile_mass, dim=1, stable=True)
         skip = torch.zeros_like(keep).scatter(1, order, torch.cumsum(sorted_mass, dim=1) <= budget)
         keep = keep & ~skip
-    # Keep the tile of each target: its gradient is p - 1, which is large unless the token is confident, and then
-    # it must cancel in fp32 in the tile. Ignored tokens mark an extra slot past the mask.
+    # Keep the tile of each target. Its gradient is p - 1, which is large unless the token is confident. For a
+    # confident token, p and 1 must cancel in fp32 in the tile. Ignored tokens mark an extra slot past the mask.
     target_tile = torch.arange(n_tokens, device=device) // tiling.tokens * n_vocab_tiles + targets // tiling.vocab
     target_tile = torch.where(valid & (grad_loss != 0), target_tile, n_token_tiles * n_vocab_tiles)
     keep = torch.cat([keep.flatten(), keep.new_zeros(1)]).to(torch.int8)
