@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -13,8 +15,27 @@ _CONFIGS = [
     triton.Config({"BLOCK_ROWS": 16}, num_warps=16),
 ]
 
+_MAX_ELEMENTS_PER_THREAD = 64
 
-@triton.autotune(configs=_CONFIGS, key=["BLOCK_D", "HAS_B", "HAS_SINK"])
+
+def _prune_spilling_configs(
+    configs: list[triton.Config], named_args: dict[str, Any], **kwargs: Any
+) -> list[triton.Config]:
+    # A config with more elements of a row block per thread spills registers to local memory, e.g. 128 rows of 256
+    # columns on 8 warps. It is slow, and on an RTX 3090 with Triton 3.8, a later kernel that also spilled then faulted
+    # with an illegal memory access.
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_ROWS"] * kwargs["BLOCK_D"] <= _MAX_ELEMENTS_PER_THREAD * config.num_warps * 32
+    ]
+
+
+@triton.autotune(
+    configs=_CONFIGS,
+    key=["BLOCK_D", "HAS_B", "HAS_SINK"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
+)
 @triton.jit
 def _merge_kernel(
     out_a_ptr: tl.tensor,
@@ -135,7 +156,11 @@ def merge_attention(
     return out, lse
 
 
-@triton.autotune(configs=_CONFIGS, key=["BLOCK_D", "HAS_GRAD_LSE"])
+@triton.autotune(
+    configs=_CONFIGS,
+    key=["BLOCK_D", "HAS_GRAD_LSE"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
+)
 @triton.jit
 def _sink_gradient_kernel(
     out_ptr: tl.tensor,

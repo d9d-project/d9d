@@ -1,10 +1,9 @@
 import pytest
 import torch
-from d9d.kernel.attention_merge import attention_sink_gradient, merge_attention
+from d9d_kernel.attention_merge import attention_sink_gradient, merge_attention
 from torch.testing import assert_close
 
-from d9d_dev.kernel.attention_merge.reference_impl import attention_sink_gradient_torch, merge_attention_torch
-from d9d_dev.nn.helper import forward_tolerance_for
+from d9d_kernel_dev.attention_merge.reference_impl import attention_sink_gradient_torch, merge_attention_torch
 
 _TOTAL_Q, _NUM_HEADS = 77, 6
 
@@ -70,11 +69,11 @@ def test_attention_sink_gradient(head_dim, sink, read_lse, empty_rows) -> None:
     grad_lse = torch.randn_like(lse) if read_lse else None
     sink_score = _sink(sink)
 
-    # The kernel sums each row in another order than PyTorch.
-    tolerance = forward_tolerance_for(sink_score.dtype)
+    # The kernel sums each row in another order than PyTorch, so the tolerances are those of a bf16 sum.
+    atol, rtol = (1e-3, 1e-2) if sink_score.dtype == torch.bfloat16 else (1e-5, 1e-5)
     assert_close(
         attention_sink_gradient(out, lse, grad_out, grad_lse, sink_score),
         attention_sink_gradient_torch(out, lse, grad_out, grad_lse, sink_score),
-        atol=tolerance.atol,
-        rtol=tolerance.rtol,
+        atol=atol,
+        rtol=rtol,
     )

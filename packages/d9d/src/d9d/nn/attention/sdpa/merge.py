@@ -1,8 +1,7 @@
 from collections.abc import Sequence
 
 import torch
-
-from d9d.kernel.attention_merge import attention_sink_gradient, merge_attention
+from d9d_kernel.attention_merge import attention_sink_gradient, merge_attention
 
 from .types import SdpaOutput
 
