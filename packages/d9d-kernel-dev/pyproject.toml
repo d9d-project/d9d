@@ -9,6 +9,8 @@ dependencies = [
     "d9d-kernel",
     "pytest>=9.0.2,<10.0.0",
     "liger-kernel>=0.7.0,<0.8.0",  # for comparing kernels
+    "cut-cross-entropy>=25.9.3",  # for comparing linear_cross_entropy
+    "transformers>=5.5.0,<6.0.0",  # for the inputs of the linear_cross_entropy benchmark
 ]
 
 [build-system]

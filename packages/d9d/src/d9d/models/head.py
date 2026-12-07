@@ -10,16 +10,20 @@ from .backbone import DecoderBackbone
 class CausalLMHeadConfig(BaseModel):
     """Configuration for a causal language modeling head.
 
-    The head takes its hidden size and split-vocabulary layout from the backbone, so this config has
-    no fields besides its discriminator.
+    The head takes its hidden size and split-vocabulary layout from the backbone.
 
     Attributes:
         kind: Discriminator field. Always ``"causal_lm"``.
+        grad_threshold: Gradient that the backward pass may drop to skip work. For each token, the L1 norm of the
+            dropped softmax gradient stays below ``grad_threshold`` times the largest
+            ``grad_loss.abs() * (1 - p_target)`` of the call. See
+            ``d9d_kernel.linear_cross_entropy.linear_cross_entropy()``. With ``0``, the gradients are exact.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["causal_lm"] = "causal_lm"
+    grad_threshold: float = Field(default=0.0, ge=0, lt=1)
 
 
 class ClassificationHeadConfig(BaseModel):
@@ -84,6 +88,7 @@ def build_decoder_head(config: AnyHeadConfig, *, backbone: DecoderBackbone) -> T
                 split_vocab_size=backbone.split_vocab_size,
                 split_order=backbone.split_vocab_order,
                 hidden_size=backbone.hidden_size,
+                grad_threshold=config.grad_threshold,
             )
         case ClassificationHeadConfig():
             return ClassificationHead(

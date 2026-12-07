@@ -1,0 +1,618 @@
+{
+ "kernel": "linear_cross_entropy_skipping",
+ "device": "NVIDIA GeForce RTX 3090",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Compute throughput",
+  "unit": "TFLOPS"
+ },
+ "x_name": "n_tokens",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "d9d, grad_threshold=2^-5",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 1024,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 78.49,
+     "low": 78.4,
+     "high": 78.77,
+     "ms": 12.18,
+     "extra_mib": 561.6,
+     "errors": {
+      "loss": 1.669e-06,
+      "hidden_states": 0.002988,
+      "weight": 0.002173
+     }
+    },
+    {
+     "x": 2048,
+     "value": 76.12,
+     "low": 75.94,
+     "high": 76.64,
+     "ms": 25.12,
+     "extra_mib": 570.4,
+     "errors": {
+      "loss": 2.146e-06,
+      "hidden_states": 0.00302,
+      "weight": 0.002122
+     }
+    },
+    {
+     "x": 4096,
+     "value": 76.36,
+     "low": 76.21,
+     "high": 76.71,
+     "ms": 50.07,
+     "extra_mib": 587.6,
+     "errors": {
+      "loss": 1.907e-06,
+      "hidden_states": 0.003018,
+      "weight": 0.002145
+     }
+    },
+    {
+     "x": 8192,
+     "value": 79.67,
+     "low": 79.47,
+     "high": 79.96,
+     "ms": 95.98,
+     "extra_mib": 623.4,
+     "errors": {
+      "loss": 2.146e-06,
+      "hidden_states": 0.003036,
+      "weight": 0.002093
+     }
+    },
+    {
+     "x": 16384,
+     "value": 78.19,
+     "low": 78.02,
+     "high": 78.29,
+     "ms": 195.6,
+     "extra_mib": 691.8,
+     "errors": {
+      "loss": 1.907e-06,
+      "hidden_states": 0.003028,
+      "weight": 0.002144
+     }
+    }
+   ]
+  },
+  {
+   "provider": "cce, default filter",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 1024,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 80.94,
+     "low": 80.45,
+     "high": 81.07,
+     "ms": 11.81,
+     "extra_mib": 300.0,
+     "errors": {
+      "loss": 0.001396,
+      "hidden_states": 0.01278,
+      "weight": 0.01105
+     }
+    },
+    {
+     "x": 2048,
+     "value": 77.34,
+     "low": 77.19,
+     "high": 77.62,
+     "ms": 24.72,
+     "extra_mib": 302.0,
+     "errors": {
+      "loss": 0.0001183,
+      "hidden_states": 0.01343,
+      "weight": 0.01186
+     }
+    },
+    {
+     "x": 4096,
+     "value": 77.08,
+     "low": 76.39,
+     "high": 77.59,
+     "ms": 49.6,
+     "extra_mib": 306.0,
+     "errors": {
+      "loss": 5.531e-05,
+      "hidden_states": 0.01312,
+      "weight": 0.01022
+     }
+    },
+    {
+     "x": 8192,
+     "value": 74.8,
+     "low": 74.57,
+     "high": 74.97,
+     "ms": 102.2,
+     "extra_mib": 314.0,
+     "errors": {
+      "loss": 0.0002449,
+      "hidden_states": 0.01341,
+      "weight": 0.01076
+     }
+    },
+    {
+     "x": 16384,
+     "value": 74.17,
+     "low": 74.11,
+     "high": 74.35,
+     "ms": 206.2,
+     "extra_mib": 330.1,
+     "errors": {
+      "loss": 0.0002813,
+      "hidden_states": 0.01362,
+      "weight": 0.01527
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d, grad_threshold=2^-5",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2048,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 89.48,
+     "low": 88.87,
+     "high": 89.79,
+     "ms": 21.36,
+     "extra_mib": 865.4,
+     "errors": {
+      "loss": 3.338e-06,
+      "hidden_states": 0.002663,
+      "weight": 0.002113
+     }
+    },
+    {
+     "x": 2048,
+     "value": 85.52,
+     "low": 84.69,
+     "high": 86.18,
+     "ms": 44.71,
+     "extra_mib": 881.0,
+     "errors": {
+      "loss": 4.053e-06,
+      "hidden_states": 0.002646,
+      "weight": 0.002053
+     }
+    },
+    {
+     "x": 4096,
+     "value": 85.28,
+     "low": 84.89,
+     "high": 85.89,
+     "ms": 89.67,
+     "extra_mib": 909.6,
+     "errors": {
+      "loss": 4.292e-06,
+      "hidden_states": 0.002628,
+      "weight": 0.001978
+     }
+    },
+    {
+     "x": 8192,
+     "value": 91.23,
+     "low": 91.11,
+     "high": 91.43,
+     "ms": 167.6,
+     "extra_mib": 968.3,
+     "errors": {
+      "loss": 4.053e-06,
+      "hidden_states": 0.002643,
+      "weight": 0.002084
+     }
+    },
+    {
+     "x": 16384,
+     "value": 91.56,
+     "low": 91.41,
+     "high": 92.04,
+     "ms": 334.1,
+     "extra_mib": 1085.0,
+     "errors": {
+      "loss": 4.053e-06,
+      "hidden_states": 0.00265,
+      "weight": 0.001985
+     }
+    }
+   ]
+  },
+  {
+   "provider": "cce, default filter",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2048,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 81.52,
+     "low": 81.39,
+     "high": 81.84,
+     "ms": 23.45,
+     "extra_mib": 599.3,
+     "errors": {
+      "loss": 0.001668,
+      "hidden_states": 0.01273,
+      "weight": 0.01025
+     }
+    },
+    {
+     "x": 2048,
+     "value": 80.46,
+     "low": 79.89,
+     "high": 80.92,
+     "ms": 47.52,
+     "extra_mib": 603.3,
+     "errors": {
+      "loss": 0.001002,
+      "hidden_states": 0.01226,
+      "weight": 0.01001
+     }
+    },
+    {
+     "x": 4096,
+     "value": 77.95,
+     "low": 77.82,
+     "high": 78.23,
+     "ms": 98.1,
+     "extra_mib": 611.3,
+     "errors": {
+      "loss": 0.0002458,
+      "hidden_states": 0.01203,
+      "weight": 0.008401
+     }
+    },
+    {
+     "x": 8192,
+     "value": 76.74,
+     "low": 76.6,
+     "high": 76.8,
+     "ms": 199.3,
+     "extra_mib": 627.4,
+     "errors": {
+      "loss": 0.0004647,
+      "hidden_states": 0.01223,
+      "weight": 0.01072
+     }
+    },
+    {
+     "x": 16384,
+     "value": 76.69,
+     "low": 76.48,
+     "high": 76.88,
+     "ms": 398.8,
+     "extra_mib": 659.4,
+     "errors": {
+      "loss": 0.0002906,
+      "hidden_states": 0.01255,
+      "weight": 0.01441
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d, grad_threshold=2^-5",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2560,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 105.5,
+     "low": 105.2,
+     "high": 105.8,
+     "ms": 22.66,
+     "extra_mib": 1016.0,
+     "errors": {
+      "loss": 6.199e-06,
+      "hidden_states": 0.00275,
+      "weight": 0.002085
+     }
+    },
+    {
+     "x": 2048,
+     "value": 93.9,
+     "low": 93.7,
+     "high": 94.15,
+     "ms": 50.9,
+     "extra_mib": 1034.0,
+     "errors": {
+      "loss": 6.437e-06,
+      "hidden_states": 0.002793,
+      "weight": 0.002143
+     }
+    },
+    {
+     "x": 4096,
+     "value": 87.01,
+     "low": 86.7,
+     "high": 87.2,
+     "ms": 109.9,
+     "extra_mib": 1070.0,
+     "errors": {
+      "loss": 6.676e-06,
+      "hidden_states": 0.002835,
+      "weight": 0.002115
+     }
+    },
+    {
+     "x": 8192,
+     "value": 95.48,
+     "low": 95.29,
+     "high": 95.79,
+     "ms": 200.2,
+     "extra_mib": 1140.0,
+     "errors": {
+      "loss": 6.676e-06,
+      "hidden_states": 0.002829,
+      "weight": 0.002033
+     }
+    },
+    {
+     "x": 16384,
+     "value": 96.25,
+     "low": 96.06,
+     "high": 96.38,
+     "ms": 397.3,
+     "extra_mib": 1282.0,
+     "errors": {
+      "loss": 6.199e-06,
+      "hidden_states": 0.002843,
+      "weight": 0.002127
+     }
+    }
+   ]
+  },
+  {
+   "provider": "cce, default filter",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2560,
+    "vocab_size": 151936
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 82.24,
+     "low": 81.93,
+     "high": 82.34,
+     "ms": 29.06,
+     "extra_mib": 748.3,
+     "errors": {
+      "loss": 0.0001657,
+      "hidden_states": 0.01282,
+      "weight": 0.01104
+     }
+    },
+    {
+     "x": 2048,
+     "value": 78.44,
+     "low": 78.36,
+     "high": 78.74,
+     "ms": 60.93,
+     "extra_mib": 753.4,
+     "errors": {
+      "loss": 0.000144,
+      "hidden_states": 0.01247,
+      "weight": 0.01037
+     }
+    },
+    {
+     "x": 4096,
+     "value": 75.94,
+     "low": 75.89,
+     "high": 76.24,
+     "ms": 125.9,
+     "extra_mib": 763.4,
+     "errors": {
+      "loss": 0.0001528,
+      "hidden_states": 0.01209,
+      "weight": 0.008934
+     }
+    },
+    {
+     "x": 8192,
+     "value": 75.7,
+     "low": 75.6,
+     "high": 75.74,
+     "ms": 252.5,
+     "extra_mib": 783.4,
+     "errors": {
+      "loss": 0.0002141,
+      "hidden_states": 0.01243,
+      "weight": 0.0105
+     }
+    },
+    {
+     "x": 16384,
+     "value": 75.45,
+     "low": 75.35,
+     "high": 75.51,
+     "ms": 506.7,
+     "extra_mib": 823.5,
+     "errors": {
+      "loss": 2.217e-05,
+      "hidden_states": 0.01259,
+      "weight": 0.01558
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d, grad_threshold=2^-5",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2048,
+    "vocab_size": 248320
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 102.8,
+     "low": 102.2,
+     "high": 103.0,
+     "ms": 30.4,
+     "extra_mib": 1243.0,
+     "errors": {
+      "loss": 3.576e-07,
+      "hidden_states": 0.003415,
+      "weight": 0.002226
+     }
+    },
+    {
+     "x": 2048,
+     "value": 103.9,
+     "low": 103.7,
+     "high": 104.0,
+     "ms": 60.17,
+     "extra_mib": 1259.0,
+     "errors": {
+      "loss": 4.768e-07,
+      "hidden_states": 0.003314,
+      "weight": 0.002252
+     }
+    },
+    {
+     "x": 4096,
+     "value": 103.8,
+     "low": 103.4,
+     "high": 104.1,
+     "ms": 120.4,
+     "extra_mib": 1291.0,
+     "errors": {
+      "loss": 4.768e-07,
+      "hidden_states": 0.003292,
+      "weight": 0.002208
+     }
+    },
+    {
+     "x": 8192,
+     "value": 107.0,
+     "low": 106.9,
+     "high": 107.2,
+     "ms": 233.6,
+     "extra_mib": 1357.0,
+     "errors": {
+      "loss": 4.768e-07,
+      "hidden_states": 0.003335,
+      "weight": 0.002266
+     }
+    },
+    {
+     "x": 16384,
+     "value": 105.1,
+     "low": 104.6,
+     "high": 105.2,
+     "ms": 475.9,
+     "extra_mib": 1487.0,
+     "errors": {
+      "loss": 4.768e-07,
+      "hidden_states": 0.003389,
+      "weight": 0.002215
+     }
+    }
+   ]
+  },
+  {
+   "provider": "cce, default filter",
+   "mode": "forward_backward",
+   "config": {
+    "hidden_size": 2048,
+    "vocab_size": 248320
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 87.46,
+     "low": 87.13,
+     "high": 87.72,
+     "ms": 35.72,
+     "extra_mib": 976.1,
+     "errors": {
+      "loss": 0.001145,
+      "hidden_states": 0.01477,
+      "weight": 0.01232
+     }
+    },
+    {
+     "x": 2048,
+     "value": 84.6,
+     "low": 84.23,
+     "high": 84.74,
+     "ms": 73.87,
+     "extra_mib": 980.1,
+     "errors": {
+      "loss": 0.0006597,
+      "hidden_states": 0.01436,
+      "weight": 0.01337
+     }
+    },
+    {
+     "x": 4096,
+     "value": 82.37,
+     "low": 81.95,
+     "high": 82.56,
+     "ms": 151.7,
+     "extra_mib": 988.2,
+     "errors": {
+      "loss": 0.0003417,
+      "hidden_states": 0.01407,
+      "weight": 0.01184
+     }
+    },
+    {
+     "x": 8192,
+     "value": 81.59,
+     "low": 81.43,
+     "high": 81.8,
+     "ms": 306.4,
+     "extra_mib": 1004.0,
+     "errors": {
+      "loss": 0.0002792,
+      "hidden_states": 0.01485,
+      "weight": 0.01228
+     }
+    },
+    {
+     "x": 16384,
+     "value": 81.2,
+     "low": 81.09,
+     "high": 81.29,
+     "ms": 615.6,
+     "extra_mib": 1036.0,
+     "errors": {
+      "loss": 0.0001945,
+      "hidden_states": 0.01543,
+      "weight": 0.01574
+     }
+    }
+   ]
+  }
+ ]
+}

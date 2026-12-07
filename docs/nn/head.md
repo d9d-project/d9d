@@ -10,7 +10,7 @@ The `d9d.nn.head` package provides task heads. A task head turns backbone hidden
 
 `SplitLanguageModellingHead` computes the per-token cross-entropy loss for causal language modeling. Labels equal to `LM_IGNORE_INDEX` are ignored.
 
-It uses the fused linear cross-entropy kernel from [Cut Cross-Entropy](https://github.com/apple/ml-cross-entropy) ([paper](https://arxiv.org/abs/2411.09009)), so it does not materialize the full logits tensor. It requires the `d9d[cce]` extra.
+It computes the loss with the [linear cross-entropy kernel](../kernel/linear_cross_entropy.md), which does not materialize the logits. The gradients are exact by default. A positive `grad_threshold` makes the backward pass faster by skipping logits with little softmax mass, at a cost to the gradients of single tokens, see [Skipping Light Logits](../kernel/linear_cross_entropy.md#skipping-light-logits). For reinforcement learning, set `temperature` of `SequenceCausalLMHeadShared` to the sampling temperature: the negated loss is then the log-probability of each sampled token at it.
 
 The vocabulary can consist of several independent splits, like in [`SplitTokenEmbeddings`](./embedding.md).
 
