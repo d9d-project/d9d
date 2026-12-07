@@ -206,3 +206,48 @@ def test_explicit_partial_blocks_match_selected_tokens():
     want = torch.autograd.grad(expected, (q, k, v), grad.float())
     for actual, ref in zip(got, want, strict=True):
         torch.testing.assert_close(actual.float(), ref.float(), rtol=0.025, atol=0.012)
+
+
+@pytest.mark.local
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="Hopper block indexer"
+)
+def test_block_index_scores_matches_masked_dots():
+    from d9d_kernel.msa.scores import block_index_scores
+
+    torch.manual_seed(29)
+    rows, block = 35, 128
+    q = torch.randn(1, rows, 2, block, device="cuda", dtype=torch.bfloat16)[:, :, 1:].requires_grad_()
+    k = torch.randn(1, block, 4 * block, device="cuda", dtype=torch.bfloat16).transpose(1, 2).float().requires_grad_()
+    # Include duplicate blocks, padding, a partially visible current block and strided dScores.
+    pos = torch.arange(rows, device=q.device)
+    starts = torch.stack((torch.where(pos % 3 == 0, -block, 0), (pos % 2) * block, torch.full_like(pos, 2 * block)), -1)
+    ids = starts[:, :, None] + torch.arange(block, device=q.device)
+    ids = ids.masked_fill((starts[:, :, None] < 0) | (ids > (2 * block + pos[:, None, None])), -1).flatten(1)[None]
+    actual = block_index_scores(q, k, ids, block)
+    gathered = k[0, ids[0].clamp_min(0)].masked_fill(ids[0, :, :, None] < 0, 0)
+    expected = (q[:, :, 0, None].float() * gathered).sum(-1)
+    grad = torch.randn(actual.transpose(1, 2).shape, device=q.device).transpose(1, 2)
+    assert not grad.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    for got, want in zip(
+        torch.autograd.grad(actual, (q, k), grad), torch.autograd.grad(expected, (q, k), grad), strict=True
+    ):
+        torch.testing.assert_close(got, want, rtol=8e-3, atol=2e-3)
+
+
+@pytest.mark.local
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="Hopper block indexer"
+)
+def test_block_index_scores_rounds_query_gradient_once():
+    from d9d_kernel.msa.scores import block_index_scores
+
+    q = torch.zeros(1, 16, 1, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.ones(1, 256, 128, device=q.device)
+    ids = torch.arange(256, device=q.device).expand(1, 16, -1)
+    out = block_index_scores(q, k, ids, 128)
+    grad = torch.zeros_like(out)
+    grad[..., 0], grad[..., 1], grad[..., 128] = 1.0, 1 / 256, -1.0
+    (dq,) = torch.autograd.grad(out, q, grad)
+    torch.testing.assert_close(dq, torch.full_like(q, 1 / 256), rtol=0, atol=0)

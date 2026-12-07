@@ -5,6 +5,7 @@ from typing import cast
 import torch
 from d9d_kernel.dsa.selected_scores import selected_dots, supports_selected_dots
 from d9d_kernel.msa import select_blocks
+from d9d_kernel.msa.scores import block_index_scores
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
@@ -90,7 +91,7 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
                 ids = blocks.tokens(group, start, end)
                 mask = ids < 0
                 teacher = selected_dots(q[:, start:end], k, ids)
-                student = selected_dots(iq[:, start:end], ik.unsqueeze(2), ids).squeeze(2)
+                student = block_index_scores(iq[:, start:end], ik, ids, blocks.size)
             target = (teacher * self.attention.scaling).masked_fill(mask.unsqueeze(-2), -torch.inf).softmax(-1).mean(2)
             logp = (student * self._dim**-0.5).masked_fill(mask, -torch.inf).log_softmax(-1)
             return (torch.special.xlogy(target, target) - target * logp.masked_fill(target == 0, 0.0)).sum()
