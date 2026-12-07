@@ -37,7 +37,9 @@ def select_compressed_blocks(
     fused = supports_sparse_triton(q) and q.dtype == k.dtype and heads <= 64 and dim <= 128
     if fused:
         q, k, gates = q.contiguous(), k.contiguous(), gates.contiguous()
-    chunk = max(1, (1 << 24) // max(1, batch * k.size(1) * (1 if fused else heads)))
+    hopper = fused and torch.cuda.get_device_capability(q.device) == (9, 0)
+    budget = 1 << (26 if hopper else 24)
+    chunk = max(1, budget // max(1, batch * k.size(1) * (1 if fused else heads)))
     select = topk_selector(q.device, k.size(1), count)
     for start in range(0, seq, chunk):
         end = min(seq, start + chunk)

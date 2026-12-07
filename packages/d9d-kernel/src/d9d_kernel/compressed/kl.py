@@ -6,7 +6,7 @@ from torch.utils.checkpoint import checkpoint
 from ..dsa.selected_kl import MAX_KL_KEYS, _gated_kl_from_logits
 from ..dsa.selected_scores import selected_dots, supports_selected_dots
 
-_SAVED_SCORE_ELEMENTS = 1 << 24
+_SAVED_SCORE_ELEMENTS = 1 << 27
 
 
 def compressed_indexer_kl(
@@ -51,11 +51,13 @@ def compressed_indexer_kl(
     per_key = max(main_q.size(2), qi.size(2))
     if not supports_selected_dots(main_q) or not supports_selected_dots(qi):
         per_key = max(per_key, main_q.size(-1), qi.size(-1))
-    kl_step = max(1, (1 << 22) // (b * (ids.size(-1) + window) * per_key))
     pos = torch.arange(n, device=qi.device, dtype=torch.int32)
     ki = ki.float()
     fused = qi.dtype == torch.bfloat16 and supports_selected_dots(qi) and ids.size(-1) <= MAX_KL_KEYS
-    # The fused backward retains one FP32 score gradient per slot. Recompute beyond 64 MiB per segment.
+    # Larger fused chunks amortize accumulation into the same full-length key gradient.
+    budget = 1 << (25 if fused else 22)
+    kl_step = max(1, budget // (b * (ids.size(-1) + window) * per_key))
+    # Bound the saved FP32 score gradients to 512 MiB per segment.
     checkpoint_chunks = torch.is_grad_enabled() and (not fused or ids.numel() > _SAVED_SCORE_ELEMENTS)
     total = qi.new_zeros((), dtype=torch.float32)
 

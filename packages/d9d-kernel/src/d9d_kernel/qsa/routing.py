@@ -1,12 +1,24 @@
+import os
 from collections.abc import Callable
 from typing import cast
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from ..dsa.device import supports_sparse_triton
 from ..dsa.topk import topk_selector
+
+
+@triton.jit
+def _score_key(score: tl.tensor) -> tl.tensor:
+    # Block scores are nonnegative. PyTorch top-k ranks NaN above infinity and excludes padding.
+    return tl.where(
+        libdevice.isnan(score),
+        2147483647,
+        tl.where(score == -float("inf"), -1, tl.maximum(score, 0.0).to(tl.int32, bitcast=True)),
+    )
 
 
 @triton.jit
@@ -27,6 +39,8 @@ def _score_blocks(
     BD: tl.constexpr,
     BQ: tl.constexpr,
     BK: tl.constexpr,
+    Maxima: tl.tensor | None,
+    GROUP: tl.constexpr,
 ):
     tile = tl.program_id(0).to(tl.int64)
     batch = tl.program_id(1).to(tl.int64)
@@ -37,8 +51,15 @@ def _score_blocks(
     hi = tl.load(Hi + START + row, row < ROWS, 0)
     dst = Out + (batch * ROWS + row[:, None]) * WIDTH + col[None, :]
     valid = (row[:, None] < ROWS) & (col[None, :] < WIDTH)
+    if Maxima is not None:
+        groups = (tile // tl.cdiv(ROWS, BQ)) * (BK // GROUP) + tl.arange(0, BK // GROUP)
+        num_groups = tl.cdiv(WIDTH, GROUP)
+        max_ptr = Maxima + (batch * ROWS + row[:, None]) * num_groups + groups[None, :]
+        max_valid = (row[:, None] < ROWS) & (groups[None, :] < num_groups)
     if tl.max(hi, 0) <= tl.min(col, 0) or tl.min(lo, 0) > tl.max(col, 0):
         tl.store(dst, -float("inf"), valid)
+        if Maxima is not None:
+            tl.store(max_ptr, -1, max_valid)
         return
     lane = tl.arange(0, BQ * BH)
     qr = row0 + lane // BH
@@ -52,7 +73,36 @@ def _score_blocks(
     k = tl.load(K + ((batch * M + col) * D)[:, None] + d[None, :], (col[:, None] < WIDTH) & (d[None, :] < D), 0)
     dots = tl.maximum(tl.dot(q, tl.trans(k)), 0.0, propagate_nan=tl.PropagateNan.ALL)
     scores = tl.sum(tl.where((head < H)[:, None], dots, 0.0).reshape(BQ, BH, BK), 1)
-    tl.store(dst, tl.where((col[None, :] >= lo[:, None]) & (col[None, :] < hi[:, None]), scores, -float("inf")), valid)
+    scores = tl.where((col[None, :] >= lo[:, None]) & (col[None, :] < hi[:, None]) & valid, scores, -float("inf"))
+    tl.store(dst, scores, valid)
+    if Maxima is not None:
+        tl.store(max_ptr, tl.max(_score_key(scores).reshape(BQ, BK // GROUP, GROUP), 2), max_valid)
+
+
+@triton.jit
+def _select_candidates(
+    Scores: tl.tensor,
+    Groups: tl.tensor,
+    Out: tl.tensor,
+    width: tl.tensor,
+    COUNT: tl.constexpr,
+    GROUP: tl.constexpr,
+    OUT_BATCH: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    groups = tl.sort(tl.load(Groups + row * COUNT + tl.arange(0, COUNT)).to(tl.int32), descending=False)
+    cols = (groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]).reshape(COUNT * GROUP)
+    scores = _score_key(tl.load(Scores + row * width + cols, cols < width, -float("inf")))
+    pivot = tl.min(tl.topk(scores, COUNT), 0)
+    # Match the CUDA gather order: all scores above the cutoff, then the earliest ties.
+    above = scores > pivot
+    equal = (scores == pivot) & (cols < width)
+    first = tl.cumsum(above.to(tl.int32), 0) - 1
+    last = tl.sum(above.to(tl.int32), 0) + tl.cumsum(equal.to(tl.int32), 0) - 1
+    out = Out + (row // ROWS) * OUT_BATCH + (row % ROWS) * COUNT
+    tl.store(out + first, cols, above)
+    tl.store(out + last, tl.where(pivot < 0, -1, cols), equal & (last < COUNT))
 
 
 def supports_block_scores(q: torch.Tensor) -> bool:
@@ -71,6 +121,19 @@ def block_scores(
     Raises:
         ValueError: If the requested query or key range is outside the inputs.
     """
+    return _block_scores(q, k, lo, hi, start, rows, width, None)
+
+
+def _block_scores(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    start: int,
+    rows: int,
+    width: int,
+    maxima: torch.Tensor | None,
+) -> torch.Tensor:
     b, n, h, d = q.shape
     if (
         k.ndim != 3
@@ -108,6 +171,8 @@ def block_scores(
                 max(16, triton.next_power_of_2(d)),
                 bq,
                 bk,
+                Maxima=maxima,
+                GROUP=8,
             )
         return out
     with torch.autocast(q.device.type, enabled=False):
@@ -136,8 +201,91 @@ def select_blocks(q: torch.Tensor, k: torch.Tensor, lo: torch.Tensor, hi: torch.
     budget = 1 << 26 if fused and torch.cuda.get_device_capability(q.device) == (9, 0) else 1 << 24
     rows = max(1, budget // (batch * k.size(1) * (1 if fused else heads)))
     choose = topk_selector(q.device, k.size(1), count)
+    grouped = (
+        fused
+        and q.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+        and (heads, q.size(-1), count) == (4, 128, 512)
+        and k.size(1) <= 65536
+        and os.environ.get("D9D_DSA_TOPK_BACKEND", "auto") in {"auto", "torch"}
+    )
     for start in range(0, seq, rows):
         end = min(start + rows, seq)
         width = max(count, end // 4)
-        ids[:, start:end] = choose(block_scores(q, k, lo, hi, start, end - start, width), count)
+        if grouped and width >= 16384:
+            # The groups with the largest maxima contain a full top-k: each kept maximum beats any discarded score.
+            maxima = ids.new_empty((batch, end - start, triton.cdiv(width, 8)))
+            scores = _block_scores(q, k, lo, hi, start, end - start, width, maxima)
+            groups = maxima.topk(count, dim=-1, sorted=False).indices
+            with torch.cuda.device(q.device):
+                cast(Callable[..., None], _select_candidates[batch * (end - start),])(
+                    scores, groups, ids[:, start:end], width, count, 8, ids.stride(0), end - start, num_warps=8
+                )
+            del scores, maxima, groups
+        else:
+            ids[:, start:end] = choose(block_scores(q, k, lo, hi, start, end - start, width), count)
     return ids
+
+
+@triton.jit
+def _expand_tokens(
+    Blocks: tl.tensor,
+    Starts: tl.tensor,
+    Tail: tl.tensor,
+    Out: tl.tensor,
+    ROWS: tl.constexpr,
+    COUNT: tl.constexpr,
+    TOTAL: tl.constexpr,
+    BS: tl.constexpr,
+    SS: tl.constexpr,
+    TS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    batch_row = tl.program_id(0).to(tl.int64)
+    row, batch = batch_row % ROWS, batch_row // ROWS
+    slot = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
+    block = tl.load(Blocks + batch * BS[0] + row * BS[1] + (slot // 4) * BS[2], slot < COUNT * 4, -1)
+    valid = (block >= 0) & (block < TOTAL)
+    first = tl.load(Starts + block.to(tl.int64) * SS, valid, 0)
+    tail = tl.load(Tail + row * TS[0] + (slot - COUNT * 4) * TS[1], (slot >= COUNT * 4) & (slot < COUNT * 4 + 3), -1)
+    token = tl.where(slot < COUNT * 4, tl.where(valid, first + slot % 4, -1), tail)
+    tl.store(Out + (batch * ROWS + row) * (COUNT * 4 + 3) + slot, token, slot < COUNT * 4 + 3)
+
+
+def expand_block_tokens(blocks: torch.Tensor, starts: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    """Expands routed block IDs and appends the three visible-tail slots.
+
+    Returns:
+        Selected token indices in block order, with padding preserved.
+    """
+    batch, rows, count = blocks.shape
+    out = blocks.new_empty((batch, rows, count * 4 + 3))
+    if not (
+        blocks.is_cuda
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(blocks.device) == (9, 0)
+        and count == 512
+        and batch * rows
+    ):
+        first = starts.index_select(0, blocks.flatten().clamp_min(0)).view_as(blocks)
+        members = out[..., : count * 4].unflatten(-1, (count, 4))
+        torch.add(first[..., None], torch.arange(4, device=blocks.device, dtype=out.dtype), out=members)
+        members.masked_fill_(blocks[..., None] < 0, -1)
+        out[..., count * 4 :] = tail
+        return out
+    grid = (batch * rows, triton.cdiv(count * 4 + 3, 256))
+    with torch.cuda.device(blocks.device):
+        cast(Callable[..., None], _expand_tokens[grid])(
+            blocks,
+            starts,
+            tail,
+            out,
+            rows,
+            count,
+            starts.numel(),
+            blocks.stride(),
+            starts.stride(0),
+            tail.stride(),
+            256,
+        )
+    return out

@@ -6,8 +6,9 @@ from typing import cast
 import torch
 import triton
 import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .topk import topk_selector
+from .topk import _torch_topk, topk_selector
 
 
 @triton.jit
@@ -43,33 +44,33 @@ def _score_tile(
     BD: tl.constexpr,
     BK: tl.constexpr,
     SCALE: tl.constexpr,
+    BQ: tl.constexpr,
 ):
-    query = tl.program_id(0).to(tl.int64)
-    key_block = tl.program_id(1).to(tl.int64)
-    batch = tl.program_id(2).to(tl.int64)
+    tile = tl.program_id(0).to(tl.int64)
+    row0 = (tile % tl.cdiv(CHUNK, BQ)) * BQ
+    key_block = tile // tl.cdiv(CHUNK, BQ)
+    batch = tl.program_id(1).to(tl.int64)
+    rows = row0 + tl.arange(0, BQ)
     keys = key_block * BK + tl.arange(0, BK)
-    out = Out + (batch * CHUNK + query) * WIDTH + keys
-    visible = (START + query + 1) // RATIO
-    if key_block * BK >= visible:
-        tl.store(out, -float("inf"), keys < WIDTH)
+    out = Out + (batch * CHUNK + rows[:, None]) * WIDTH + keys[None, :]
+    valid = (rows[:, None] < CHUNK) & (keys[None, :] < WIDTH)
+    if key_block * BK >= (START + row0 + BQ) // RATIO:
+        tl.store(out, -float("inf"), valid)
         return
-    heads = tl.arange(0, BH)
+    lanes = tl.arange(0, BQ * BH)
+    qr = row0 + lanes // BH
+    head = lanes % BH
     dims = tl.arange(0, BD).to(tl.int64)
-    query_row = batch * SEQ + START + query
-    q = tl.load(
-        Q + (query_row * HEADS + heads[:, None]) * DIM + dims[None, :],
-        (heads[:, None] < HEADS) & (dims[None, :] < DIM),
-        0,
-    )
+    query_row = (batch * SEQ + START + qr) * HEADS + head
+    active = (qr < CHUNK) & (head < HEADS)
+    q = tl.load(Q + query_row[:, None] * DIM + dims[None, :], active[:, None] & (dims[None, :] < DIM), 0)
     k = tl.load(
-        K + (batch * KEY_SEQ + keys[:, None]) * DIM + dims[None, :],
-        (keys[:, None] < KEY_SEQ) & (dims[None, :] < DIM),
-        0,
+        K + (batch * KEY_SEQ + keys[:, None]) * DIM + dims[None, :], (keys[:, None] < WIDTH) & (dims[None, :] < DIM), 0
     )
-    w = tl.load(W + query_row * HEADS + heads, heads < HEADS, 0)
+    w = tl.load(W + query_row, active, 0)
     dots = _dot(q, tl.trans(k))
-    scores = tl.sum(w[:, None] * tl.maximum(dots * SCALE, 0.0), 0)
-    tl.store(out, tl.where(keys < visible, scores, -float("inf")), keys < WIDTH)
+    scores = tl.sum((w[:, None] * tl.maximum(dots * SCALE, 0.0)).reshape(BQ, BH, BK), 1)
+    tl.store(out, tl.where(keys[None, :] < ((START + rows[:, None] + 1) // RATIO), scores, -float("inf")), valid)
 
 
 def causal_index_scores(
@@ -96,8 +97,13 @@ def causal_index_scores(
     if compression_ratio < 1 or not 0 <= width <= k.size(1):
         raise ValueError(f"Invalid compressed prefix width {width} or ratio {compression_ratio}.")
     out = q.new_empty((batch, count, width), dtype=torch.float32)
+    # Tile several queries against each compressed key block to reuse its rows on Hopper.
+    wide = compression_ratio > 1 and q.dtype == torch.bfloat16 and torch.cuda.get_device_capability(q.device) == (9, 0)
+    bh = triton.next_power_of_2(heads) if wide else max(16, triton.next_power_of_2(heads))
+    bq = max(1, 64 // bh) if wide else 1
+    bk = 128 if wide else 64
     with torch.cuda.device(q.device):
-        cast(Callable[..., None], _score_tile[count, triton.cdiv(width, 64), batch])(
+        cast(Callable[..., None], _score_tile[triton.cdiv(count, bq) * triton.cdiv(width, bk), batch])(
             q,
             k,
             weights,
@@ -110,10 +116,11 @@ def causal_index_scores(
             count,
             heads,
             dim,
-            max(16, triton.next_power_of_2(heads)),
+            bh,
             max(16, triton.next_power_of_2(dim)),
-            64,
+            bk,
             dim**-0.5 if scale is None else scale,
+            bq,
         )
     return out
 
@@ -139,6 +146,8 @@ def _group_scores(
     BQ: tl.constexpr,
     BH: tl.constexpr,
     BK: tl.constexpr,
+    QDesc: tl.tensor_descriptor | None,
+    KDesc: tl.tensor_descriptor | None,
 ):
     # The Hopper BF16 indexer has eight 64-dimensional heads sharing each key.
     # Flatten the tile grid so long prefixes can exceed the CUDA grid-y limit.
@@ -169,8 +178,12 @@ def _group_scores(
     qrow = (batch * SEQ + START + query) * 8 + head
     active = (query < ROWS) & (head < 8)
     dims = tl.arange(0, 64)
-    q = tl.load(Q + qrow[:, None] * 64 + dims[None, :], active[:, None], 0)
-    k = tl.load(K + (batch * SEQ + keys[:, None]) * 64 + dims[None, :], ((keys >= 0) & (keys < WIDTH))[:, None], 0)
+    if QDesc is not None and KDesc is not None:
+        q = QDesc.load([((batch * SEQ + START + query_block * BQ) * 8).to(tl.int32), 0])
+        k = KDesc.load([(batch * SEQ + key_block * BK).to(tl.int32), 0])
+    else:
+        q = tl.load(Q + qrow[:, None] * 64 + dims[None, :], active[:, None], 0)
+        k = tl.load(K + (batch * SEQ + keys[:, None]) * 64 + dims[None, :], ((keys >= 0) & (keys < WIDTH))[:, None], 0)
     w = tl.load(W + qrow, active, 0)
     dots = tl.dot(q, tl.trans(k))
     weighted = (w[:, None] * tl.maximum(dots * 0.125, 0.0)).reshape(BQ, BH, BK)
@@ -184,6 +197,35 @@ def _group_scores(
     if Groups is None:
         scores = tl.reduce(scores.reshape(BQ, BK // GROUP, GROUP), 2, _maximum_with_nan)
     tl.store(out, scores, valid)
+
+
+@triton.jit
+def _sort_selected_groups(Values: tl.tensor, Ids: tl.tensor, Out: tl.tensor, COUNT: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offset = row * COUNT + tl.arange(0, COUNT)
+    values = tl.load(Values + offset)
+    ids = tl.load(Ids + offset).to(tl.int32)
+    groups = tl.sort(tl.where(values == -float("inf"), -1, ids), descending=False)
+    tl.store(Out + offset, groups)
+
+
+@triton.jit
+def _selected_token_ids(
+    Values: tl.tensor,
+    Slots: tl.tensor,
+    Groups: tl.tensor,
+    Out: tl.tensor,
+    ELEMENTS: tl.constexpr,
+    COUNT: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(Values + offset, offset < ELEMENTS, -float("inf"))
+    slots = tl.load(Slots + offset, offset < ELEMENTS, 0).to(tl.int32)
+    valid = values != -float("inf")
+    groups = tl.load(Groups + offset // COUNT * COUNT + slots // GROUP, valid, 0)
+    tl.store(Out + offset, tl.where(valid, groups * GROUP + slots % GROUP, -1), offset < ELEMENTS)
 
 
 def grouped_causal_topk(
@@ -212,21 +254,64 @@ def grouped_causal_topk(
     if not all(t.is_contiguous() and t.device == q.device and t.dtype == torch.bfloat16 for t in (q, k, weights)):
         raise ValueError("Expected contiguous BF16 projections on the same device.")
     select = topk_selector(q.device, seq, count, prefix_width=width)
+    wide = count == 2048 and width >= 16 * count and torch.cuda.get_device_capability(q.device) == (9, 0)
+    scan_tile, candidate_tile = (256, 128) if wide else (128, 64)
     shape = (start, width, seq, rows, count, group)
     with torch.cuda.device(q.device):
         maxima = q.new_empty((batch, rows, triton.cdiv(width, group)), dtype=torch.float32)
-        tiles = triton.cdiv(rows, 8) * triton.cdiv(width, 128)
+        # Hopper can stage the contiguous query and key tiles in shared memory with TMA.
+        tma = wide and 0 < batch * seq * 8 < 2**31 and q.data_ptr() % 16 == 0 and k.data_ptr() % 16 == 0
+        scan_q = TensorDescriptor.from_tensor(q.flatten(0, 2), [64, 64]) if tma else None
+        scan_k = TensorDescriptor.from_tensor(k.flatten(0, 1), [scan_tile, 64]) if tma else None
+        tiles = triton.cdiv(rows, 8) * triton.cdiv(width, scan_tile)
         cast(Callable[..., None], _group_scores[tiles, batch])(
-            q, k, weights, None, maxima, *shape, BQ=8, BH=8, BK=128, enable_fp_fusion=False
+            q,
+            k,
+            weights,
+            None,
+            maxima,
+            *shape,
+            BQ=8,
+            BH=8,
+            BK=scan_tile,
+            QDesc=scan_q,
+            KDesc=scan_k,
+            enable_fp_fusion=False,
         )
         # Each retained group contains a distinct key at least as large as every omitted score.
-        groups = select(maxima, count).sort().values
+        torch_wide = wide and select is _torch_topk
+        if torch_wide:
+            # Native topk returns int64 positions. Mask and sort each row directly into its int32 group table.
+            values, raw_groups = maxima.topk(count, dim=-1, sorted=False)
+            groups = q.new_empty((batch, rows, count), dtype=torch.int32)
+            cast(Callable[..., None], _sort_selected_groups[batch * rows,])(values, raw_groups, groups, count)
+            del values, raw_groups
+        else:
+            groups = select(maxima, count).sort().values
         del maxima
         scores = q.new_empty((batch, rows, count * group), dtype=torch.float32)
-        tiles = rows * triton.cdiv(count * group, 64)
+        tiles = rows * triton.cdiv(count * group, candidate_tile)
         cast(Callable[..., None], _group_scores[tiles, batch])(
-            q, k, weights, groups, scores, *shape, BQ=1, BH=16, BK=64, enable_fp_fusion=False
+            q,
+            k,
+            weights,
+            groups,
+            scores,
+            *shape,
+            BQ=1,
+            BH=16,
+            BK=candidate_tile,
+            QDesc=None,
+            KDesc=None,
+            enable_fp_fusion=False,
         )
+        if torch_wide:
+            values, slots = scores.topk(count, dim=-1, sorted=False)
+            out = torch.empty_like(groups)
+            cast(Callable[..., None], _selected_token_ids[triton.cdiv(out.numel(), 256),])(
+                values, slots, groups, out, out.numel(), count, group, 256
+            )
+            return out
         slots = select(scores, count)
         selected_groups = groups.gather(-1, (slots // group).clamp_min_(0).long())
         return (selected_groups * group + slots % group).masked_fill_(slots < 0, -1)

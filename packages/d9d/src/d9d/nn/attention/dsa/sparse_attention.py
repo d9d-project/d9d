@@ -1,7 +1,10 @@
 from contextlib import nullcontext
+from dataclasses import replace
 
 import torch
 from d9d_kernel.dsa import IndexedKeys
+from d9d_kernel.dsa.attention import TeacherScores
+from d9d_kernel.dsa.selected_kl import SelectedIndexerKL
 from torch import nn
 
 from d9d.nn.attention.grouped_query import GroupedQueryAttention
@@ -113,17 +116,37 @@ class _SparseAttention(nn.Module, ModuleLateInit):
         ):
             mask = torch.ones((), dtype=torch.bool, device=hidden_states.device)
         if return_indexer_loss and projections is not None:
+            observer = None
+            if (
+                isinstance(mask, IndexedKeys)
+                and mask.bias is None
+                and indices is not None
+                and indices.size(-1) == 2048
+                and projections[0].dtype == torch.bfloat16
+                and projections[0].size(-1) <= 256
+                and torch.is_grad_enabled()
+                and any(t.requires_grad for t in projections)
+            ):
+                recorder = SelectedIndexerKL(*projections, indices, self.attention.scaling)
+                observer = TeacherScores(recorder.consume, recorder.finish, projections[0].size(2) * indices.size(-1))
+                mask = replace(mask, consume_scores=observer)
+                del recorder
             output, q, k = self.attention(
                 hidden_states, position_embeddings, attention_mask=mask, return_query_key=True
             )
-            loss = projected_indexer_kl_loss(
-                projections,
-                q.detach(),
-                k.detach(),
-                self.attention.scaling,
-                None if bias is None else bias.detach(),
-                indices,
-                segments,
+            captured = observer.loss(q, k) if observer is not None else None
+            loss = (
+                captured
+                if captured is not None
+                else projected_indexer_kl_loss(
+                    projections,
+                    q.detach(),
+                    k.detach(),
+                    self.attention.scaling,
+                    None if bias is None else bias.detach(),
+                    indices,
+                    segments,
+                )
             )
             return output, loss
         del projections, indices

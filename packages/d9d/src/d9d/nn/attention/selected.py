@@ -1,3 +1,4 @@
+from dataclasses import replace
 from itertools import pairwise
 
 import torch
@@ -30,7 +31,7 @@ def selected_self_attention(
         if varlen is not None:
             mask = mask.within_segments(varlen.segment_ids(q.size(1)))
         if window != AttentionWindow(None, 0):
-            mask = IndexedKeys(mask.indices.masked_fill(~window.sees(pos[:, None] - mask.indices), -1), mask.bias)
+            mask = replace(mask, indices=mask.indices.masked_fill(~window.sees(pos[:, None] - mask.indices), -1))
         return mask.attend(q, k, v, scale, is_causal=window == AttentionWindow(None, 0))
     if not eager and mask.ndim == 0 and mask.dtype == torch.bool and window == AttentionWindow(None, 0):
         # Let SDPA choose a causal kernel for the projected dtype, head width and device.

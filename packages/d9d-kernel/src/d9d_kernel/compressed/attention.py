@@ -30,8 +30,12 @@ def _rows(
     R: tl.constexpr,
     BD: tl.constexpr,
     BACKWARD: tl.constexpr,
+    Start: tl.tensor,
+    First: tl.tensor,
+    Delta: tl.tensor,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    lane = tl.program_id(0).to(tl.int64)
+    row = lane + Start
     h = tl.program_id(1) * 16 + tl.arange(0, 16)
     batch = tl.program_id(2).to(tl.int64)
     d = tl.arange(0, BD)
@@ -46,17 +50,19 @@ def _rows(
         o = tl.load(Out + offset, active, 0)
         delta = tl.sum(g.to(tl.float32) * o.to(tl.float32), 1)
         lse = tl.load(Lse + stat, h < H, 0)
+        if Delta is not None:
+            tl.store(Delta + lane * H + h, delta, h < H)
         tl.store(Ds + stat, -delta * tl.exp(sink - lse), h < H)
     else:
         mx = sink
         denom = tl.full((16,), 1, tl.float32)
     visible = (row + 1) // R
-    stop = visible if IDs is None else COUNT
+    stop = visible - First if IDs is None else COUNT
     for tile in range(tl.cdiv(W + stop, 32)):
         slot = tile * 32 + tl.arange(0, 32)
         j = slot - W
         if IDs is None:
-            block = j
+            block = First + j
         else:
             block = tl.load(IDs + (batch * N + row) * COUNT + j, (j >= 0) & (j < COUNT), -1)
         token = row - W + 1 + slot
@@ -82,10 +88,185 @@ def _rows(
             acc = acc * old[:, None] + tl.dot(p.to(v.dtype), v)
             mx = new
     if BACKWARD:
+        if Delta is not None:
+            offset = (lane * H + h[:, None]) * D + d[None, :]
         tl.store(Dq + offset, acc, active)
     else:
         tl.store(Out + offset, acc / denom[:, None], active)
         tl.store(Lse + stat, mx + tl.log(denom), h < H)
+
+
+@triton.jit
+def _prefix_forward(
+    Q: tl.tensor,
+    KV: tl.tensor,
+    Sink: tl.tensor,
+    Out: tl.tensor,
+    Lse: tl.tensor,
+    N: tl.constexpr,
+    M: tl.constexpr,
+    W: tl.constexpr,
+    R: tl.constexpr,
+    BK: tl.constexpr,
+    BD: tl.constexpr,
+):
+    start = tl.program_id(0).to(tl.int64) * 2
+    batch = tl.program_id(1).to(tl.int64)
+    lane = tl.arange(0, 32)
+    row = start + lane // 16
+    head = lane % 16
+    d = tl.arange(0, BD)
+    stat = (batch * N + row) * 16 + head
+    off = stat[:, None] * BD + d[None, :]
+    q = tl.load(Q + off, row[:, None] < N, 0)
+    mx = tl.load(Sink + head).to(tl.float32) * 1.4426950408889634
+    denom = tl.full((32,), 1.0, tl.float32)
+    acc = tl.full((32, BD), 0.0, tl.float32)
+    prefix = (start + 1) // R
+    # The windows overlap except for one token per query. A summary can close at the second query.
+    for extra in tl.static_range(2):
+        if extra == 0:
+            extra_key = tl.where(row == start, start - W + 1, row)
+            extra_valid = (extra_key >= 0) & (row < N)
+        else:
+            extra_key = tl.full((32,), 0, tl.int64) + N + prefix
+            extra_valid = (row < N) & ((row + 1) // R > prefix)
+        extra_val = tl.load(KV + ((batch * M + extra_key[:, None]) * BD + d[None, :]), extra_valid[:, None], 0)
+        extra_score = tl.where(
+            extra_valid,
+            tl.sum(q.to(tl.float32) * extra_val.to(tl.float32), 1) * (BD**-0.5 * 1.4426950408889634),
+            -float("inf"),
+        )
+        new = tl.maximum(mx, extra_score)
+        stable = tl.where(new == -float("inf"), 0.0, new)
+        old = tl.exp2(mx - stable)
+        extra_p = tl.exp2(extra_score - stable)
+        denom = denom * old + extra_p
+        acc = acc * old[:, None] + extra_p.to(extra_val.dtype).to(tl.float32)[:, None] * extra_val.to(tl.float32)
+        mx = new
+    stop = W - 1 + prefix
+    for block in range(tl.cdiv(stop, BK)):
+        slot = block * BK + tl.arange(0, BK)
+        key = tl.where(slot < W - 1, start - W + 2 + slot, N + slot - (W - 1))
+        valid = (slot < stop) & (key >= 0)
+        val = tl.load(KV + (batch * M + key[:, None]) * BD + d[None, :], valid[:, None], 0)
+        score = tl.where(valid[None, :], tl.dot(q, tl.trans(val)) * (BD**-0.5 * 1.4426950408889634), -float("inf"))
+        new = tl.maximum(mx, tl.max(score, 1))
+        stable = tl.where(new == -float("inf"), 0.0, new)
+        old = tl.exp2(mx - stable)
+        p = tl.exp2(score - stable[:, None])
+        denom = denom * old + tl.sum(p, 1)
+        acc = tl.dot(p.to(val.dtype), val, acc * old[:, None])
+        mx = new
+    tl.store(Out + off, acc / denom[:, None], row[:, None] < N)
+    tl.store(Lse + stat, (mx + tl.log2(denom)) * 0.6931471805599453, row < N)
+
+
+@triton.jit
+def _prefix_backward_scores(
+    Score: tl.tensor,
+    Dp: tl.tensor,
+    Lse: tl.tensor,
+    Delta: tl.tensor,
+    P: tl.tensor,
+    Ds: tl.tensor,
+    ROWS: tl.tensor,
+    WIDTH: tl.tensor,
+    SCALE: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * 512 + tl.arange(0, 512)
+    row = idx // WIDTH
+    valid = row < ROWS
+    score = tl.load(Score + idx, valid, 0)
+    dp = tl.load(Dp + idx, valid, 0)
+    lse = tl.load(Lse + row, valid, 0)
+    delta = tl.load(Delta + row, valid, 0)
+    p = tl.exp(score * SCALE - lse)
+    tl.store(P + idx, p, valid)
+    tl.store(Ds + idx, p * (dp - delta) * SCALE, valid)
+
+
+def _prefix_backward(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sink: torch.Tensor,
+    o: torch.Tensor,
+    lse: torch.Tensor,
+    w: int,
+    r: int,
+    grad: torch.Tensor,
+    dq: torch.Tensor,
+    dkv: torch.Tensor,
+    dsink: torch.Tensor,
+) -> None:
+    batch, n, heads, dim = q.shape
+    # Cap each FP32 score matrix at 512 MiB and align chunks to compressor windows.
+    chunk = max(r, min(4096, (1 << 27) // (heads * (n // r) * r) * r))
+    for b in range(batch):
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            tokens = end - start
+            rows = tokens * heads
+            prefix = start // r
+            local_dq = torch.empty((rows, dim), device=q.device, dtype=torch.float32)
+            delta = torch.empty(rows, device=q.device, dtype=torch.float32)
+            # The dense prefix is visible to every query in this chunk. The row kernel
+            # covers the sink, window and summaries completed inside the chunk.
+            cast(Callable[..., None], _rows[tokens, triton.cdiv(heads, 16), 1])(
+                q[b],
+                kv[b],
+                None,
+                sink,
+                o[b],
+                lse[b],
+                grad[b],
+                local_dq,
+                dkv[b],
+                dsink[b],
+                n,
+                kv.size(1),
+                heads,
+                dim,
+                0,
+                w,
+                r,
+                dim,
+                BACKWARD=True,
+                Start=start,
+                First=prefix,
+                Delta=delta,
+                num_stages=2,
+            )
+            chunk_dq = dq[b, start:end].view(rows, dim)
+            if not prefix:
+                chunk_dq.copy_(local_dq)
+                continue
+            q_rows = q[b, start:end].view(rows, dim)
+            g_rows = grad[b, start:end].view(rows, dim)
+            keys = kv[b, n : n + prefix]
+            scores = torch.mm(q_rows, keys.T, out_dtype=torch.float32)
+            dp = torch.mm(g_rows, keys.T, out_dtype=torch.float32)
+            prob = q.new_empty((rows, prefix))
+            ds = torch.empty_like(prob)
+            cast(Callable[..., None], _prefix_backward_scores[triton.cdiv(rows * prefix, 512),])(
+                scores,
+                dp,
+                lse[b, start:end],
+                delta,
+                prob,
+                ds,
+                rows,
+                prefix,
+                dim**-0.5,
+            )
+            del scores, dp
+            torch.add(local_dq, torch.mm(ds, keys, out_dtype=torch.float32), out=chunk_dq)
+            prefix_grad = dkv[b, n : n + prefix]
+            prefix_grad.add_(torch.mm(prob.T, g_rows, out_dtype=torch.float32))
+            prefix_grad.add_(torch.mm(ds.T, q_rows, out_dtype=torch.float32))
+
+
+_MIN_HCA_PREFIX_SEQUENCE = 1 << 16
 
 
 def _launch(
@@ -104,6 +285,35 @@ def _launch(
 ) -> None:
     b, n, h, d = q.shape
     with torch.cuda.device(q.device):
+        if (
+            ids is None
+            and r == 128
+            and w == 128
+            and h == 16
+            and d == 512
+            and _MIN_HCA_PREFIX_SEQUENCE <= n <= 1 << 20
+            and torch.cuda.get_device_capability(q.device) == (9, 0)
+        ):
+            if grad is None:
+                cast(Callable[..., None], _prefix_forward[triton.cdiv(n, 2), b])(
+                    q,
+                    kv,
+                    sink,
+                    o,
+                    lse,
+                    n,
+                    kv.size(1),
+                    w,
+                    r,
+                    64,
+                    d,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                return
+            if dq is not None and dkv is not None and ds is not None:
+                _prefix_backward(q, kv, sink, o, lse, w, r, grad, dq, dkv, ds)
+                return
         cast(Callable[..., None], _rows[n, triton.cdiv(h, 16), b])(
             q,
             kv,
@@ -124,6 +334,9 @@ def _launch(
             r,
             max(16, triton.next_power_of_2(d)),
             grad is not None,
+            0,
+            0,
+            None,
             num_stages=1 if grad is not None and ids is None else 3,
         )
 

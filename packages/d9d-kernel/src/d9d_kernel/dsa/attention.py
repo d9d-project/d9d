@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import torch
@@ -13,6 +13,59 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from .backward import _backward_group, _backward_row
 from .device import supports_sparse_triton
 from .forward import _forward_group, _forward_row
+from .owner import key_tile_gradients
+
+_SCORE_WORKSPACE_ELEMENTS = 1 << 27
+
+
+def _projection_version(tensor: torch.Tensor) -> int:
+    # A forward hook can modify a returned projection in place without changing its storage.
+    return tensor._version  # ruff: ignore[private-member-access] - PyTorch's tensor version counter.
+
+
+class TeacherScores:
+    """Connects one indexed attention call to its auxiliary loss and releases the callbacks before backward."""
+
+    def __init__(
+        self, consume: Callable[[torch.Tensor, int], None], finish: Callable[[], torch.Tensor], student_width: int
+    ) -> None:
+        self.student_width = student_width
+        self._consume: Callable[[torch.Tensor, int], None] | None = consume
+        self._finish: Callable[[], torch.Tensor] | None = finish
+        self._teacher: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
+
+    def begin(self, query: torch.Tensor, key: torch.Tensor) -> bool:
+        """Returns whether to collect scores for this pair of teacher projections."""
+        if self._teacher is not None or query.is_inference() or key.is_inference():
+            # A wrapper can call attention twice and return either teacher. Recompute KL from the returned pair.
+            self._consume = self._finish = self._teacher = None
+        elif self._consume is not None:
+            self._teacher = query, key, _projection_version(query), _projection_version(key)
+        return self._teacher is not None
+
+    def consume(self, scores: torch.Tensor, start: int) -> None:
+        """Passes ephemeral raw logits to the current loss."""
+        if self._consume is not None:
+            self._consume(scores, start)
+
+    def loss(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor | None:
+        """Returns the shared KL only when the attention module returned the same teacher projections."""
+        finish, teacher = self._finish, self._teacher
+        # A checkpoint can keep the mask alive through main backward, or replay the inner attention later.
+        self._consume = self._finish = self._teacher = None
+        if finish is None or teacher is None:
+            return None
+        q, k, q_version, k_version = teacher
+        if (
+            q.dtype != query.dtype
+            or k.dtype != key.dtype
+            or not q.is_set_to(query)
+            or not k.is_set_to(key)
+            or _projection_version(q) != q_version
+            or _projection_version(k) != k_version
+        ):
+            return None
+        return finish()
 
 
 @dataclass(frozen=True)
@@ -21,6 +74,8 @@ class IndexedKeys:
 
     indices: torch.Tensor
     bias: torch.Tensor | None
+    block_size: int = 1
+    consume_scores: TeacherScores | None = None
 
     def within_segments(self, segments: torch.Tensor) -> "IndexedKeys":
         """Restricts selected indices to the query's packed sequence.
@@ -29,7 +84,7 @@ class IndexedKeys:
             Indices with cross-segment slots marked as padding.
         """
         other_segment = segments[self.indices.long().clamp(0, segments.numel() - 1)] != segments[:, None]
-        return IndexedKeys(self.indices.masked_fill(other_segment, -1), self.bias)
+        return replace(self, indices=self.indices.masked_fill(other_segment, -1))
 
     def dense_mask(self, dtype: torch.dtype) -> torch.Tensor:
         """Builds the additive mask for a dense SDPA backend.
@@ -57,7 +112,7 @@ class IndexedKeys:
         selection = self
         if is_causal:
             queries = torch.arange(seq, device=q.device, dtype=self.indices.dtype)[:, None]
-            selection = IndexedKeys(self.indices.masked_fill(self.indices > queries, -1), self.bias)
+            selection = IndexedKeys(self.indices.masked_fill(self.indices > queries, -1), self.bias, self.block_size)
         if (
             not supports_sparse_triton(q)
             or torch.are_deterministic_algorithms_enabled()
@@ -102,7 +157,16 @@ class IndexedKeys:
                 with sdpa_kernel(backend):
                     out = F.scaled_dot_product_attention(query, key, value, attn_mask=mask, scale=scale, enable_gqa=gqa)
                 return out[..., : v.size(-1)].transpose(1, 2)
-        return indexed_attention(q, k, v, selection.indices, selection.bias, scale)
+        return indexed_attention(
+            q,
+            k,
+            v,
+            selection.indices,
+            selection.bias,
+            scale,
+            block_size=self.block_size,
+            consume_scores=self.consume_scores,
+        )
 
     def _torch_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
         batch, seq, heads, dim = q.shape
@@ -214,7 +278,9 @@ def _launch(
     config = _measured.get(key)
     if config is None:
         candidates = _LAUNCH_CONFIGS[kernel]
-        if torch.cuda.is_current_stream_capturing():
+        if q.size(-1) == 576 and meta.get("HEADS") == 16:
+            config = _config(16, 8, 1) if kernel is _backward_group else _config(32, 8)
+        elif torch.cuda.is_current_stream_capturing():
             config = candidates[0]
         else:
             # Autotuner mutates its current arguments during benchmarking. Each cold caller owns its instance.
@@ -230,19 +296,26 @@ def _launch(
     cast(Callable[..., None], kernel[grid])(q, k, v, *args, **meta, **config.all_kwargs())
 
 
+_KEY_TILE_PREFIX = 32768
 _KEY_SPLITS = 16
 _MIN_SPLIT_SEQUENCE = 1 << 16
 _SPLIT_DQ_ELEMENTS = 1 << 26
 
 
 def _split_key_backward(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, dq: torch.Tensor, indices: torch.Tensor, *args: Any
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dq: torch.Tensor,
+    indices: torch.Tensor,
+    *args: Any,
+    first_query: int,
 ) -> None:
     batch, seq, heads, dim = q.shape
     # Limit the FP32 partial query gradients to 256 MiB and reuse them across query chunks.
     chunk = min(seq, max(1, _SPLIT_DQ_ELEMENTS // (batch * heads * dim)))
     partial = q.new_empty((batch, chunk, heads, dim), dtype=torch.float32)
-    for start in range(0, seq, chunk):
+    for start in range(first_query, seq, chunk):
         rows = min(seq - start, chunk)
         active = partial[:, :rows]
         active.zero_()
@@ -261,9 +334,84 @@ def _split_key_backward(
             SPLITS=_KEY_SPLITS,
             QUERY_START=start,
             QUERY_CHUNK=chunk,
+            HEAD_MAJOR_GRAD=True,
             num_warps=2,
         )
         dq[:, start : start + rows].copy_(active)
+
+
+def _indexed_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    consume_scores: TeacherScores | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, bool, bool]:
+    batch, seq, heads, dim = q.shape
+    kv_heads, value_dim = v.shape[-2:]
+    group = heads // kv_heads
+    bd = max(16, triton.next_power_of_2(dim))
+    bv = max(16, triton.next_power_of_2(value_dim))
+    out = q.new_empty((batch, seq, heads, value_dim))
+    lse = q.new_empty((batch, seq, heads), dtype=torch.float32)
+    capability = torch.cuda.get_device_capability(q.device)
+    grouped_width = max(bd, bv) <= 256
+    tma = grouped_width and capability in {(10, 0), (10, 3)} and _can_gather_rows(k) and _can_gather_rows(v)
+    sizes = (seq, heads, group, indices.size(-1), dim, value_dim)
+    strides = (q.stride(), k.stride(), v.stride())
+    bias_strides = bias.stride() if bias is not None else ()
+    args = (indices, bias, out, lse, *sizes, *strides, bias_strides, scale, bd, bv)
+    latent = capability == (9, 0) and q.dtype == torch.bfloat16 and (group, dim, value_dim) == (16, 576, 512)
+    grouped = latent or (grouped_width and group >= 4 and (capability == (9, 0) or tma))
+    if (
+        consume_scores is not None
+        and grouped
+        and capability == (9, 0)
+        and bias is None
+        and q.dtype == torch.bfloat16
+        and batch == 1
+        and group == 4
+        and dim == value_dim == 128
+        and indices.size(-1) in {2048, 2051}
+        and consume_scores.begin(q, k)
+    ):
+        # Reuse teacher dots before advancing to the next query chunk; cap the fp32 workspace at 512 MiB.
+        width = max(heads * indices.size(-1), consume_scores.student_width)
+        chunk = min(seq, max(1, _SCORE_WORKSPACE_ELEMENTS // width))
+        scores = q.new_empty((batch, chunk, heads, indices.size(-1)), dtype=torch.float32)
+        for start in range(0, seq, chunk):
+            rows = min(chunk, seq - start)
+            cast(Callable[..., None], _forward_group[rows, kv_heads, batch])(
+                q,
+                k,
+                v,
+                *args,
+                HEADS=group,
+                TMA=False,
+                Scores=scores,
+                query_start=start,
+                TILE=32,
+                num_warps=2,
+            )
+            consume_scores.consume(scores[:, :rows], start)
+    elif tma or grouped:
+        tile_heads = max(16, min(64, triton.next_power_of_2(group)))
+        grid = (seq, kv_heads * triton.cdiv(group, tile_heads), batch)
+        _launch(
+            _forward_group,
+            grid,
+            q,
+            _descriptor(k, bd) if tma else k,
+            _descriptor(v, bv) if tma else v,
+            *args,
+            HEADS=tile_heads,
+            TMA=tma,
+        )
+    else:
+        _launch(_forward_row, (seq, heads, batch), q, k, v, *args)
+    return out, lse, grouped, tma
 
 
 class _IndexedAttention(torch.autograd.Function):
@@ -276,54 +424,44 @@ class _IndexedAttention(torch.autograd.Function):
         indices: torch.Tensor,
         bias: torch.Tensor | None,
         scale: float,
+        block_size: int,
+        consume_scores: TeacherScores | None,
     ) -> torch.Tensor:
-        batch, seq, heads, dim = q.shape
-        kv_heads, value_dim = v.shape[-2:]
-        group = heads // kv_heads
-        bd = max(16, triton.next_power_of_2(dim))
-        bv = max(16, triton.next_power_of_2(value_dim))
-        out = q.new_empty((batch, seq, heads, value_dim))
-        lse = q.new_empty((batch, seq, heads), dtype=torch.float32)
-        capability = torch.cuda.get_device_capability(q.device)
-        grouped_width = max(bd, bv) <= 256
-        tma = grouped_width and capability in {(10, 0), (10, 3)} and _can_gather_rows(k) and _can_gather_rows(v)
-        sizes = (seq, heads, group, indices.size(-1), dim, value_dim)
-        strides = (q.stride(), k.stride(), v.stride())
-        bias_strides = bias.stride() if bias is not None else ()
-        args = (indices, bias, out, lse, *sizes, *strides, bias_strides, scale, bd, bv)
-        ctx.grouped = grouped_width and group >= 4 and (capability == (9, 0) or tma)
-        ctx.tma = tma
-        if tma or ctx.grouped:
-            tile_heads = max(16, min(64, triton.next_power_of_2(group)))
-            grid = (seq, kv_heads * triton.cdiv(group, tile_heads), batch)
-            _launch(
-                _forward_group,
-                grid,
-                q,
-                _descriptor(k, bd) if tma else k,
-                _descriptor(v, bv) if tma else v,
-                *args,
-                HEADS=tile_heads,
-                TMA=tma,
-            )
-        else:
-            _launch(_forward_row, (seq, heads, batch), q, k, v, *args)
+        out, lse, ctx.grouped, ctx.tma = _indexed_forward(q, k, v, indices, bias, scale, consume_scores)
         ctx.save_for_backward(q, k, v, indices, bias, out, lse)
+        ctx.block_size = block_size
         ctx.scale = scale
         return out
 
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None, None]:
         (grad,) = grad_outputs
         q, k, v, indices, bias, out, lse = ctx.saved_tensors
         batch, seq, heads, dim = q.shape
         value_dim = v.size(-1)
         dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
-        dk = torch.zeros(k.shape, device=k.device, dtype=torch.float32)
-        dv = torch.zeros(v.shape, device=v.device, dtype=torch.float32)
         group = heads // k.size(2)
+        # FP16 score gradients can overflow before multiplication by the keys.
+        grouped = ctx.grouped and q.dtype == torch.bfloat16
+        wide = (
+            grouped
+            and not ctx.tma
+            and seq >= _MIN_SPLIT_SEQUENCE
+            and indices.size(-1) in {2048, 2051}
+            and group == 4
+            and dim == value_dim == 128
+            and batch <= 65535 // _KEY_SPLITS
+        )
+        key_tiles = wide and ctx.block_size == 4 and batch == 1 and bias is None and seq < 2**31
+        if wide and not key_tiles:
+            # Each key split updates one KV head. Keep that head's gradient rows together.
+            dk = torch.zeros((batch, k.size(2), seq, dim), device=k.device, dtype=torch.float32).transpose(1, 2)
+            dv = torch.zeros_like(dk)
+        else:
+            dk = torch.zeros(k.shape, device=k.device, dtype=torch.float32)
+            dv = torch.zeros(v.shape, device=v.device, dtype=torch.float32)
         bd = max(16, triton.next_power_of_2(dim))
         bv = max(16, triton.next_power_of_2(value_dim))
         args = (
@@ -350,19 +488,29 @@ class _IndexedAttention(torch.autograd.Function):
             bv,
         )
         with torch.cuda.device(q.device):
-            # FP16 score gradients can overflow before multiplication by the keys.
-            grouped = ctx.grouped and q.dtype == torch.bfloat16
-            # On Hopper, splitting wide selections improves locality of the K/V gradient updates.
-            if (
-                grouped
-                and not ctx.tma
-                and seq >= _MIN_SPLIT_SEQUENCE
-                and indices.size(-1) in {2048, 2051}
-                and group == 4
-                and dim == value_dim == 128
-                and batch <= 65535 // _KEY_SPLITS
-            ):
-                _split_key_backward(q, k, v, dq, *args)
+            if key_tiles:
+                key_tile_gradients(q, k, v, indices, out, lse, grad, dq, dk, dv, ctx.scale)
+            elif wide:
+                # Early causal queries share enough keys to amortize grouping their dK/dV contributions.
+                prefix = min(seq, _KEY_TILE_PREFIX) if batch == 1 and bias is None and seq < 2**31 else 0
+                if prefix:
+                    rows = slice(None, prefix)
+                    key_tile_gradients(
+                        q[:, rows],
+                        k,
+                        v,
+                        indices[:, rows],
+                        out[:, rows],
+                        lse[:, rows],
+                        grad[:, rows],
+                        dq[:, rows],
+                        dk,
+                        dv,
+                        ctx.scale,
+                        sort_indices=True,
+                    )
+                if prefix < seq:
+                    _split_key_backward(q, k, v, dq, *args, first_query=prefix)
             elif grouped:
                 tile_heads = max(16, min(64, triton.next_power_of_2(group)))
                 grid = (seq, k.size(2) * triton.cdiv(group, tile_heads), batch)
@@ -378,15 +526,24 @@ class _IndexedAttention(torch.autograd.Function):
                     TMA=ctx.tma,
                     QUERY_START=0,
                     QUERY_CHUNK=seq,
+                    HEAD_MAJOR_GRAD=False,
                     SPLITS=1,
                 )
             else:
                 _launch(_backward_row, (seq, heads, batch), q, k, v, *args, dq)
-        return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None
+        return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, None, None, None
 
 
 def indexed_attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor, bias: torch.Tensor | None, scale: float
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    *,
+    block_size: int = 1,
+    consume_scores: TeacherScores | None = None,
 ) -> torch.Tensor:
     """Computes attention over the selected key rows of each query.
 
@@ -397,6 +554,8 @@ def indexed_attention(
         indices: Unique key indices per query, padded with -1. Shape: ``(batch, seq, count)``.
         bias: Optional additive bias broadcast to ``(batch, heads, seq, seq)``.
         scale: Multiplier for the query-key dot product.
+        block_size: Width of contiguous groups selected by the router, used to choose the backward kernel.
+        consume_scores: Optional consumer of ephemeral teacher logit chunks on supported grouped kernels.
 
     Returns:
         Attention outputs. Shape: ``(batch, seq, heads, value_dim)``.
@@ -436,4 +595,4 @@ def indexed_attention(
         raise RuntimeError("Indexed attention gradient accumulation requires atomic additions.")
 
     with torch.cuda.device(q.device):
-        return _IndexedAttention.apply(q, k, v, indices.contiguous(), bias, scale)
+        return _IndexedAttention.apply(q, k, v, indices.contiguous(), bias, scale, block_size, consume_scores)

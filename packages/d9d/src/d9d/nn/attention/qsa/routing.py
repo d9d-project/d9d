@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 import torch
-from d9d_kernel.qsa.routing import select_blocks
+from d9d_kernel.qsa.routing import expand_block_tokens, select_blocks
 
 from ..types import VarlenMetadata
 
@@ -40,15 +40,7 @@ class Microblocks:
 
     def tokens(self, ids: torch.Tensor, start: int) -> torch.Tensor:
         """Returns the token indices of selected blocks and the visible tail."""
-        batch, rows, _ = ids.shape
-        count = ids.size(-1)
-        out = ids.new_empty((batch, rows, count * 4 + 3))
-        first = self.starts.index_select(0, ids.flatten().clamp_min(0)).view_as(ids)
-        members = out[..., : count * 4].unflatten(-1, (count, 4))
-        torch.add(first[..., None], torch.arange(4, device=ids.device, dtype=out.dtype), out=members)
-        members.masked_fill_(ids[..., None] < 0, -1)
-        out[..., count * 4 :] = self.tail[start : start + rows]
-        return out
+        return expand_block_tokens(ids, self.starts, self.tail[start : start + ids.size(1)])
 
     def select(self, q: torch.Tensor, k: torch.Tensor, count: int) -> torch.Tensor:
         """Returns the highest-scoring complete blocks for each query."""

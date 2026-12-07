@@ -121,7 +121,12 @@ def _backward_group(
     QUERY_START: tl.tensor,
     SPLITS: tl.constexpr,
     QUERY_CHUNK: tl.constexpr,
+    HEAD_MAJOR_GRAD: tl.constexpr,
+    RUN_IF: tl.tensor | None = None,
 ):
+    should_run = True if RUN_IF is None else tl.load(RUN_IF) != 0
+    if not should_run:
+        return
     local_query = _query_position(S, INTERLEAVE)
     query = local_query + QUERY_START
     group_tile = tl.program_id(1).to(tl.int64)
@@ -158,15 +163,19 @@ def _backward_group(
         p = tl.exp(tl.where(active, logits - lse[:, None], -float("inf")))
         ds = p * (tl.dot(grad, tl.trans(v)) - delta[:, None]) * SCALE
         dq = tl.dot(ds.to(k.dtype), k, dq)
-        dk = tl.dot(tl.trans(ds).to(q.dtype), q)
-        dv = tl.dot(tl.trans(p).to(grad.dtype), grad)
-        kv_rows = (batch * S + keys) * (H // GROUP) + kv_head
-        tl.atomic_add(
-            Dk + kv_rows[:, None] * D + dims[None, :], dk, valid[:, None] & (dims[None, :] < D), sem="relaxed"
-        )
-        tl.atomic_add(
-            Dv + kv_rows[:, None] * DV + values[None, :], dv, valid[:, None] & (values[None, :] < DV), sem="relaxed"
-        )
+        if Dk is not None:
+            dk = tl.dot(tl.trans(ds).to(q.dtype), q)
+            dv = tl.dot(tl.trans(p).to(grad.dtype), grad)
+            if HEAD_MAJOR_GRAD:
+                kv_rows = (batch * (H // GROUP) + kv_head) * S + keys
+            else:
+                kv_rows = (batch * S + keys) * (H // GROUP) + kv_head
+            tl.atomic_add(
+                Dk + kv_rows[:, None] * D + dims[None, :], dk, valid[:, None] & (dims[None, :] < D), sem="relaxed"
+            )
+            tl.atomic_add(
+                Dv + kv_rows[:, None] * DV + values[None, :], dv, valid[:, None] & (values[None, :] < DV), sem="relaxed"
+            )
     if SPLITS == 1:
         tl.store(Dq + (row * H + heads[:, None]) * D + dims[None, :], dq, q_mask)
     else:

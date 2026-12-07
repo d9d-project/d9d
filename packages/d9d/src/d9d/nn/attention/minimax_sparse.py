@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from itertools import pairwise
+from typing import cast
 
 import torch
 from d9d_kernel.dsa.selected_scores import selected_dots, supports_selected_dots
@@ -11,7 +12,7 @@ from ..late_init import ModuleLateInit
 from ..positional import RotaryEmbeddingStyle
 from .dsa.selection import detached_projections, query_key_dots
 from .grouped_query import GroupedQueryAttention
-from .minimax_blocks import MiniMaxBlocks
+from .minimax_blocks import MiniMaxBlocks, _RoutedMiniMaxBlocks
 from .sdpa import AttentionWindow
 from .types import VarlenMetadata
 
@@ -67,7 +68,16 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
             h if blocks is None or (supports_selected_dots(q) and supports_selected_dots(iq)) else max(h, d, self._dim)
         )
         width = s if blocks is None else blocks.indices.size(-1) * blocks.size
-        step = max(1, (1 << 22) // max(1, b * width * per_key))
+        large_tiles = (
+            blocks is not None
+            and q.dtype == iq.dtype == torch.bfloat16
+            and h == 4
+            and d == self._dim == 128
+            and supports_selected_dots(q)
+            and supports_selected_dots(iq)
+            and torch.cuda.get_device_capability(q.device) == (9, 0)
+        )
+        step = max(1, (1 << (26 if large_tiles else 22)) // max(1, b * width * per_key))
         total = iq.new_zeros((), dtype=torch.float32)
 
         @torch.autocast(q.device.type, enabled=False)
@@ -86,8 +96,9 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
             return (torch.special.xlogy(target, target) - target * logp.masked_fill(target == 0, 0.0)).sum()
 
         for start in range(0, s, step):
-            total = total + checkpoint(
-                loss_chunk, start, min(s, start + step), use_reentrant=False, preserve_rng_state=False
+            total = total + cast(
+                torch.Tensor,
+                checkpoint(loss_chunk, start, min(s, start + step), use_reentrant=False, preserve_rng_state=False),
             )
         return total
 
@@ -130,7 +141,7 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
                 absolute = (starts + start).masked_fill(ids < 0, -1)
                 packed.append(torch.nn.functional.pad(absolute, (0, width - ids.size(-1)), value=-1))
             if packed:
-                mask = MiniMaxBlocks(torch.cat(packed, 1), self._block)
+                mask = _RoutedMiniMaxBlocks(torch.cat(packed, 1), self._block)
         y, q, k = self.attention(x, position_embeddings, varlen, attention_mask=mask, return_query_key=True)
         if not with_loss:
             return y

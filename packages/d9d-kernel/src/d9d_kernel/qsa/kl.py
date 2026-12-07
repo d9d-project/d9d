@@ -129,57 +129,16 @@ def _gradient(
     tl.store(Dq + qptr, dq, active)
 
 
-class _BlockKL(torch.autograd.Function):
+class _BlockGradient(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx: Any,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        tq: torch.Tensor,
-        tk: torch.Tensor,
-        blocks: torch.Tensor,
-        tokens: torch.Tensor,
-        scale: float,
+        ctx: Any, q: torch.Tensor, k: torch.Tensor, blocks: torch.Tensor, loss: torch.Tensor, ds: torch.Tensor | None
     ) -> torch.Tensor:
-        b, n, i, _ = q.shape
-        c = blocks.size(-1)
-        h = tq.size(2)
-        loss = q.new_empty((b, n), dtype=torch.float32)
-        ds = loss.new_empty((b, n, c)) if any(ctx.needs_input_grad[:2]) else None
-        # The teacher workspace is reused chunk by chunk; backward needs only one gradient per block.
-        chunk = max(1, (1 << 25) // (b * h * (4 * c + 3)))
-        with torch.cuda.device(q.device):
-            for start in range(0, n, chunk):
-                end = min(n, start + chunk)
-                teacher = selected_dots(tq[:, start:end], tk, tokens[:, start:end])
-                student = selected_dots(q[:, start:end], k.unsqueeze(2), blocks[:, start:end])
-                cast(Callable[..., None], _reduce[end - start, b])(
-                    student,
-                    teacher,
-                    blocks,
-                    tokens,
-                    loss,
-                    ds,
-                    n,
-                    k.size(1),
-                    start,
-                    end - start,
-                    c,
-                    h,
-                    i,
-                    triton.next_power_of_2(c),
-                    triton.next_power_of_2(i),
-                    min(4, triton.next_power_of_2(h)),
-                    scale,
-                )
-                del teacher, student
         ctx.save_for_backward(q, k, blocks, ds)
-        return loss.sum()
+        return loss
 
     @staticmethod
-    def backward(
-        ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, None, None, None, None, None]:
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None, None, None]:
         q, k, blocks, ds = ctx.saved_tensors
         b, n, i, d = q.shape
         dq = torch.empty_like(q)
@@ -201,7 +160,60 @@ class _BlockKL(torch.autograd.Function):
                 max(16, triton.next_power_of_2(i)),
                 max(16, triton.next_power_of_2(d)),
             )
-        return dq, dk.to(k.dtype), None, None, None, None, None
+        return dq, dk.to(k.dtype), None, None, None
+
+
+class SelectedBlockKL:
+    """Distils consecutive rows as their detached teacher scores become available."""
+
+    def __init__(self, q: torch.Tensor, k: torch.Tensor, blocks: torch.Tensor, tokens: torch.Tensor, scale: float):
+        self.q, self.k = q.contiguous(), k.contiguous()
+        self.blocks, self.tokens, self.scale = blocks.contiguous(), tokens.contiguous(), scale
+        self.loss: torch.Tensor | None = None
+        self.ds: torch.Tensor | None = None
+        self.needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
+
+    def consume(self, teacher: torch.Tensor, start: int) -> None:
+        """Consumes a chunk of unscaled attention logits in token, head, selected-slot order."""
+        b, n, i, _ = self.q.shape
+        c, h, rows = self.blocks.size(-1), teacher.size(2), teacher.size(1)
+        if self.loss is None:
+            self.loss = self.q.new_empty((b, n), dtype=torch.float32)
+            if self.needs_grad:
+                self.ds = self.loss.new_empty(self.blocks.shape)
+        student = selected_dots(
+            self.q[:, start : start + rows], self.k.unsqueeze(2), self.blocks[:, start : start + rows]
+        )
+        with torch.cuda.device(self.q.device):
+            cast(Callable[..., None], _reduce[rows, b])(
+                student,
+                teacher,
+                self.blocks,
+                self.tokens,
+                self.loss,
+                self.ds,
+                n,
+                self.k.size(1),
+                start,
+                rows,
+                c,
+                h,
+                i,
+                triton.next_power_of_2(c),
+                triton.next_power_of_2(i),
+                min(4, triton.next_power_of_2(h)),
+                self.scale,
+            )
+
+    def finish(self) -> torch.Tensor:
+        """Returns the mean block KL with its pooled indexer gradients.
+
+        Raises:
+            RuntimeError: If no teacher rows were consumed.
+        """
+        if self.loss is None:
+            raise RuntimeError("No teacher scores were provided.")
+        return _BlockGradient.apply(self.q, self.k, self.blocks, self.loss.sum(), self.ds) / self.loss.numel()
 
 
 def selected_block_kl(
@@ -214,6 +226,12 @@ def selected_block_kl(
     scale: float,
 ) -> torch.Tensor:
     """Returns the mean block KL with a detached attention teacher."""
-    return _BlockKL.apply(
-        q.contiguous(), k.contiguous(), tq.detach(), tk.detach(), blocks.contiguous(), tokens.contiguous(), scale
-    ) / (q.size(0) * q.size(1))
+    recorder = SelectedBlockKL(q, k, blocks, tokens, scale)
+    # Backward needs one scalar per block. Reuse the per-head teacher workspace between query chunks.
+    width = max(tq.size(2) * tokens.size(-1), q.size(2) * blocks.size(-1))
+    chunk = max(1, (1 << 25) // (q.size(0) * width))
+    with torch.no_grad():
+        for start in range(0, q.size(1), chunk):
+            end = min(start + chunk, q.size(1))
+            recorder.consume(selected_dots(tq[:, start:end], tk, tokens[:, start:end]), start)
+    return recorder.finish()

@@ -98,6 +98,52 @@ def _kl_rows(
         )
 
 
+def _selected_rows(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gates: torch.Tensor,
+    ids: torch.Tensor,
+    teacher: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    student_scale: float,
+    *,
+    needs_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    batch, chunk, index_heads, _ = q.shape
+    heads, count = teacher.shape[-2:]
+    dots = selected_dots(q, k.unsqueeze(2), ids)
+    loss = q.new_empty((batch, chunk), dtype=torch.float32)
+    ds = loss.new_empty((batch, chunk, count)) if needs_grad else None
+    key_tile = triton.next_power_of_2(count)
+    # Limit the head-by-key tile while keeping every selected key in the softmax row.
+    head_tile = 32768 // key_tile
+    with torch.cuda.device(q.device):
+        cast(Callable[..., None], _kl_rows[chunk, batch])(
+            dots,
+            teacher,
+            gates,
+            ids,
+            bias,
+            loss,
+            ds,
+            k.size(1),
+            chunk,
+            count,
+            heads,
+            index_heads,
+            student_scale,
+            ids.stride(),
+            gates.stride(),
+            () if bias is None else bias.expand(batch, heads, chunk, k.size(1)).stride(),
+            scale,
+            min(head_tile, triton.next_power_of_2(heads)),
+            min(head_tile, triton.next_power_of_2(index_heads)),
+            key_tile,
+        )
+    return loss, ds
+
+
 class _SelectedKL(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -111,37 +157,9 @@ class _SelectedKL(torch.autograd.Function):
         scale: float,
         student_scale: float,
     ) -> torch.Tensor:
-        batch, chunk, index_heads, _ = q.shape
-        heads, count = teacher.shape[-2:]
-        dots = selected_dots(q, k.unsqueeze(2), ids)
-        loss = q.new_empty((batch, chunk), dtype=torch.float32)
-        ds = loss.new_empty((batch, chunk, count)) if any(ctx.needs_input_grad[:3]) else None
-        key_tile = triton.next_power_of_2(count)
-        # Limit the head-by-key tile while keeping every selected key in the softmax row.
-        head_tile = 32768 // key_tile
-        with torch.cuda.device(q.device):
-            cast(Callable[..., None], _kl_rows[chunk, batch])(
-                dots,
-                teacher,
-                gates,
-                ids,
-                bias,
-                loss,
-                ds,
-                k.size(1),
-                chunk,
-                count,
-                heads,
-                index_heads,
-                student_scale,
-                ids.stride(),
-                gates.stride(),
-                () if bias is None else bias.expand(batch, heads, chunk, k.size(1)).stride(),
-                scale,
-                min(head_tile, triton.next_power_of_2(heads)),
-                min(head_tile, triton.next_power_of_2(index_heads)),
-                key_tile,
-            )
+        loss, ds = _selected_rows(
+            q, k, gates, ids, teacher, bias, scale, student_scale, needs_grad=any(ctx.needs_input_grad[:3])
+        )
         ctx.student_scale = student_scale
         ctx.save_for_backward(q, k, gates, ids, ds)
         return loss.sum()
@@ -183,3 +201,104 @@ def _gated_kl_from_logits(
 ) -> torch.Tensor:
     """Returns the summed KL for unscaled, gated student dots and one teacher logit per selected key."""
     return _SelectedKL.apply(q, k, gates, ids, teacher.contiguous().unsqueeze(2), None, 1.0, 1.0)
+
+
+class _ApplyGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        loss: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        gates: torch.Tensor,
+        dq: torch.Tensor,
+        dk: torch.Tensor,
+        dw: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(dq, dk, dw)
+        ctx.dtypes = q.dtype, k.dtype, gates.dtype
+        return loss / q.size(1)
+
+    @staticmethod
+    def backward(
+        ctx: Any, *outputs: torch.Tensor
+    ) -> tuple[None, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None]:
+        dq, dk, dw = ctx.saved_tensors
+        return (
+            None,
+            (dq * outputs[0]).to(ctx.dtypes[0]),
+            (dk * outputs[0]).to(ctx.dtypes[1]),
+            (dw * outputs[0]).to(ctx.dtypes[2]),
+            None,
+            None,
+            None,
+        )
+
+
+class SelectedIndexerKL:
+    """Accumulates a single packed row's mean KL and indexer derivatives while teacher scores are live."""
+
+    def __init__(self, q: torch.Tensor, k: torch.Tensor, gates: torch.Tensor, ids: torch.Tensor, scale: float):
+        self.q, self.k, self.gates, self.ids, self.scale = q, k, gates, ids, scale
+        self.loss: torch.Tensor | None = None
+
+    def consume(self, teacher: torch.Tensor, start: int) -> None:
+        """Consumes detached, unscaled teacher dots for consecutive query rows."""
+        if self.loss is None:
+            self.loss = self.q.new_zeros((), dtype=torch.float32)
+            self.dq = self.q.new_empty(self.q.shape, dtype=torch.float32)
+            self.dk = self.k.new_zeros(self.k.shape, dtype=torch.float32)
+            self.dw = self.gates.new_empty(self.gates.shape, dtype=torch.float32)
+            self.normalizer = self.loss.new_full((), 1 / self.q.size(1))
+        rows = slice(start, start + teacher.size(1))
+        q, w, ids = self.q[:, rows], self.gates[:, rows], self.ids[:, rows]
+        student_scale = q.size(-1) ** -0.5
+        loss, ds = _selected_rows(q, self.k, w, ids, teacher, None, self.scale, student_scale, needs_grad=True)
+        derivatives = cast(torch.Tensor, ds)
+        self.loss += loss.sum()
+        # One fp32 key-gradient buffer serves all chunks. Each query and gate has exactly one owner.
+        _launch(
+            q,
+            self.k.unsqueeze(2),
+            ids,
+            derivatives.unsqueeze(2),
+            self.dq[:, rows],
+            self.dk,
+            w,
+            self.dw[:, rows],
+            self.normalizer,
+            student_scale,
+        )
+
+    def finish(self) -> torch.Tensor:
+        """Returns the mean KL with its gradients attached to the indexer projections.
+
+        Raises:
+            RuntimeError: If no teacher rows were consumed.
+        """
+        if self.loss is None:
+            raise RuntimeError("No teacher scores were provided.")
+        return _ApplyGradient.apply(self.loss, self.q, self.k, self.gates, self.dq, self.dk, self.dw)
+
+
+def stream_selected_kl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gates: torch.Tensor,
+    ids: torch.Tensor,
+    teacher_q: torch.Tensor,
+    teacher_k: torch.Tensor,
+    scale: float,
+    chunk: int,
+) -> torch.Tensor:
+    """Distils a long row without retaining per-edge derivatives or recomputing teacher logits.
+
+    Returns:
+        Mean KL over the selected keys.
+    """
+    recorder = SelectedIndexerKL(q, k, gates, ids, scale)
+    with torch.no_grad():
+        for start in range(0, q.size(1), chunk):
+            end = min(start + chunk, q.size(1))
+            recorder.consume(selected_dots(teacher_q[:, start:end], teacher_k, ids[:, start:end]), start)
+    return recorder.finish()

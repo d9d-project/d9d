@@ -2,6 +2,8 @@ from contextlib import nullcontext
 
 import torch
 from d9d_kernel.dsa import IndexedKeys
+from d9d_kernel.dsa.attention import TeacherScores
+from d9d_kernel.qsa.kl import SelectedBlockKL
 from torch import nn
 
 from ...late_init import ModuleLateInit
@@ -105,10 +107,29 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
             return dense_block_kl(q, k, tq, tk, self.attention.scaling, varlen)
         blocks = layout.select(q, k, self._count)
         ids = layout.tokens(blocks, 0)
-        mask = IndexedKeys(ids, None)
+        recorder = (
+            SelectedBlockKL(q, k, blocks, ids, self.attention.scaling)
+            if return_indexer_loss
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and q.size(2) <= 64
+            and q.size(-1) <= 256
+            and blocks.size(-1) == 512
+            else None
+        )
+        observer = (
+            TeacherScores(recorder.consume, recorder.finish, q.size(2) * blocks.size(-1))
+            if recorder is not None
+            else None
+        )
+        mask = IndexedKeys(ids, None, block_size=4, consume_scores=observer)
+        del recorder
         if return_indexer_loss:
             out, tq, tk = self.attention(hidden_states, position_embeddings, attention_mask=mask, return_query_key=True)
-            return out, block_kl(q, k, tq.detach(), tk.detach(), blocks, ids, self.attention.scaling)
+            captured = observer.loss(tq, tk) if observer is not None else None
+            return out, captured if captured is not None else block_kl(
+                q, k, tq.detach(), tk.detach(), blocks, ids, self.attention.scaling
+            )
         return self.attention(hidden_states, position_embeddings, attention_mask=mask)
 
     def indexer_loss(

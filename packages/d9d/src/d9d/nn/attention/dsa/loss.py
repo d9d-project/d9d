@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from d9d_kernel.dsa.selected_kl import MAX_KL_KEYS, selected_kl
+from d9d_kernel.dsa.selected_kl import MAX_KL_KEYS, selected_kl, stream_selected_kl
 from d9d_kernel.dsa.selected_scores import selected_dots
 from torch.utils.checkpoint import checkpoint
 
@@ -87,6 +87,17 @@ def projected_indexer_kl_loss(
     # Each checkpointed chunk accumulates a full-length key gradient. Larger chunks reduce those writes.
     budget = 4 * _TARGET_PROBABILITY_BUDGET if checkpoint_fused else _TARGET_PROBABILITY_BUDGET
     chunk = max(1, budget // max(1, batch * elements_per_query))
+    if (
+        checkpoint_fused
+        and selected_indices is not None
+        and batch == 1
+        and bias is None
+        and q.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+        and torch.is_grad_enabled()
+        and any(t.requires_grad for t in (q, k, weights))
+    ):
+        return stream_selected_kl(q, k, weights, selected_indices, query_states, key_states, attention_scale, chunk)
     batches = torch.arange(batch, device=q.device)[:, None, None]
 
     @torch.autocast(device_type=q.device.type, enabled=False)
@@ -136,12 +147,14 @@ def projected_indexer_kl_loss(
         return _kl_sum(scores, logits, chunk_bias)
 
     loss = q.new_zeros((), dtype=torch.float32)
+    recompute = torch.is_grad_enabled() and (checkpoint_fused or (not fused_kl and chunk < seq))
     for start in range(0, seq, chunk):
         args = (q[:, start : start + chunk], k, weights[:, start : start + chunk], start)
-        if torch.is_grad_enabled() and (checkpoint_fused or (not fused_kl and chunk < seq)):
-            loss = loss + checkpoint(chunk_loss, *args, use_reentrant=False, preserve_rng_state=False)
-        else:
-            loss = loss + chunk_loss(*args)
+        loss = loss + (
+            checkpoint(chunk_loss, *args, use_reentrant=False, preserve_rng_state=False)
+            if recompute
+            else chunk_loss(*args)
+        )
     return loss / (batch * seq)
 
 

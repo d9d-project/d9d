@@ -35,6 +35,80 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Uses a pluggable [SDPA backend](#scaled-dot-product-attention-backends).
 *   Uses [rotary position embedding](./positional.md).
 
+### Calling a sparse attention layer
+
+DSA (GQA or MLA), Qwen, MiniMax and compressed attention implement `d9d.nn.attention.SparseAttention`.
+Pass hidden states, the layer's rotary embeddings and optional `VarlenMetadata` in that order.
+
+```python
+output = layer(hidden_states, position_embeddings, varlen)
+output, kl = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=True)
+```
+
+The output has the shape of the hidden states. The auxiliary loss is a scalar on the same device.
+HCA returns zero because it uses every visible compressed entry.
+
+### DeepSeek Sparse Attention
+
+A `LightningIndexer` ranks causal keys for each query by a weighted sum of per-head ReLU dot products. The attention heads share the selected token indices. `GroupedQuerySparseAttention` applies this selection to grouped-query attention. `MultiHeadLatentSparseAttention` applies it to the expanded per-head keys and values of the training-time MLA projection. The indexer rotates the leading dimensions of its queries and keys with the layer's position embeddings. [DeepSeek-V3.2, section 2.1](https://arxiv.org/abs/2512.02556)
+
+Padding, causal constraints and packed sequence boundaries apply before top-k. Pass the same `VarlenMetadata` to the layer and to `indexer_loss` for packed training. An additive mask can supply a finite bias or exclude a key with `-inf`. Boolean masks use PyTorch's convention of `True` for allowed keys. With a per-head mask the indexer ranks each key using the largest bias across heads, and each attention head retains its own bias. A query with no available keys has zero attention output and contributes zero to the indexer loss.
+
+#### CUDA kernels
+
+By default, FP16 and BF16 layers with Q/K widths up to 256 on NVIDIA GPUs of compute capability 8.0 and above read the selected K/V rows directly. Hopper groups query heads that share a KV head for BF16 training. FP16 backward uses FP32 score gradients. On B200 and B300, aligned K/V rows can use Blackwell TMA gather. Other layouts and CUDA architectures use strided loads. The indexer keeps projected queries, keys and gates in the training dtype. It accumulates logits and reduces heads in FP32, scoring each causal query chunk only against its reachable key prefix.
+
+Triton times a small set of tile sizes and warp counts on first use. Backward also tries interleaving query positions to reduce contention when they update the same key and value gradients. Later calls reuse the chosen configuration. CUDA graph capture uses a previously measured configuration when available and a fixed launch otherwise.
+
+Pass `TorchSdpaBackendConfig()` or `EagerSdpaBackendConfig()` to use an explicit dense mask. The layer also uses the dense path for FP32, deterministic algorithms and differentiable attention biases. For H100 training with 128- or 192-wide Q/K heads and no external mask, the default can use fused masked SDPA when the selection covers at least a quarter of the sequence, the sequence is a multiple of eight, and the square mask has at most 2²⁶ entries. A single sequence with full top-k coverage and no external mask runs ordinary causal attention. When top-k covers the longest segment in a packed row, the layer uses segment-local causal indices directly.
+
+On Hopper, an eight-head BF16 indexer of width 64 with top-k 2048 uses grouped selection for unpacked causal sequences of at least 65,536 tokens without an external mask. For long prefixes it ranks groups of eight adjacent keys by their maximum, then selects the top 2048 keys from the best 2048 groups.
+
+The selector uses PyTorch top-k by default on Hopper. On B200 and B300 it uses DeepSelect when its optional CUDA extension is installed, top-k is at most 4096 and the FP32 score rows meet the extension's alignment and width requirements. Other shapes use PyTorch. Set `D9D_DSA_TOPK_BACKEND=torch` to force PyTorch, or `D9D_DSA_TOPK_BACKEND=deepselect` to use an extension built for the local GPU. H100 requires an SM90a build. [DeepSelect build and installation](https://github.com/deepseek-ai/DeepSelect)
+
+#### Training the indexer
+
+Use `layer.indexer_loss(hidden_states, position_embeddings, attention_mask=mask)` for dense warm-up. It distils the full causal history. During sparse training, request the auxiliary loss in the layer's forward. The attention and KL then use the exact same top-k indices, including for tied scores and interleaved microbatches. The teacher reuses the attention Q/K projections and averages the distributions of heads with at least one available key. The KL is accumulated in FP32 and only trains the indexer projections. For long BF16 sequences on Hopper with one batch row and no attention bias, the selected KL can accumulate the indexer gradients in FP32 as it processes each query chunk. The 32-query-head, 8-KV-head GQA layer can reuse the attention scores for its teacher. Other supported CUDA shapes retain one score derivative per selected key within the memory budget and recompute the teacher during backward when the selection exceeds it.
+
+```python
+output, aux_loss = layer(hidden_states, position_embeddings, attention_mask=mask, return_indexer_loss=True)
+```
+
+Both sparse training and `indexer_loss` enter the regular layer forward so FSDP and HSDP run their parameter hooks. If you shard the indexer or inner attention independently, also register `"project"` on the sharded indexer and `"project_query_key_value"` on the sharded attention for their projection calls.
+
+To time attention with precomputed indices, the complete projected layer and the layer with sparse KL, use the benchmark in the test package.
+
+```bash
+uv run python -m d9d_dev.nn.attention.dsa.benchmark --layer gqa --seq 8192 --top-k 256
+uv run python -m d9d_dev.nn.attention.dsa.benchmark --layer mla --seq 2048 --top-k 256
+```
+
+To measure a full training layer on one GPU, run the same benchmark with `--layer dsa`, `mla`, `qsa`, `msa`, `csa` or `hca`. It reports forward, backward, total time and peak allocated memory. HCA uses every completed summary.
+
+```bash
+uv run python -m d9d_dev.nn.attention.qsa.benchmark --layer qsa --seq 262144 --budget 2048 --reps 5
+```
+
+### Qwen Sparse Attention
+
+`QwenSparseAttention` routes each query to complete four-token blocks within its document. With `token_budget=2048`, it selects up to 512 blocks and includes up to three visible tokens from the current incomplete block. Use `return_indexer_loss=True` to receive the GQA output and the mean block-level KL. During dense distillation, `layer.indexer_loss(hidden_states, position_embeddings, varlen)` trains the indexer against all visible blocks. [Qwen3.8-Next technical report](https://arxiv.org/html/2608.30320v1#S2.SS1.SSS2)
+
+When the budget covers all blocks, routing enumerates the completed blocks within each document. On the selected path, the GQA layer and the KL teacher reuse the same token indices. Devices and dtypes outside the fused attention path use chunked PyTorch operations on selected keys.
+
+### MiniMax Sparse Attention
+
+`MiniMaxSparseAttention` selects historical blocks independently for each KV group using the largest token score in each block. The current causal block always occupies one slot. `return_indexer_loss=True` returns the projected output and the mean token-level KL. `indexer_warmup=True` returns dense GQA outputs and the full-history KL for joint training. [MiniMax Sparse Attention](https://arxiv.org/html/2606.13392v1#S3.SS2)
+
+When every document fits within the block budget, the layer uses causal GQA and skips routing. Selected attention uses a chunked PyTorch implementation on devices or dtypes outside the fused path.
+
+### DeepSeek-V4 compressed attention
+
+`CompressedSparseAttention` combines a sliding window, a learned per-head softmax sink and shared compressed keys and values. With `compress_ratio=4` (CSA), a separate indexer selects completed overlapping summaries. With `compress_ratio=128` (HCA), every completed nonoverlapping summary is visible. Supply interleaved RoPE embeddings for the trailing rotary dimensions. Both modes support packed training. CSA can return an auxiliary KL over its selected compressed entries with `return_indexer_loss=True`. The implementation uses floating-point projections for training. [DeepSeek-V4 reference](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)
+
+For FSDP with different document counts across ranks, shard the complete CSA or HCA layer. A separately sharded compressor would enter its collectives once per document.
+
+CSA skips scoring when the budget covers every completed summary. With KL enabled, the teacher scores the local window and selected summaries. The student accumulates gradients for shared keys in FP32. Its fused backward reuses the gradient of each selected score. Longer segments recompute those gradients to bound the saved activations.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

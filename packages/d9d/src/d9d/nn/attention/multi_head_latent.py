@@ -13,6 +13,20 @@ from .selected import selected_self_attention
 from .types import VarlenMetadata
 
 
+def _plain_linear(module: nn.Linear) -> bool:
+    # Sharded leaves, adapters and modules with hooks must receive the ordinary projected activations.
+    return (
+        type(module) is nn.Linear
+        and type(module.weight) is nn.Parameter
+        and module.bias is None
+        and "forward" not in vars(module)
+        and not any(
+            getattr(module, f"_{hooks}") or getattr(nn.modules.module, f"_global_{hooks}")
+            for hooks in ("forward_hooks", "forward_pre_hooks", "backward_hooks", "backward_pre_hooks")
+        )
+    )
+
+
 class LowRankProjection(nn.Module):
     """Low-rank linear projection with an intermediate normalization layer."""
 
@@ -168,31 +182,29 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        b, s, _ = hidden_states.shape
-        cos, sin = position_embeddings
-
-        # --- Q ---
-        q = self.q_proj(hidden_states)
-        cos, sin = cos.to(q.dtype), sin.to(q.dtype)
-        q = q.view(b, s, self._n_heads, self._qk_head_dim)
-        q_nope, q_rope = q.split([self._qk_nope_head_dim, self._qk_rope_head_dim], dim=-1)
-        q_rope, _ = self.rope(q_rope, q_rope, cos, sin)
-        q = torch.cat([q_nope, q_rope], dim=-1)
-
-        # --- KV ---
-        kv = self.kv_down_proj(hidden_states)
-        c_kv, k_rope = kv.split([self._kv_lora_rank, self._qk_rope_head_dim], dim=-1)
-        c_kv = self.kv_down_norm(c_kv)
-        kv_expanded = self.kv_up_proj(c_kv)
-        kv_expanded = kv_expanded.view(b, s, self._n_heads, self._qk_nope_head_dim + self._v_head_dim)
-        k_nope, v = kv_expanded.split([self._qk_nope_head_dim, self._v_head_dim], dim=-1)
-
-        k_rope = k_rope.unsqueeze(2)
-        _, k_rope = self.rope(k_rope, k_rope, cos, sin)
-        k_rope = k_rope.expand(-1, -1, self._n_heads, -1)
-        k = torch.cat([k_nope, k_rope], dim=-1)
-
+        q, latent, k_rope, rope = self._project_latents(hidden_states, position_embeddings)
+        k, v, _ = self._expand_kv(latent, k_rope, rope)
         return q, k, v
+
+    def _project_latents(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        q = self.q_proj(hidden_states).unflatten(-1, (self._n_heads, self._qk_head_dim))
+        q_nope, q_rope = q.split((self._qk_nope_head_dim, self._qk_rope_head_dim), -1)
+        cos, sin = (t.to(q.dtype) for t in position_embeddings)
+        q_rope, _ = self.rope(q_rope, q_rope, cos, sin)
+        q = torch.cat((q_nope, q_rope), -1)
+        kv = self.kv_down_proj(hidden_states)
+        latent, k_rope = kv.split((self._kv_lora_rank, self._qk_rope_head_dim), -1)
+        return q, self.kv_down_norm(latent), k_rope.unsqueeze(2), (cos, sin)
+
+    def _expand_kv(
+        self, latent: torch.Tensor, k_rope: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        expanded = self.kv_up_proj(latent).unflatten(-1, (self._n_heads, self._qk_nope_head_dim + self._v_head_dim))
+        k_nope, v = expanded.split((self._qk_nope_head_dim, self._v_head_dim), -1)
+        _, k_rope = self.rope(k_rope, k_rope, *rope)
+        return torch.cat((k_nope, k_rope.expand(-1, -1, self._n_heads, -1)), -1), v, k_rope
 
     @overload
     def forward(
@@ -238,18 +250,52 @@ class MultiHeadLatentAttention(nn.Module, ModuleLateInit):
         Returns:
             Attention output, optionally followed by the projected queries and keys.
         """
-        b, s, _ = hidden_states.shape
+        q, latent, k_rope, rope = self._project_latents(hidden_states, position_embeddings)
+        if (
+            isinstance(attention_mask, IndexedKeys)
+            and attention_mask.bias is None
+            and varlen is None
+            and self._window == AttentionWindow(None, 0)
+            and q.is_cuda
+            and torch.version.hip is None
+            and q.dtype == latent.dtype == k_rope.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(q.device) == (9, 0)
+            and not torch.are_deterministic_algorithms_enabled()
+            and q.size(1) >= 1 << 14
+            and attention_mask.indices.size(-1) == 2048
+            and (self._n_heads, self._qk_nope_head_dim, self._qk_rope_head_dim, self._v_head_dim, self._kv_lora_rank)
+            == (16, 128, 64, 128, 512)
+            and _plain_linear(self.kv_up_proj)
+        ):
+            # Absorb the key projection into each query and apply the value projection after the weighted sum.
+            weights = self.kv_up_proj.weight.unflatten(0, (self._n_heads, -1))
+            wk, wv = weights.split((self._qk_nope_head_dim, self._v_head_dim), 1)
+            q_nope, q_rope = q.split((self._qk_nope_head_dim, self._qk_rope_head_dim), -1)
+            latent_q = torch.cat((torch.einsum("bshd,hdr->bshr", q_nope, wk), q_rope), -1)
+            if return_query_key:
+                teacher_k, _, k_rope = self._expand_kv(latent, k_rope, rope)
+            else:
+                teacher_k = None
+                _, k_rope = self.rope(k_rope, k_rope, *rope)
+            shared = latent.unsqueeze(2)
+            ids = attention_mask.indices
+            positions = torch.arange(q.size(1), device=q.device, dtype=ids.dtype)[:, None]
+            causal = IndexedKeys(ids.masked_fill(ids > positions, -1), None, attention_mask.block_size)
+            result = causal.attend(latent_q, torch.cat((shared, k_rope), -1), shared, self._scaling)
+            values = torch.einsum("bshr,hvr->bshv", result, wv).flatten(2)
+            # An empty selection contributes zero even if a value projection weight is non-finite.
+            values = values.masked_fill((causal.indices.amax(-1) < 0).unsqueeze(-1), 0.0)
+            output = self.o_proj(values)
+            return (output, q, teacher_k) if teacher_k is not None else output
 
-        q, k, v = self._project_qkv(hidden_states, position_embeddings)
-
+        k, v, _ = self._expand_kv(latent, k_rope, rope)
         if attention_mask is None:
             out = self_attention(q, k, v, varlen, self._window, self._scaling, self.kernel)
         else:
             out = selected_self_attention(
                 q, k, v, attention_mask, varlen, self._window, self._scaling, eager=self._eager_selection
             )
-        out = out.reshape(b, s, self._n_heads * self._v_head_dim)
-        output = self.o_proj(out)
+        output = self.o_proj(out.flatten(2))
         return (output, q, k) if return_query_key else output
 
     def reset_parameters(self):

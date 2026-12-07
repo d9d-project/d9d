@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import torch
 from d9d_kernel.dsa import IndexedKeys
+from d9d_kernel.msa.attention import block_attention, supports_block_backward
 from torch.utils.checkpoint import checkpoint
 
 from .sdpa import AttentionWindow
@@ -35,16 +36,50 @@ class MiniMaxBlocks:
         varlen: VarlenMetadata | None,
         window: AttentionWindow,
     ) -> torch.Tensor:
-        """Returns causal grouped-query attention over the selected blocks."""
+        """Computes causal grouped-query attention over the selected blocks.
+
+        Returns:
+            Attended values for each query head.
+
+        Raises:
+            ValueError: If the block selection does not match the projected queries, keys and values.
+        """
+        if (
+            q.ndim != 4
+            or k.ndim != 4
+            or v.ndim != 4
+            or self.indices.ndim != 4
+            or k.shape[:2] != q.shape[:2]
+            or v.shape[:3] != k.shape[:3]
+            or self.indices.shape[:3] != k.shape[:3]
+            or k.size(-1) != q.size(-1)
+            or min(self.size, q.size(2), k.size(2), q.size(-1), v.size(-1)) < 1
+            or q.size(2) % k.size(2)
+            or self.indices.dtype not in {torch.int32, torch.int64}
+            or not (q.dtype == k.dtype == v.dtype and q.is_floating_point())
+            or any(t.device != q.device for t in (k, v, self.indices))
+        ):
+            raise ValueError("Incompatible MiniMax block indices, queries, keys or values.")
         group = q.size(2) // k.size(2)
         pos = torch.arange(q.size(1), device=q.device, dtype=torch.int32)
         first = None if varlen is None else varlen.cu_seqlens[varlen.segment_ids(q.size(1))]
+
+        block_backward = (
+            isinstance(self, _RoutedMiniMaxBlocks)
+            and varlen is None
+            and self.indices.size(-1) > 0
+            and window == AttentionWindow(None, 0)
+            and torch.is_grad_enabled()
+            and supports_block_backward(q, k, v, self.size)
+        )
 
         def apply(head: int) -> torch.Tensor:
             query = q[:, :, head * group : (head + 1) * group]
             keys = k[:, :, head : head + 1]
             values = v[:, :, head : head + 1]
             ids = self.tokens(head, 0, q.size(1))
+            if block_backward:
+                return block_attention(query, keys, values, ids, self.indices[:, :, head], scale)
             if first is not None:
                 ids.masked_fill_(ids < first[:, None], -1)
             if window != AttentionWindow(None, 0):
@@ -52,7 +87,13 @@ class MiniMaxBlocks:
             return IndexedKeys(ids, None).attend(query, keys, values, scale)
 
         outputs = [
-            checkpoint(apply, g, use_reentrant=False, preserve_rng_state=False) if torch.is_grad_enabled() else apply(g)
+            checkpoint(apply, g, use_reentrant=False, preserve_rng_state=False)
+            if torch.is_grad_enabled() and not block_backward
+            else apply(g)
             for g in range(k.size(2))
         ]
         return torch.cat(outputs, 2)
+
+
+class _RoutedMiniMaxBlocks(MiniMaxBlocks):
+    """The indexer selects unique closed blocks and the current causal block."""

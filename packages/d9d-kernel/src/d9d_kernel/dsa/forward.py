@@ -139,8 +139,11 @@ def _forward_group(
     TILE: tl.constexpr,
     HEADS: tl.constexpr,
     TMA: tl.constexpr,
+    Scores: tl.tensor | None = None,
+    query_start: int = 0,
 ):
-    query = tl.program_id(0).to(tl.int64)
+    local_row = tl.program_id(0).to(tl.int64)
+    query = local_row + query_start
     group_tile = tl.program_id(1).to(tl.int64)
     batch = tl.program_id(2).to(tl.int64)
     row = batch * S + query
@@ -162,7 +165,12 @@ def _forward_group(
         keys = tl.load(Idx + row * COUNT + slots, slots < COUNT, -1)
         valid = (keys >= 0) & (keys < S)
         k, v = _group_rows(K, V, batch, keys, valid, kv_head, dims, values, S, H // GROUP, D, DV, KS, VS, TMA)
-        logits = tl.dot(q, tl.trans(k)) * SCALE
+        raw = tl.dot(q, tl.trans(k))
+        if Scores is not None:
+            # The consumer sees one batch row at a time, before the attention scale and masking.
+            dest = Scores + (local_row * H + heads[:, None]) * COUNT + slots[None, :]
+            tl.store(dest, raw, (local_heads < GROUP)[:, None] & (slots < COUNT)[None, :])
+        logits = raw * SCALE
         if Bias is not None:
             logits += tl.load(
                 Bias + batch * BS[0] + heads[:, None] * BS[1] + query * BS[2] + keys[None, :].to(tl.int64) * BS[3],
