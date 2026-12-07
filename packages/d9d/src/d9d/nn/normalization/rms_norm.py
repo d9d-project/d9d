@@ -1,7 +1,6 @@
 import torch
+from d9d_kernel.rms_norm import rms_norm
 from torch import nn
-
-from d9d.kernel.rms_norm import rms_norm
 
 from ..late_init import ModuleLateInit
 

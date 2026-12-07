@@ -15,7 +15,6 @@ dependencies = [
     "matplotlib>=3.10.8,<4.0.0",  # for triton benchmarks
     "transformers>=5.5.0,<6.0.0",  # for comparing models
     "scikit-learn>=1.8.0,<2.0.0",  # for comparing metrics
-    "liger-kernel>=0.7.0,<0.8.0",
 ]
 
 [build-system]
