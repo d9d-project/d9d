@@ -64,15 +64,16 @@ def measure(
     Returns:
         The statistics of the run time.
     """
-    # Zeroing a buffer of twice the L2 size evicts the inputs of the previous run from the L2 cache.
+    # Reading a buffer of twice the L2 size evicts the inputs of the previous run from the L2 cache. A write, such as
+    # zero_(), would also evict them, but it leaves dirty lines that the timed run then writes back to GPU memory.
     l2_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
-    flush = torch.empty(2 * l2_bytes, dtype=torch.int8, device="cuda")
+    flush = torch.zeros(2 * l2_bytes // 4, dtype=torch.float32, device="cuda")
     sleep_cycles = _sleep_cycles(torch.cuda.current_device())
 
     def run(start: torch.cuda.Event | None = None, end: torch.cuda.Event | None = None) -> None:
         if setup is not None:
             setup()
-        flush.zero_()
+        flush.sum()
         # CUDA events also count the time that the GPU waits for the host to launch fn. The sleep hides it.
         # PyTorch has no public kernel that keeps the GPU busy for a given time.
         torch.cuda._sleep(sleep_cycles)
