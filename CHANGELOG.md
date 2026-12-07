@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.31.0 (2026-12-07)
+
+### Features
+
+- **kernel**: Move rms_norm into d9d-kernel with interactive benchmarks
+  ([#184](https://github.com/d9d-project/d9d/pull/184),
+  [`b86c66e`](https://github.com/d9d-project/d9d/commit/b86c66ea91e2b72869de34c7be3b5bb32f6606a3))
+
+- **nn**: Split SDPA backends into forward and backward with log-sum-exp, windows and sinks
+  ([#187](https://github.com/d9d-project/d9d/pull/187),
+  [`76025e3`](https://github.com/d9d-project/d9d/commit/76025e34727788fe0389b87224fa9b96d0802046))
+
+
 ## v0.30.0 (2026-12-06)
 
 ### Features

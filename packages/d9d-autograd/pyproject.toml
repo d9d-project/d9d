@@ -1,6 +1,6 @@
 [project]
 name = "d9d-autograd"
-version = "0.30.0"
+version = "0.31.0"
 description = "Extensions of the PyTorch autograd engine, such as split backward passes, from the d9d training framework"
 authors = [
     {name = "Maksim Afanasev", email = "mr.applexz@gmail.com"}
