@@ -145,7 +145,7 @@ def rms_norm_forward(
         triton.Config({"ROWS_PER_BLOCK": 16}, num_warps=16),
         triton.Config({"ROWS_PER_BLOCK": 32}, num_warps=16),
     ],
-    key=["M_BUCKET", "N"],
+    key=["M_BUCKET", "N", "COMPUTE_GRAD_X", "COMPUTE_GRAD_WEIGHT"],
     reset_to_zero=["grad_weight_ptr"],
 )
 @triton.jit
@@ -160,6 +160,8 @@ def _rms_norm_backward_kernel(
     M_BUCKET: int,
     N: int,
     ZERO_CENTERED: tl.constexpr,
+    COMPUTE_GRAD_X: tl.constexpr,
+    COMPUTE_GRAD_WEIGHT: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     ROWS_PER_BLOCK: tl.constexpr,
 ):
@@ -194,20 +196,28 @@ def _rms_norm_backward_kernel(
 
         x_hat = x * inv_rms[:, None]
 
-        acc_dweight += tl.sum(dout * x_hat, axis=0)
+        if COMPUTE_GRAD_WEIGHT:
+            acc_dweight += tl.sum(dout * x_hat, axis=0)
 
-        dy = dout * weight[None, :]
-        c1 = tl.sum(dy * x_hat, axis=1) / N
-        dx = inv_rms[:, None] * (dy - x_hat * c1[:, None])
+        if COMPUTE_GRAD_X:
+            dy = dout * weight[None, :]
+            c1 = tl.sum(dy * x_hat, axis=1) / N
+            dx = inv_rms[:, None] * (dy - x_hat * c1[:, None])
+            tl.store(grad_x_ptr + offsets, dx.to(x_ptr.dtype.element_ty), mask=mask_2d)
 
-        tl.store(grad_x_ptr + offsets, dx.to(x_ptr.dtype.element_ty), mask=mask_2d)
-
-    tl.atomic_add(grad_weight_ptr + cols, acc_dweight, mask=col_mask)
+    if COMPUTE_GRAD_WEIGHT:
+        tl.atomic_add(grad_weight_ptr + cols, acc_dweight, mask=col_mask)
 
 
 def rms_norm_backward(
-    grad_output: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, inv_rms: torch.Tensor, zero_centered: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    inv_rms: torch.Tensor,
+    zero_centered: bool,
+    compute_grad_x: bool,
+    compute_grad_weight: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Computes the backward pass of RMS (root mean square) normalization.
 
     Args:
@@ -216,10 +226,14 @@ def rms_norm_backward(
         weight: Scale used in the forward pass. Shape: ``(hidden_size,)``.
         inv_rms: Inverse RMS returned by ``rms_norm_forward``. Shape: ``(num_rows,)``.
         zero_centered: The ``zero_centered`` value used in the forward pass.
+        compute_grad_x: Whether to compute the gradient of ``x``.
+        compute_grad_weight: Whether to compute the gradient of ``weight``.
 
     Returns:
-        A tuple of the gradients with respect to ``x`` and ``weight``.
+        A tuple of the gradients with respect to ``x`` and ``weight``, or ``None`` for the ones not requested.
     """
+    if not compute_grad_x and not compute_grad_weight:
+        return None, None
     if not grad_output.is_contiguous():
         grad_output = grad_output.contiguous()
     if not x.is_contiguous():
@@ -230,10 +244,10 @@ def rms_norm_backward(
     n_size = x.shape[-1]
     m_size = x.numel() // n_size
 
-    grad_x = torch.empty_like(x)
+    grad_x = torch.empty_like(x) if compute_grad_x else None
 
     # fp32 and zero-initialized because the kernel accumulates into it with atomic adds.
-    grad_weight_fp32 = torch.zeros_like(weight, dtype=torch.float32)
+    grad_weight_fp32 = torch.zeros_like(weight, dtype=torch.float32) if compute_grad_weight else None
 
     sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
     max_workers = sm_count * 2  # Oversubscribe to SMs
@@ -255,7 +269,9 @@ def rms_norm_backward(
         M_BUCKET=m_bucket,
         N=n_size,
         ZERO_CENTERED=zero_centered,
+        COMPUTE_GRAD_X=compute_grad_x,
+        COMPUTE_GRAD_WEIGHT=compute_grad_weight,
         BLOCK_SIZE_N=block_size_n,
     )
 
-    return grad_x, grad_weight_fp32.to(weight.dtype)
+    return grad_x, None if grad_weight_fp32 is None else grad_weight_fp32.to(weight.dtype)
