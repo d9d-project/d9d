@@ -158,7 +158,7 @@ def merge_attention(
 
 @triton.autotune(
     configs=_CONFIGS,
-    key=["BLOCK_D", "HAS_GRAD_LSE"],
+    key=["BLOCK_D", "HAS_GRAD_LSE", "SUM_QUERIES"],
     prune_configs_by={"early_config_prune": _prune_spilling_configs},
 )
 @triton.jit
@@ -175,30 +175,45 @@ def _sink_gradient_kernel(
     sink_stride_h: int,
     sink_stride_q: int,
     HAS_GRAD_LSE: tl.constexpr,
+    SUM_QUERIES: tl.constexpr,
+    QUERIES_PER_PROGRAM: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
-    row_mask = rows < total_q * num_heads
-    query = rows // num_heads
-    head = rows % num_heads
-    lse_offsets = head * total_q + query
-
+    # Each program takes QUERIES_PER_PROGRAM queries of one head, BLOCK_ROWS at a time.
+    program = tl.program_id(0)
+    head = tl.program_id(1)
     cols = tl.arange(0, BLOCK_D)
-    offsets = rows[:, None] * head_dim + cols[None, :]
-    mask = row_mask[:, None] & (cols < head_dim)[None, :]
-    out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    grad = -tl.sum(out * grad_out, axis=1)
-    if HAS_GRAD_LSE:
-        grad += tl.load(grad_lse_ptr + lse_offsets, mask=row_mask, other=0.0)
+    col_mask = cols < head_dim
+    total = tl.zeros([BLOCK_ROWS], dtype=tl.float32)
+    for start in range(0, QUERIES_PER_PROGRAM, BLOCK_ROWS):
+        query = program.to(tl.int64) * QUERIES_PER_PROGRAM + start + tl.arange(0, BLOCK_ROWS)
+        query_mask = query < total_q
+        lse_offsets = head * total_q + query
 
-    # The sink gets the probability p = exp(sink - lse). It raises lse by p and scales the output by (1 - p).
-    lse = tl.load(lse_ptr + lse_offsets, mask=row_mask, other=float("-inf"))
-    sink = tl.load(sink_ptr + head * sink_stride_h + query * sink_stride_q, mask=row_mask, other=0.0)
-    empty = lse == float("-inf")
-    sink_prob = tl.where(empty, 0.0, tl.exp(sink.to(tl.float32) - tl.where(empty, 0.0, lse)))
-    tl.store(grad_sink_ptr + lse_offsets, sink_prob * grad, mask=row_mask)
+        offsets = (query * num_heads + head)[:, None] * head_dim + cols[None, :]
+        mask = query_mask[:, None] & col_mask[None, :]
+        out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        grad = -tl.sum(out * grad_out, axis=1)
+        if HAS_GRAD_LSE:
+            grad += tl.load(grad_lse_ptr + lse_offsets, mask=query_mask, other=0.0)
+
+        # The sink gets the probability p = exp(sink - lse). It raises lse by p and scales the output by (1 - p).
+        lse = tl.load(lse_ptr + lse_offsets, mask=query_mask, other=float("-inf"))
+        sink = tl.load(sink_ptr + head * sink_stride_h + query * sink_stride_q, mask=query_mask, other=0.0)
+        empty = lse == float("-inf")
+        sink_prob = tl.where(empty, 0.0, tl.exp(sink.to(tl.float32) - tl.where(empty, 0.0, lse)))
+        if SUM_QUERIES:
+            total += sink_prob * grad
+        else:
+            tl.store(grad_sink_ptr + lse_offsets, sink_prob * grad, mask=query_mask)
+    if SUM_QUERIES:
+        tl.store(grad_sink_ptr + head * tl.num_programs(0) + program, tl.sum(total))
+
+
+# The queries of one program. A multiple of every BLOCK_ROWS in the configs.
+_QUERIES_PER_PROGRAM = 128
 
 
 def attention_sink_gradient(
@@ -224,12 +239,13 @@ def attention_sink_gradient(
     sink_expanded = sink.expand(num_heads, total_q)
     if out.numel() == 0:
         return torch.zeros_like(sink)
-    grad_sink = torch.empty(num_heads, total_q, dtype=torch.float32, device=out.device)
+    # A sink shared by all queries of a head gets the sum over its queries, so each program writes only its sum.
+    # Otherwise each query of each head gets its gradient.
+    sum_queries = sink_expanded.stride(1) == 0
+    num_programs = triton.cdiv(total_q, _QUERIES_PER_PROGRAM)
+    grad_sink = torch.empty(num_heads, num_programs if sum_queries else total_q, dtype=torch.float32, device=out.device)
 
-    def _grid(meta: dict[str, int]) -> tuple[int, ...]:
-        return (triton.cdiv(total_q * num_heads, meta["BLOCK_ROWS"]),)
-
-    _sink_gradient_kernel[_grid](
+    _sink_gradient_kernel[num_programs, num_heads](
         out.contiguous(),
         lse.contiguous(),
         grad_out.contiguous(),
@@ -242,6 +258,8 @@ def attention_sink_gradient(
         sink_expanded.stride(0),
         sink_expanded.stride(1),
         HAS_GRAD_LSE=grad_lse is not None,
+        SUM_QUERIES=sum_queries,
+        QUERIES_PER_PROGRAM=_QUERIES_PER_PROGRAM,
         BLOCK_D=triton.next_power_of_2(head_dim),
     )
     return grad_sink.sum_to_size(sink.shape).to(sink.dtype)
