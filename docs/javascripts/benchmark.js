@@ -24,7 +24,8 @@ function chartMetric(results, spec) {
         axis: "value",
       };
     case "memory":
-      return { value: (point) => point.extra_mib, name: "extra memory", unit: "MiB", better: "lower", axis: "value" };
+      // The memory of the implementations spans orders of magnitude, so it gets a log axis like the errors.
+      return { value: (point) => point.extra_mib, name: "extra memory", unit: "MiB", better: "lower", axis: "log" };
     case "error":
       if (spec.error === undefined) {
         throw new Error('"metric": "error" needs "error": "<name>"');
@@ -110,7 +111,8 @@ function chartOption(results, spec, colors) {
       textStyle: { fontSize: 13, fontWeight: 500, color: colors.text },
       subtextStyle: { fontSize: 11, color: colors.textLight },
     },
-    legend: { top: 44, left: 0, textStyle: { color: colors.text }, inactiveColor: colors.grid },
+    // A scrolling legend keeps one row, so that many implementations do not cover the name of the axis.
+    legend: { type: "scroll", top: 44, left: 0, right: 0, textStyle: { color: colors.text }, inactiveColor: colors.grid },
     grid: { top: 96, left: 8, right: 16, bottom: 32, containLabel: true },
     tooltip: {
       trigger: "axis",
@@ -121,7 +123,7 @@ function chartOption(results, spec, colors) {
         if (value === undefined) {
           return "-";
         }
-        return metric.axis === "log" ? value.toExponential(1) : `${value.toFixed(1)} ${unit}`;
+        return unit === "" ? value.toExponential(1) : `${value.toFixed(1)} ${unit}`;
       },
     },
     toolbox: {
