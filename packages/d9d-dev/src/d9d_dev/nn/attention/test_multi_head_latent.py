@@ -7,7 +7,9 @@ from d9d.model_state.mapper.leaf import ModelStateMapperRename
 from d9d.nn.attention import MultiHeadLatentAttention
 from d9d.nn.attention.sdpa import AttentionWindow
 from d9d.nn.positional import RotaryEmbeddingStyle
+from d9d.nn.positional.rope import prepare_rotary_cos_sin_emb
 from torch import nn
+from torch.testing import assert_close
 from transformers import DeepseekV2Config
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Attention
 
@@ -164,3 +166,33 @@ def test_consistent_to_hf(dtype: torch.dtype):
     torch.testing.assert_close(out_d9d, out_hf, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(inputs_d9d.pre.grad, inputs_hf.pre.grad, atol=1e-6, rtol=0.01)
     assert_mapped_gradients_close(from_module=module_hf, to_module=module_d9d, map_with=mapper)
+
+
+@pytest.mark.local
+def test_projection_hooks_see_the_rotary_inputs_in_order():
+    layer = MultiHeadLatentAttention(
+        64, 8, 8, 8, 8, 16, None, 1e-6, AttentionWindow(None, 0), RotaryEmbeddingStyle.HALF
+    )
+    x = torch.randn(2, 16, 64)
+    cos, sin = prepare_rotary_cos_sin_emb(10000, 8, 16, torch.device("cpu"), torch.float32, RotaryEmbeddingStyle.HALF)
+    rope = (cos.expand(2, -1, -1), sin.expand(2, -1, -1))
+    calls = []
+
+    def observe_rope(_module, args, outputs):
+        query, key, *_ = args
+        assert query is key
+        calls.append(query.size(2))
+        return outputs[0] + key, outputs[1]
+
+    with (
+        layer.rope.register_forward_hook(observe_rope),
+        layer.kv_down_proj.register_forward_hook(lambda *_: calls.append("down")),
+        layer.kv_down_norm.register_forward_hook(lambda *_: calls.append("norm")),
+        layer.kv_up_proj.register_forward_hook(lambda *_: calls.append("up")),
+    ):
+        q, _, _ = layer.project_query_key_value(x, rope)
+    normal, _, _ = layer.project_query_key_value(x, rope)
+    # The rotary hook runs on the queries of all heads first, then on the single shared rotary key.
+    assert calls == [8, "down", "norm", "up", 1]
+    raw = layer.q_proj(x).unflatten(-1, (8, 16))
+    assert_close(q[..., 8:], normal[..., 8:] + raw[..., 8:])

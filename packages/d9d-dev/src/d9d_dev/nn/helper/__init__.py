@@ -7,7 +7,14 @@ from .distributed import (
 )
 from .seed import torch_seed
 from .state import assert_mapped_gradients_close, clone_module_weights
-from .tolerances import GradTolerance, Tolerance, forward_tolerance_for, grad_tolerance_for, sdpa_tolerance_for
+from .tolerances import (
+    GradTolerance,
+    Tolerance,
+    forward_tolerance_for,
+    grad_tolerance_for,
+    kl_tolerance_for,
+    sdpa_tolerance_for,
+)
 from .varlen import build_varlen
 
 __all__ = [
@@ -21,6 +28,7 @@ __all__ = [
     "copy_params_local_to_dist",
     "forward_tolerance_for",
     "grad_tolerance_for",
+    "kl_tolerance_for",
     "microbatch_slice",
     "sdpa_tolerance_for",
     "sync_grads_manually",

@@ -1,11 +1,15 @@
+from typing import Literal, overload
+
 import torch
+from d9d_kernel.dsa import IndexedKeys
 from torch import nn
 
 from ..late_init import ModuleLateInit
 from ..normalization import RMSNorm
 from ..positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from .sdpa import AttentionWindow, self_attention
-from .sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
+from .sdpa.backend import AnySdpaBackendConfig, EagerSdpaBackendConfig, SdpaBackend, build_sdpa_backend
+from .selected import selected_self_attention
 from .types import VarlenMetadata
 
 
@@ -53,9 +57,17 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
                 RMSNorm layers (DeepSeek V3 style).
             sdpa_backend: Configuration for the scaled dot-product attention backend. If ``None``,
                 the backend is auto-detected by ``build_sdpa_backend``.
+
+        Raises:
+            ValueError: If the head counts are not positive or the query heads cannot be grouped evenly.
         """
         super().__init__()
 
+        if num_key_value_heads <= 0 or num_attention_heads <= 0 or num_attention_heads % num_key_value_heads:
+            raise ValueError(
+                f"num_attention_heads ({num_attention_heads}) must be a positive multiple of "
+                f"num_key_value_heads ({num_key_value_heads})."
+            )
         self._head_dim = head_dim
         self._num_key_value_groups = num_attention_heads // num_key_value_heads
         self._scaling = head_dim**-0.5
@@ -88,6 +100,7 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         self.rope = RotaryEmbeddingApplicator(style=rope_style)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
         self._window = window
+        self._eager_selection = isinstance(sdpa_backend, EagerSdpaBackendConfig)
 
     def _apply_rope(
         self,
@@ -103,26 +116,41 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
             return torch.cat([q_rope, q_nope], dim=-1), torch.cat([k_rope, k_nope], dim=-1)
         return self.rope(query_states, key_states, cos, sin)
 
-    def forward(
+    @property
+    def scaling(self) -> float:
+        """The softmax scaling factor for attention and distillation."""
+        return self._scaling
+
+    def project_query_key_value(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        varlen: VarlenMetadata | None,
-    ) -> torch.Tensor:
-        """Computes the attention operation.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Projects the inputs into the query, key and value states consumed by the attention kernel.
+
+        The optional QK-Norm and RoPE are already applied to the returned states.
 
         Args:
             hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
-            position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
-                ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
-            varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
-                attention is block-diagonal over the segments.
+            position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE application.
 
         Returns:
-            The attention output tensor. Shape: ``(batch, seq_len, hidden_size)``.
+            A tuple of query, key and value states. Shapes: ``(batch, seq_len, num_heads, head_dim)``
+            for the queries and ``(batch, seq_len, num_kv_heads, head_dim)`` for the keys and values.
+
+        Raises:
+            ValueError: If ``shared_kv`` is missing in a shared layer, does not match the layer, or is passed to a
+                layer that is not shared.
         """
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self._head_dim)
+        # Expose projections as an independent FSDP forward method for dense indexer warm-up.
+        return self._project_qkv(hidden_states, position_embeddings)
+
+    def _project_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_shape = (*hidden_states.shape[:-1], -1, self._head_dim)
 
         query_states = self.q_proj(hidden_states).view(hidden_shape)
         if self.q_norm is not None:
@@ -135,17 +163,84 @@ class GroupedQueryAttention(nn.Module, ModuleLateInit):
         value_states = self.v_proj(hidden_states).view(hidden_shape)
 
         cos, sin = position_embeddings
-        query_states, key_states = self._apply_rope(query_states, key_states, cos, sin)
+        query_states, key_states = self._apply_rope(
+            query_states, key_states, cos.to(query_states.dtype), sin.to(query_states.dtype)
+        )
 
-        outputs = self_attention(
-            query_states, key_states, value_states, varlen, self._window, self._scaling, self.kernel
-        ).reshape(*input_shape, -1)
+        return query_states, key_states, value_states
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: Literal[True],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
+        *,
+        attention_mask: torch.Tensor | IndexedKeys | None = None,
+        return_query_key: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Computes the attention operation.
+
+        Args:
+            hidden_states: Input tensor. Shape: ``(batch, seq_len, hidden_size)``.
+            position_embeddings: Tuple of ``(cos, sin)`` tensors for RoPE. Shape of each:
+                ``(batch, seq_len, rope_dim)`` with partial RoPE, ``(batch, seq_len, head_dim)`` otherwise.
+            varlen: The segment boundaries of a concatenated row, or ``None`` if every row is one segment. With it,
+                attention is block-diagonal over the segments.
+            attention_mask: A dense mask or additive bias, or the selected keys of an ``IndexedKeys``.
+            return_query_key: Also return the rotated queries and keys for attention distillation.
+
+        Returns:
+            The attention output, optionally followed by the rotated queries and keys.
+            Output shape: ``(batch, seq_len, hidden_size)``.
+        """
+        input_shape = hidden_states.shape[:-1]
+
+        query_states, key_states, value_states = self._project_qkv(hidden_states, position_embeddings)
+
+        if attention_mask is None:
+            outputs = self_attention(
+                query_states, key_states, value_states, varlen, self._window, self._scaling, self.kernel
+            )
+        else:
+            outputs = selected_self_attention(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                varlen,
+                self._window,
+                self._scaling,
+                eager=self._eager_selection,
+            )
+        outputs = outputs.reshape(*input_shape, -1)
 
         if self.gate_proj is not None:
             outputs = outputs * torch.sigmoid(self.gate_proj(hidden_states))
 
         outputs = self.o_proj(outputs)
-        return outputs
+        return (outputs, query_states, key_states) if return_query_key else outputs
 
     def reset_parameters(self) -> None:
         """Resets module parameters."""

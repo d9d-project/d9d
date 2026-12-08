@@ -27,6 +27,7 @@ d9d = { workspace = true }
 d9d-autograd = { workspace = true }
 d9d-autograd-dev = { workspace = true }
 d9d-kernel = { workspace = true }
+d9d-kernel-dev = { workspace = true }
 d9d-pytree = { workspace = true }
 # DeepEP is not published on PyPI: build it from a pinned commit against the exact torch/NVSHMEM from the lock
 deep-ep = { git = "https://github.com/deepseek-ai/DeepEP", rev = "9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee" }
