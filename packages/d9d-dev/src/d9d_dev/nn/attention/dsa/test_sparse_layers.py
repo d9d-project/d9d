@@ -7,7 +7,6 @@ from d9d.nn.attention import GroupedQuerySparseAttention, MultiHeadLatentSparseA
 from d9d.nn.attention.sdpa.backend import EagerSdpaBackendConfig
 from d9d.nn.positional import RotaryEmbeddingStyle
 from d9d.nn.positional.rope import prepare_rotary_cos_sin_emb
-from d9d_kernel.dsa import IndexedKeys
 from d9d_kernel_dev.compare import ROW_RTOL, assert_rows_close
 from torch.testing import assert_close
 
@@ -33,6 +32,7 @@ class _Setup:
     index_dim: int = 32
     # MLA: nope, value and latent widths, and the rank of the Q low-rank path.
     latent: tuple[int, int, int, int | None] = (32, 24, 48, None)
+    reuse_indices: bool = False
     absorb: bool = False
 
     def build(
@@ -64,6 +64,7 @@ class _Setup:
             qk_down_norm_eps=1e-6,
             rope_style=RotaryEmbeddingStyle.HALF,
             sdpa_backend=backend,
+            reuse_indices=self.reuse_indices,
             absorb_kv_projection=self.absorb,
             **index,
         )
@@ -127,31 +128,6 @@ def _inputs(setup: _Setup, mask: str, device: str, dtype: torch.dtype):
     return x, rope, varlen, segments, keep, bias
 
 
-def _call_with_mask(layer: torch.nn.Module, *args, **kwargs):
-    """Calls the layer and returns its result and the attention mask that it passed to its attention module."""
-    masks = []
-    handle = layer.attention.register_forward_pre_hook(
-        lambda _module, _args, attention_kwargs: masks.append(attention_kwargs.get("attention_mask")), with_kwargs=True
-    )
-    try:
-        result = layer(*args, **kwargs)
-    finally:
-        handle.remove()
-    return result, masks[-1]
-
-
-def _selected_keys(mask: IndexedKeys | torch.Tensor, seq: int) -> torch.Tensor:
-    """Returns the keys that a selection mask lets each query attend to, (batch, seq, seq)."""
-    match mask:
-        case IndexedKeys():
-            return ref.selection_mask(mask.indices, seq)
-        case torch.Tensor():
-            # The dense additive mask of the eager backend, with the bias added.
-            return mask.isfinite().any(1)
-        case _:
-            raise TypeError(f"Unexpected attention mask ({type(mask).__name__}).")
-
-
 def _indexer_tolerance(precision: torch.dtype) -> GradTolerance:
     """Returns the tolerance of the indexer gradients of the KL."""
     if precision == torch.float32:
@@ -188,7 +164,7 @@ def test_sparse_attention_and_indexer_loss(setup: _Setup, device, dtype, autocas
 
     precision = torch.bfloat16 if autocast else dtype
     with torch.autocast(device, torch.bfloat16, enabled=autocast):
-        (out, kl), mask = _call_with_mask(layer, x, rope, varlen, attention_mask=keep, return_indexer_loss=True)
+        (out, kl), routing = layer(x, rope, varlen, attention_mask=keep, return_indexer_loss=True, return_routing=True)
         plain = layer(x, rope, varlen, attention_mask=keep)
     # Requesting the indexer loss may only change the rounding of the output.
     assert_rows_close(out, plain, ROW_RTOL[precision], row_dims=1)
@@ -198,12 +174,12 @@ def test_sparse_attention_and_indexer_loss(setup: _Setup, device, dtype, autocas
     allowed = ref.allowed_keys(setup.seq, torch_device, segments, bias)
     history = setup.seq if varlen is None else varlen.max_seqlen
     if setup.top_k < history:
-        # The layer selects the top-k keys among the allowed ones, by the indexer scores of Eq. 1. A query with
-        # fewer allowed keys may fill its slots with keys that the bias masks.
-        selected = _selected_keys(mask, setup.seq)
-        visible = ref.allowed_keys(setup.seq, torch_device, segments, None)
-        assert not (selected & ~visible).any(), "Selected a key in the future or in another document."
-        keys = selected & allowed
+        # The layer selects the top-k keys among the allowed ones, by the indexer scores of Eq. 1.
+        indices = routing.indices
+        assert indices is not None
+        assert indices.shape == (x.size(0), setup.seq, min(setup.top_k, setup.seq))
+        keys = ref.selection_mask(indices, setup.seq)
+        assert not (keys & ~allowed).any(), "Selected a key that is masked, in the future or in another document."
         assert torch.equal(keys.sum(-1), allowed.expand_as(keys).sum(-1).clamp_max(setup.top_k)), "Too few keys"
         with torch.no_grad():
             scores = ref.index_scores(reference, x_ref, rope_ref, setup.index_heads, setup.index_dim)
@@ -285,15 +261,14 @@ def test_absorbed_latent_attention_long_rows():
     x, rope, *_ = _inputs(setup, "none", "cuda", torch.bfloat16)
     x.requires_grad_()
 
-    (out, kl), mask = _call_with_mask(layer, x, rope, return_indexer_loss=True)
-    assert isinstance(mask, IndexedKeys)
+    (out, kl), routing = layer(x, rope, return_indexer_loss=True, return_routing=True)
 
     x_ref = x.detach().float().requires_grad_()
     rope_ref = tuple(t.float() for t in rope)
     # A sample of rows, with the first queries that see fewer than 2048 keys.
     edges = [0, 1, 2, 2046, 2047, 2048, 8191, 16383, setup.seq - 1]
     rows = torch.cat((torch.tensor(edges), torch.randperm(setup.seq)[:23])).unique().to(device)
-    keys = ref.selection_mask(mask.indices[:, rows], setup.seq)
+    keys = ref.selection_mask(routing.indices[:, rows], setup.seq)
     allowed = ref.allowed_keys(setup.seq, device, None, None, rows)
     assert not (keys & ~allowed).any(), "Selected a key in the future."
     assert torch.equal(keys.sum(-1), allowed.sum(-1).clamp_max(setup.top_k)), "Too few keys"
@@ -316,7 +291,7 @@ def test_absorbed_latent_attention_long_rows():
     expected_kl = torch.zeros((), device=device)
     with torch.no_grad():
         for chunk in torch.arange(setup.seq, device=device).split(2048):
-            chunk_keys = ref.selection_mask(mask.indices[:, chunk], setup.seq)
+            chunk_keys = ref.selection_mask(routing.indices[:, chunk], setup.seq)
             logits, _ = ref.attention_logits(reference, x_ref, rope_ref, None, chunk)
             chunk_scores = ref.index_scores(reference, x_ref, rope_ref, setup.index_heads, 64, chunk)
             expected_kl += ref.indexer_kl(chunk_scores, logits, chunk_keys, None) * len(chunk) / setup.seq
@@ -331,6 +306,63 @@ def test_absorbed_latent_attention_long_rows():
         plain = expanded(x, rope)
     assert seen == [(1, setup.seq, 16 * 256)]
     assert_rows_close(plain[:, rows].float(), expected.detach(), ROW_RTOL[torch.bfloat16], row_dims=1)
+
+
+_SHARED_CASES = [
+    pytest.param(top_k, *mode, mask, id=f"top{top_k}-{mode_name}-{mask}")
+    for top_k in (5, 64)
+    for mode_name, mode in _MODES.items()
+    for mask in ("none", "packed")
+]
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(("top_k", "device", "dtype", "autocast", "mask"), _SHARED_CASES)
+def test_shared_indices(top_k, device, dtype, autocast, mask):
+    # A consumer attends to the producer's keys. Its attention distribution trains the producer's indexer.
+    torch_device = torch.device(device)
+    backend = EagerSdpaBackendConfig() if device == "cpu" else None
+    producer_setup = _Setup("mla", top_k, 37)
+    producer = producer_setup.build(backend).to(torch_device, dtype)
+    consumer = _Setup("mla", top_k, 37, reuse_indices=True).build(backend).to(torch_device, dtype)
+    producer.reset_parameters()
+    consumer.reset_parameters()
+    producer_ref, consumer_ref = copy.deepcopy(producer).float(), copy.deepcopy(consumer).float()
+    x, rope, varlen, segments, _, _ = _inputs(producer_setup, mask, device, dtype)
+    y = torch.randn_like(x, requires_grad=True)
+
+    precision = torch.bfloat16 if autocast else dtype
+    with torch.autocast(device, torch.bfloat16, enabled=autocast):
+        _, routing = producer(x, rope, varlen, return_indexer_loss=True, return_routing=True)
+        out, kl = consumer(y, rope, varlen, routing=routing, return_indexer_loss=True)
+
+    rope_ref = tuple(t.float() for t in rope)
+    allowed = ref.allowed_keys(37, torch_device, segments, None)
+    keys = allowed.expand(x.size(0), -1, -1) if routing.indices is None else ref.selection_mask(routing.indices, 37)
+    y_ref = y.detach().float().requires_grad_()
+    expected = ref.sparse_attention(consumer_ref, y_ref, rope_ref, keys, None)
+    logits, _ = ref.attention_logits(consumer_ref, y_ref, rope_ref, None)
+    scores = ref.index_scores(producer_ref, x.float(), rope_ref, producer_setup.index_heads, 32)
+    expected_kl = ref.indexer_kl(scores, logits, keys, None)
+    assert_rows_close(out.float(), expected, ROW_RTOL[precision], row_dims=1)
+    kl_tolerance = kl_tolerance_for(precision)
+    assert_close(kl, expected_kl, atol=kl_tolerance.atol, rtol=kl_tolerance.rtol)
+    actual = torch.autograd.grad(kl, list(producer.indexer.parameters()))
+    wanted = torch.autograd.grad(expected_kl, list(producer_ref.indexer.parameters()))
+    for name, got, want in zip((n for n, _ in producer.indexer.named_parameters()), actual, wanted, strict=True):
+        assert_angle_and_norm_close(got, want, _indexer_tolerance(precision), name=name)
+
+
+@pytest.mark.local
+def test_shared_indices_require_the_producer_mode():
+    producer = _Setup("mla", 3, 37).build(EagerSdpaBackendConfig())
+    consumer = _Setup("mla", 3, 37, reuse_indices=True).build(EagerSdpaBackendConfig())
+    x, rope, varlen, _, _, _ = _inputs(_Setup("mla", 3, 37), "packed", "cpu", torch.float32)
+    with pytest.raises(ValueError, match="requires routing"):
+        consumer(x, rope, varlen)
+    _, routing = producer(x, rope, varlen, indexer_warmup=True, return_routing=True)
+    with pytest.raises(ValueError, match="same warm-up mode"):
+        consumer(x, rope, varlen, routing=routing)
 
 
 @pytest.mark.local

@@ -25,6 +25,7 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
         rope_style: RotaryEmbeddingStyle,
         sdpa_backend: AnySdpaBackendConfig | None = None,
         *,
+        reuse_indices: bool = False,
         absorb_kv_projection: bool = False,
     ) -> None:
         """Constructs the ``MultiHeadLatentSparseAttention`` object.
@@ -42,6 +43,7 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
             index_head_dim: Per-head dimension of the lightning indexer (``d_I``).
             index_top_k: Number of tokens each query attends to after selection (``k``).
             rope_style: Rotary embedding layout style alignment.
+            reuse_indices: Receive the producer layer's selection and omit this layer's indexer.
             absorb_kv_projection: Attend to the shared KV latent with the key projection folded into each query
                 (see ``MultiHeadLatentAttention``). It pays off on H100 for 16 heads, a KV rank of 512, a RoPE
                 width of 64, 2048 selected keys and rows of 16384 tokens or more.
@@ -79,12 +81,15 @@ class MultiHeadLatentSparseAttention(DeepSeekSparseAttention):
         )
         # The indexer reuses the (cos, sin) embeddings of the main attention, so its RoPE
         # sub-vector spans the decoupled RoPE dimension of MLA, as in DeepSeek-V3.2.
-        self.indexer = LightningIndexer(
-            hidden_size=hidden_size,
-            num_heads=index_n_heads,
-            head_dim=index_head_dim,
-            top_k=index_top_k,
-            rope_style=rope_style,
-            rope_dim=qk_rope_head_dim,
-            query_width=q_lora_rank,
-        )
+        if reuse_indices:
+            self.indexer = None
+        else:
+            self.indexer = LightningIndexer(
+                hidden_size=hidden_size,
+                num_heads=index_n_heads,
+                head_dim=index_head_dim,
+                top_k=index_top_k,
+                rope_style=rope_style,
+                rope_dim=qk_rope_head_dim,
+                query_width=q_lora_rank,
+            )

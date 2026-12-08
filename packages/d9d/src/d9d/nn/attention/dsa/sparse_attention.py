@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import replace
+from typing import Literal, NamedTuple, overload
 
 import torch
 from d9d_kernel.dsa import IndexedKeys
@@ -17,12 +18,54 @@ from .lightning_indexer import LightningIndexer
 from .loss import projected_indexer_kl_loss
 from .selection import expand_attention_bias, select_keys
 
+_AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+class IndexSelection(NamedTuple):
+    """The indices and optional differentiable indexer projections from the producer of a shared route.
+
+    Attributes:
+        indices: Key indices that each query attends to, padded with ``-1``. If ``None``, each query attends to all
+            causal keys of its document. Shape: ``(batch, seq_len, num_selected)``.
+        projections: Indexer queries, keys and head weights for the indexer loss. ``None`` if the producer did not
+            retain them.
+        warmup: Whether the producer ran in the dense indexer warm-up mode.
+        pools: Pools of a KPool indexer. ``None`` for a lightning indexer.
+    """
+
+    indices: torch.Tensor | None
+    projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    warmup: bool
+
+    def loss(
+        self, q: torch.Tensor, k: torch.Tensor, scale: float, bias: torch.Tensor | None, segments: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Distills this layer's detached teacher into the producer's indexer.
+
+        Returns:
+            The scalar KL averaged across queries.
+
+        Raises:
+            ValueError: If the producer did not retain indexer projections.
+        """
+        if self.projections is None:
+            raise ValueError("Request indexer loss from the producer when sharing its projections for training.")
+        return projected_indexer_kl_loss(
+            self.projections,
+            q.detach(),
+            k.detach(),
+            scale,
+            bias.detach() if bias is not None else None,
+            self.indices,
+            segments,
+        )
+
 
 class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
     """The routing and indexer training that DeepSeek sparse GQA and MLA share."""
 
     attention: GroupedQueryAttention | MultiHeadLatentAttention
-    indexer: LightningIndexer
+    indexer: LightningIndexer | None
     _num_heads: int
     _use_kernel: bool
 
@@ -50,6 +93,42 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             case _:
                 return x
 
+    def _select(
+        self,
+        indexer: LightningIndexer,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None,
+        bias: torch.Tensor | None,
+        segments: torch.Tensor | None,
+        return_indexer_loss: bool,
+        indexer_warmup: bool,
+    ) -> IndexSelection:
+        seq = hidden_states.size(1)
+        x = hidden_states.detach()
+        query_inputs = self._query_inputs(x)
+        history = seq if varlen is None else varlen.max_seqlen
+        rank_keys = indexer.top_k < history
+        token_projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if rank_keys or return_indexer_loss:
+            cos, sin = position_embeddings
+            with nullcontext() if return_indexer_loss else detached_projections(hidden_states.device):
+                token_projections = indexer(x, query_inputs, (cos.detach(), sin.detach()))
+
+        indices = None
+        if rank_keys and token_projections is not None and not indexer_warmup:
+            index_q, index_k, index_weights = token_projections
+            indices = select_keys(index_q, index_k, index_weights, indexer.top_k, bias, segments=segments)
+        elif not indexer_warmup and segments is not None and varlen is not None:
+            # Every key fits. Enumerate only the query's segment, without scoring the pack.
+            positions = torch.arange(seq, device=hidden_states.device, dtype=torch.int32)
+            offsets = torch.arange(history, device=positions.device, dtype=positions.dtype)
+            keys = positions[:, None] - offsets
+            indices = keys.masked_fill_(keys < varlen.cu_seqlens[segments, None], -1).unsqueeze(0)
+
+        return IndexSelection(indices, token_projections if return_indexer_loss else None, indexer_warmup)
+
+    @overload
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -59,7 +138,36 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
         attention_mask: torch.Tensor | None = None,
         return_indexer_loss: bool = False,
         indexer_warmup: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        routing: IndexSelection | None = None,
+        return_routing: Literal[False] = False,
+    ) -> _AttentionResult: ...
+
+    @overload
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        return_indexer_loss: bool = False,
+        indexer_warmup: bool = False,
+        routing: IndexSelection | None = None,
+        return_routing: Literal[True],
+    ) -> tuple[_AttentionResult, IndexSelection]: ...
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        varlen: VarlenMetadata | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        return_indexer_loss: bool = False,
+        indexer_warmup: bool = False,
+        routing: IndexSelection | None = None,
+        return_routing: bool = False,
+    ) -> _AttentionResult | tuple[_AttentionResult, IndexSelection]:
         """Computes attention over the top-k causal keys.
 
         Args:
@@ -68,45 +176,60 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
                 ``(batch, num_heads, seq_len, seq_len)``.
             position_embeddings: Rotary cosine and sine embeddings.
             varlen: Segment boundaries of a packed row.
+            routing: Producer selection for the same batch, causal mask and packed boundaries.
+            return_routing: Pair the usual result with the selection for subsequent layers.
             indexer_warmup: Return the full-history indexer objective for dense warm-up.
             return_indexer_loss: Also compute the auxiliary KL on the keys selected for this attention call.
 
         Returns:
-            Attention output, or a pair containing the attention output and scalar indexer loss.
+            The attention output and any requested KL, paired with the selection if requested.
+
+        Raises:
+            ValueError: If the producer and consumer routing modes differ.
         """
         batch, seq, _ = hidden_states.shape
         segments = None if varlen is None or varlen.max_seqlen == seq else varlen.segment_ids(seq)
-        x = hidden_states.detach()
-        index_rope = (position_embeddings[0].detach(), position_embeddings[1].detach())
-        query_inputs = self._query_inputs(x)
+        if indexer_warmup and attention_mask is not None:
+            attention_mask = attention_mask.detach()
+        bias = expand_attention_bias(attention_mask, batch, self._num_heads, seq)
+        if routing is None:
+            if self.indexer is None:
+                raise ValueError(
+                    "A shared layer requires routing from a producer. Pass the routing of the producer layer."
+                )
+            routing = self._select(
+                self.indexer,
+                hidden_states,
+                position_embeddings,
+                varlen,
+                bias,
+                segments,
+                return_indexer_loss or indexer_warmup,
+                indexer_warmup,
+            )
+        elif self.indexer is not None:
+            raise ValueError("Only a shared layer accepts an external selection.")
+        if routing.warmup != indexer_warmup:
+            raise ValueError("Producer and consumer must use the same warm-up mode.")
         if indexer_warmup:
             with detached_projections(hidden_states.device):
                 q, k = self.attention.project_query_key_value(hidden_states, position_embeddings)[:2]
-            warmup_bias = expand_attention_bias(
-                None if attention_mask is None else attention_mask.detach(), batch, self._num_heads, seq
-            )
-            return projected_indexer_kl_loss(
-                self.indexer(x, query_inputs, index_rope), q, k, self.attention.scaling, warmup_bias, None, segments
-            )
-        bias = expand_attention_bias(attention_mask, batch, self._num_heads, seq)
-        history = seq if varlen is None else varlen.max_seqlen
-        rank_keys = self.indexer.top_k < history
-        projections: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if rank_keys or return_indexer_loss:
-            with nullcontext() if return_indexer_loss else detached_projections(hidden_states.device):
-                projections = self.indexer(x, query_inputs, index_rope)
+            result = routing.loss(q, k, self.attention.scaling, bias, segments)
+        else:
+            result = self._attend(hidden_states, position_embeddings, routing, bias, segments, return_indexer_loss)
+        return (result, routing) if return_routing else result
 
-        indices = None
-        if rank_keys and projections is not None:
-            index_q, index_k, index_weights = projections
-            indices = select_keys(index_q, index_k, index_weights, self.indexer.top_k, bias, segments=segments)
-        elif segments is not None and varlen is not None:
-            # Every key fits. Enumerate only the query's segment, without scoring the pack.
-            positions = torch.arange(seq, device=hidden_states.device, dtype=torch.int32)
-            offsets = torch.arange(history, device=positions.device, dtype=positions.dtype)
-            keys = positions[:, None] - offsets
-            indices = keys.masked_fill_(keys < varlen.cu_seqlens[segments, None], -1).unsqueeze(0)
-
+    def _attend(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        routing: IndexSelection,
+        bias: torch.Tensor | None,
+        segments: torch.Tensor | None,
+        return_indexer_loss: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        indices, projections = routing.indices, routing.projections
+        seq = hidden_states.size(1)
         mask: IndexedKeys | torch.Tensor | None = None
         if indices is not None:
             device_type = hidden_states.device.type
@@ -125,10 +248,11 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
             and not torch.is_autocast_enabled("cuda")
         ):
             mask = torch.ones((), dtype=torch.bool, device=hidden_states.device)
-        if return_indexer_loss and projections is not None:
+        if return_indexer_loss:
             observer = None
             if (
-                isinstance(mask, IndexedKeys)
+                projections is not None
+                and isinstance(mask, IndexedKeys)
                 and mask.bias is None
                 and indices is not None
                 and supports_recording(projections[0], indices)
@@ -144,21 +268,8 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
                 hidden_states, position_embeddings, None, attention_mask=mask, return_query_key=True
             )
             captured = observer.loss(q, k) if observer is not None else None
-            loss = (
-                captured
-                if captured is not None
-                else projected_indexer_kl_loss(
-                    projections,
-                    q.detach(),
-                    k.detach(),
-                    self.attention.scaling,
-                    None if bias is None else bias.detach(),
-                    indices,
-                    segments,
-                )
-            )
+            loss = captured if captured is not None else routing.loss(q, k, self.attention.scaling, bias, segments)
             return output, loss
-        del projections, indices
         return self.attention(hidden_states, position_embeddings, None, attention_mask=mask)
 
     def indexer_loss(
@@ -168,15 +279,24 @@ class DeepSeekSparseAttention(nn.Module, ModuleLateInit):
         varlen: VarlenMetadata | None = None,
         *,
         attention_mask: torch.Tensor | None = None,
+        routing: IndexSelection | None = None,
     ) -> torch.Tensor:
         """Distills the full causal attention distribution during dense indexer warm-up.
 
         Returns:
             Scalar KL divergence averaged over the batch and query positions.
         """
-        return self(hidden_states, position_embeddings, varlen, attention_mask=attention_mask, indexer_warmup=True)
+        return self(
+            hidden_states,
+            position_embeddings,
+            varlen,
+            attention_mask=attention_mask,
+            indexer_warmup=True,
+            routing=routing,
+        )
 
     def reset_parameters(self) -> None:
         """Resets the attention and indexer parameters."""
         self.attention.reset_parameters()
-        self.indexer.reset_parameters()
+        if self.indexer is not None:
+            self.indexer.reset_parameters()
