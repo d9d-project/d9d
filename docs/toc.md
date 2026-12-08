@@ -94,4 +94,5 @@ Low-level helpers: nested tensor structures, moving GPU state to host memory and
 *   **[Kernels Overview](./kernel/overview.md)**: The `d9d-kernel` package of GPU kernels, which you can install without d9d.
 *   **[Attention Merge](./kernel/attention_merge.md)**: The merge of attention results by their log-sum-exp and the gradient of an attention sink.
 *   **[Linear Cross-Entropy](./kernel/linear_cross_entropy.md)**: The per-token cross-entropy of a linear projection without materialized logits.
+*   **[Sparse Attention](./kernel/sparse_attention.md)**: Indexed attention, block scoring and compressed attention benchmarks.
 *   **[RMSNorm](./kernel/rms_norm.md)**: Fused forward and backward passes of RMS normalization.

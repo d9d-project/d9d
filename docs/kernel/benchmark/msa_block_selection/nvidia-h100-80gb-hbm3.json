@@ -1,0 +1,116 @@
+{
+ "kernel": "msa_block_selection",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Query throughput",
+  "unit": "queries/s"
+ },
+ "x_name": "sequence_length",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "block": 128,
+    "count": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 31340000.0,
+     "low": 30880000.0,
+     "high": 31710000.0,
+     "ms": 0.03267,
+     "extra_mib": 0.2246,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 52370000.0,
+     "low": 51610000.0,
+     "high": 53070000.0,
+     "ms": 0.0391,
+     "extra_mib": 0.5742,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 67870000.0,
+     "low": 67210000.0,
+     "high": 68470000.0,
+     "ms": 0.06035,
+     "extra_mib": 1.648,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward",
+   "config": {
+    "block": 128,
+    "count": 4
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 11550000.0,
+     "low": 11470000.0,
+     "high": 11620000.0,
+     "ms": 0.08864,
+     "extra_mib": 9.5,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 14200000.0,
+     "low": 14150000.0,
+     "high": 14260000.0,
+     "ms": 0.1443,
+     "extra_mib": 35.0,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 10420000.0,
+     "low": 10400000.0,
+     "high": 10440000.0,
+     "ms": 0.3931,
+     "extra_mib": 134.0,
+     "errors": {
+      "scores": 0.0,
+      "padding": 0.0,
+      "current": 0.0
+     }
+    }
+   ]
+  }
+ ]
+}

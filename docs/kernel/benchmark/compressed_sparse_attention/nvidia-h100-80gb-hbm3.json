@@ -1,0 +1,630 @@
+{
+ "kernel": "compressed_sparse_attention",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Query throughput",
+  "unit": "queries/s"
+ },
+ "x_name": "sequence_length",
+ "versions": {
+  "d9d-kernel": "0.31.0",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0"
+ },
+ "date": "2026-12-07",
+ "series": [
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 38830000.0,
+     "low": 38560000.0,
+     "high": 39070000.0,
+     "ms": 0.02637,
+     "extra_mib": 2.344,
+     "errors": {
+      "out": 0.001971
+     }
+    },
+    {
+     "x": 2048,
+     "value": 48670000.0,
+     "low": 48190000.0,
+     "high": 49190000.0,
+     "ms": 0.04208,
+     "extra_mib": 4.688,
+     "errors": {
+      "out": 0.001978
+     }
+    },
+    {
+     "x": 4096,
+     "value": 54910000.0,
+     "low": 54770000.0,
+     "high": 55120000.0,
+     "ms": 0.07459,
+     "extra_mib": 9.375,
+     "errors": {
+      "out": 0.00198
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 2093000.0,
+     "low": 2086000.0,
+     "high": 2099000.0,
+     "ms": 0.4893,
+     "extra_mib": 127.4,
+     "errors": {
+      "out": 0.001661
+     }
+    },
+    {
+     "x": 2048,
+     "value": 1253000.0,
+     "low": 1253000.0,
+     "high": 1254000.0,
+     "ms": 1.634,
+     "extra_mib": 501.1,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 4096,
+     "value": 662900.0,
+     "low": 662100.0,
+     "high": 663300.0,
+     "ms": 6.179,
+     "extra_mib": 1983.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 49460000.0,
+     "low": 48410000.0,
+     "high": 49920000.0,
+     "ms": 0.0207,
+     "extra_mib": 2.283,
+     "errors": {
+      "out": 0.001994
+     }
+    },
+    {
+     "x": 2048,
+     "value": 58020000.0,
+     "low": 57870000.0,
+     "high": 58340000.0,
+     "ms": 0.0353,
+     "extra_mib": 4.566,
+     "errors": {
+      "out": 0.001992
+     }
+    },
+    {
+     "x": 4096,
+     "value": 65270000.0,
+     "low": 65110000.0,
+     "high": 65440000.0,
+     "ms": 0.06275,
+     "extra_mib": 9.133,
+     "errors": {
+      "out": 0.001993
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 2579000.0,
+     "low": 2564000.0,
+     "high": 2596000.0,
+     "ms": 0.397,
+     "extra_mib": 103.3,
+     "errors": {
+      "out": 0.001657
+     }
+    },
+    {
+     "x": 2048,
+     "value": 1518000.0,
+     "low": 1516000.0,
+     "high": 1520000.0,
+     "ms": 1.349,
+     "extra_mib": 407.1,
+     "errors": {
+      "out": 0.00166
+     }
+    },
+    {
+     "x": 4096,
+     "value": 823300.0,
+     "low": 822200.0,
+     "high": 823800.0,
+     "ms": 4.975,
+     "extra_mib": 1599.0,
+     "errors": {
+      "out": 0.001661
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 15970000.0,
+     "low": 15740000.0,
+     "high": 16260000.0,
+     "ms": 0.06411,
+     "extra_mib": 2.969,
+     "errors": {
+      "out": 0.001973,
+      "q": 0.002218,
+      "local": 0.002368,
+      "compressed": 0.002344,
+      "sink": 0.00533
+     }
+    },
+    {
+     "x": 2048,
+     "value": 18420000.0,
+     "low": 18270000.0,
+     "high": 18590000.0,
+     "ms": 0.1112,
+     "extra_mib": 5.938,
+     "errors": {
+      "out": 0.001979,
+      "q": 0.002195,
+      "local": 0.00236,
+      "compressed": 0.002369,
+      "sink": 0.00147
+     }
+    },
+    {
+     "x": 4096,
+     "value": 20170000.0,
+     "low": 20070000.0,
+     "high": 20270000.0,
+     "ms": 0.203,
+     "extra_mib": 12.13,
+     "errors": {
+      "out": 0.001977,
+      "q": 0.002174,
+      "local": 0.002364,
+      "compressed": 0.002357,
+      "sink": 0.002845
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "backward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 1728000.0,
+     "low": 1724000.0,
+     "high": 1730000.0,
+     "ms": 0.5926,
+     "extra_mib": 120.7,
+     "errors": {
+      "out": 0.001657,
+      "q": 0.001659,
+      "local": 0.001668,
+      "compressed": 0.001657,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 1009000.0,
+     "low": 1008000.0,
+     "high": 1009000.0,
+     "ms": 2.03,
+     "extra_mib": 481.9,
+     "errors": {
+      "out": 0.001659,
+      "q": 0.001659,
+      "local": 0.001657,
+      "compressed": 0.001663,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 522800.0,
+     "low": 522400.0,
+     "high": 523000.0,
+     "ms": 7.834,
+     "extra_mib": 1923.0,
+     "errors": {
+      "out": 0.001659,
+      "q": 0.001659,
+      "local": 0.001666,
+      "compressed": 0.001658,
+      "sink": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 17960000.0,
+     "low": 17750000.0,
+     "high": 18150000.0,
+     "ms": 0.05702,
+     "extra_mib": 2.788,
+     "errors": {
+      "out": 0.001986,
+      "q": 0.002269,
+      "local": 0.002381,
+      "compressed": 0.002352,
+      "sink": 0.001084
+     }
+    },
+    {
+     "x": 2048,
+     "value": 21230000.0,
+     "low": 21080000.0,
+     "high": 21370000.0,
+     "ms": 0.09645,
+     "extra_mib": 5.575,
+     "errors": {
+      "out": 0.001989,
+      "q": 0.002226,
+      "local": 0.002357,
+      "compressed": 0.002339,
+      "sink": 0.001393
+     }
+    },
+    {
+     "x": 4096,
+     "value": 22980000.0,
+     "low": 22850000.0,
+     "high": 23080000.0,
+     "ms": 0.1782,
+     "extra_mib": 12.13,
+     "errors": {
+      "out": 0.001992,
+      "q": 0.002214,
+      "local": 0.002363,
+      "compressed": 0.002379,
+      "sink": 0.001851
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "backward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 1838000.0,
+     "low": 1836000.0,
+     "high": 1843000.0,
+     "ms": 0.557,
+     "extra_mib": 97.35,
+     "errors": {
+      "out": 0.001656,
+      "q": 0.001658,
+      "local": 0.001655,
+      "compressed": 0.001691,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 1144000.0,
+     "low": 1143000.0,
+     "high": 1145000.0,
+     "ms": 1.79,
+     "extra_mib": 391.0,
+     "errors": {
+      "out": 0.001657,
+      "q": 0.001659,
+      "local": 0.001663,
+      "compressed": 0.00172,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 632200.0,
+     "low": 632100.0,
+     "high": 632400.0,
+     "ms": 6.479,
+     "extra_mib": 1550.0,
+     "errors": {
+      "out": 0.001659,
+      "q": 0.001659,
+      "local": 0.00166,
+      "compressed": 0.001673,
+      "sink": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward_backward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 11120000.0,
+     "low": 11030000.0,
+     "high": 11180000.0,
+     "ms": 0.0921,
+     "extra_mib": 5.313,
+     "errors": {
+      "out": 0.00197,
+      "q": 0.002219,
+      "local": 0.00238,
+      "compressed": 0.002376,
+      "sink": 0.002024
+     }
+    },
+    {
+     "x": 2048,
+     "value": 13190000.0,
+     "low": 13140000.0,
+     "high": 13240000.0,
+     "ms": 0.1553,
+     "extra_mib": 10.63,
+     "errors": {
+      "out": 0.001981,
+      "q": 0.00219,
+      "local": 0.00236,
+      "compressed": 0.00236,
+      "sink": 0.00321
+     }
+    },
+    {
+     "x": 4096,
+     "value": 14680000.0,
+     "low": 14630000.0,
+     "high": 14730000.0,
+     "ms": 0.2791,
+     "extra_mib": 21.5,
+     "errors": {
+      "out": 0.001976,
+      "q": 0.002173,
+      "local": 0.002354,
+      "compressed": 0.002357,
+      "sink": 0.00268
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward_backward",
+   "config": {
+    "ratio": 4,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 951600.0,
+     "low": 950400.0,
+     "high": 952800.0,
+     "ms": 1.076,
+     "extra_mib": 169.4,
+     "errors": {
+      "out": 0.001657,
+      "q": 0.001658,
+      "local": 0.001656,
+      "compressed": 0.001662,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 561100.0,
+     "low": 560900.0,
+     "high": 561300.0,
+     "ms": 3.65,
+     "extra_mib": 660.2,
+     "errors": {
+      "out": 0.00166,
+      "q": 0.00166,
+      "local": 0.001655,
+      "compressed": 0.001641,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 293800.0,
+     "low": 293700.0,
+     "high": 293800.0,
+     "ms": 13.94,
+     "extra_mib": 2610.0,
+     "errors": {
+      "out": 0.001661,
+      "q": 0.001659,
+      "local": 0.001658,
+      "compressed": 0.001664,
+      "sink": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward_backward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 12910000.0,
+     "low": 12810000.0,
+     "high": 12990000.0,
+     "ms": 0.0793,
+     "extra_mib": 5.071,
+     "errors": {
+      "out": 0.001982,
+      "q": 0.002262,
+      "local": 0.002371,
+      "compressed": 0.002363,
+      "sink": 0.002434
+     }
+    },
+    {
+     "x": 2048,
+     "value": 15430000.0,
+     "low": 15370000.0,
+     "high": 15480000.0,
+     "ms": 0.1327,
+     "extra_mib": 10.14,
+     "errors": {
+      "out": 0.001999,
+      "q": 0.002243,
+      "local": 0.002349,
+      "compressed": 0.002346,
+      "sink": 0.004217
+     }
+    },
+    {
+     "x": 4096,
+     "value": 16900000.0,
+     "low": 16860000.0,
+     "high": 16940000.0,
+     "ms": 0.2424,
+     "extra_mib": 21.26,
+     "errors": {
+      "out": 0.001992,
+      "q": 0.002218,
+      "local": 0.002362,
+      "compressed": 0.002321,
+      "sink": 0.002765
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch",
+   "mode": "forward_backward",
+   "config": {
+    "ratio": 128,
+    "window": 128
+   },
+   "points": [
+    {
+     "x": 1024,
+     "value": 1075000.0,
+     "low": 1072000.0,
+     "high": 1078000.0,
+     "ms": 0.9525,
+     "extra_mib": 137.9,
+     "errors": {
+      "out": 0.001661,
+      "q": 0.001657,
+      "local": 0.00166,
+      "compressed": 0.001706,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 2048,
+     "value": 653700.0,
+     "low": 653000.0,
+     "high": 654100.0,
+     "ms": 3.133,
+     "extra_mib": 538.0,
+     "errors": {
+      "out": 0.001659,
+      "q": 0.00166,
+      "local": 0.001655,
+      "compressed": 0.001641,
+      "sink": 0.0
+     }
+    },
+    {
+     "x": 4096,
+     "value": 358400.0,
+     "low": 358400.0,
+     "high": 358400.0,
+     "ms": 11.43,
+     "extra_mib": 2110.0,
+     "errors": {
+      "out": 0.001659,
+      "q": 0.001659,
+      "local": 0.00166,
+      "compressed": 0.001638,
+      "sink": 0.0
+     }
+    }
+   ]
+  }
+ ]
+}
