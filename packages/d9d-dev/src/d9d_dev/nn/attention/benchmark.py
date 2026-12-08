@@ -6,6 +6,7 @@ import sys
 
 import torch
 from d9d.nn.attention import (
+    CompressedSparseAttention,
     GroupedQuerySparseAttention,
     MiniMaxSparseAttention,
     MultiHeadLatentSparseAttention,
@@ -27,6 +28,21 @@ def build_layer(name: str, budget: int):
         return MiniMaxSparseAttention(
             1024, 8, 2, 128, RotaryEmbeddingStyle.HALF, block_size=128, num_blocks=budget // 128, rope_dim=64
         ), 1024
+    if name in {"csa", "hca"}:
+        if name == "csa" and (budget < 4 or budget % 4):
+            raise ValueError("CSA requires whole four-token summaries.")
+        return CompressedSparseAttention(
+            1024,
+            16,
+            512,
+            256,
+            2,
+            128,
+            compress_ratio=4 if name == "csa" else 128,
+            index_n_heads=8,
+            index_head_dim=128,
+            index_top_k=budget // 4,
+        ), 1024
     common = {
         "hidden_size": 4096,
         "num_attention_heads": 32,
@@ -47,7 +63,7 @@ def build_layer(name: str, budget: int):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layer", choices=["dsa", "mla", "qsa", "msa"], default="dsa")
+    parser.add_argument("--layer", choices=["dsa", "mla", "qsa", "msa", "csa", "hca"], default="dsa")
     parser.add_argument("--seq", type=int, default=262144)
     parser.add_argument("--budget", type=int, default=2048)
     parser.add_argument("--reps", type=int, default=10)
@@ -60,7 +76,7 @@ def main():
     layer = layer.to(device, dtype)
     layer.reset_parameters()
     x = torch.randn(1, args.seq, hidden, device=device, dtype=dtype, requires_grad=True)
-    if args.layer == "msa":
+    if args.layer in {"msa", "csa", "hca"}:
         angles = torch.randn(1, args.seq, 32, device=device, dtype=dtype).repeat(1, 1, 2)
         rope = angles.cos(), angles.sin()
     else:

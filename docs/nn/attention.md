@@ -44,7 +44,7 @@ output = layer(hidden_states, position_embeddings, varlen)
 output, kl = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=True)
 ```
 
-The output has the shape of the hidden states. The auxiliary loss is a scalar on the same device.
+The output has the shape of the hidden states. The auxiliary loss is a scalar on the same device. HCA returns zero because it uses every visible summary.
 
 ### DeepSeek Sparse Attention
 
@@ -95,6 +95,14 @@ When the budget covers all blocks, routing enumerates the completed blocks withi
 When every document fits within `num_blocks` blocks, the layer uses causal GQA and skips routing. Selected attention uses a chunked PyTorch implementation on devices or dtypes outside the fused path.
 
 ### DeepSeek-V4 Compressed Attention
+
+`CompressedSparseAttention` combines a sliding window, a learned per-head softmax sink and shared compressed keys and values, called summaries. With `compress_ratio=4` (CSA), a separate indexer selects completed overlapping summaries. With `compress_ratio=128` (HCA), every completed nonoverlapping summary is visible. [DeepSeek-V4 reference](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py)
+
+Supply interleaved RoPE embeddings for the trailing rotary dimensions. Both modes support packed training. CSA can return an auxiliary KL over its selected summaries with `return_indexer_loss=True`. The implementation uses floating-point projections for training.
+
+For FSDP with different document counts across ranks, shard the complete CSA or HCA layer. A separately sharded compressor would enter its collectives once per document.
+
+`index_top_k` is the number of summaries each CSA query selects. CSA skips scoring when this budget covers every completed summary. With KL enabled, the teacher scores the local window and selected summaries.
 
 ### Scaled Dot-Product Attention Backends
 
