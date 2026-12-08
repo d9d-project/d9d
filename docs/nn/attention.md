@@ -82,6 +82,12 @@ To measure a full training step, including routing, indexer KL and backward, run
 uv run python -m d9d_dev.nn.attention.benchmark --layer dsa --seq 262144 --budget 2048
 ```
 
+### Qwen Sparse Attention
+
+`QwenSparseAttention` routes each query to complete four-token blocks within its document. `token_budget` counts tokens: with `token_budget=2048`, it selects up to 512 blocks and includes up to three visible tokens from the current incomplete block. Use `return_indexer_loss=True` to receive the GQA output and the mean block-level KL. During dense distillation, `layer.indexer_loss(hidden_states, position_embeddings, varlen)` trains the indexer against all visible blocks. [Qwen3.8-Next technical report](https://arxiv.org/html/2608.30320v1#S2.SS1.SSS2)
+
+When the budget covers all blocks, routing enumerates the completed blocks within each document. On the selected path, the GQA layer and the KL teacher reuse the same token indices. Devices and dtypes outside the fused attention path use chunked PyTorch operations on selected keys.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

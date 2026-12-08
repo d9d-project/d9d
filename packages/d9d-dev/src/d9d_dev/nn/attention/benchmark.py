@@ -8,6 +8,7 @@ import torch
 from d9d.nn.attention import (
     GroupedQuerySparseAttention,
     MultiHeadLatentSparseAttention,
+    QwenSparseAttention,
 )
 from d9d.nn.positional import RotaryEmbeddingStyle
 from d9d.nn.positional.rope import prepare_rotary_cos_sin_emb
@@ -29,12 +30,17 @@ def build_layer(name: str, budget: int):
         "qk_norm_eps": None,
         "enable_output_gate": True,
     }
-    return GroupedQuerySparseAttention(**common, index_top_k=budget, index_n_heads=8, index_head_dim=64), 4096
+    layer = (
+        QwenSparseAttention(**common, token_budget=budget)
+        if name == "qsa"
+        else GroupedQuerySparseAttention(**common, index_top_k=budget, index_n_heads=8, index_head_dim=64)
+    )
+    return layer, 4096
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layer", choices=["dsa", "mla"], default="dsa")
+    parser.add_argument("--layer", choices=["dsa", "mla", "qsa"], default="dsa")
     parser.add_argument("--seq", type=int, default=262144)
     parser.add_argument("--budget", type=int, default=2048)
     parser.add_argument("--reps", type=int, default=10)
