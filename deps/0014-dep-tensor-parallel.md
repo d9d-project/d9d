@@ -9,13 +9,15 @@ Type: Feature
 
 ## Abstract
 
-d9d has a `tp` dimension in its device meshes, but no layer can use it, and every model rejects `tensor_parallel > 1`. The `ParameterRuntime` of DEP-0013 swaps plain local tensors into modules, so the `DTensor` styles of PyTorch cannot run in d9d.
+d9d has a `tp` dimension in its device meshes, but no layer can use it, and every model rejects `tensor_parallel > 1`. Around each region, the `ParameterRuntime` of DEP-0013 puts plain local tensors into the modules, so the `DTensor` styles of PyTorch cannot run in d9d.
 
 This DEP adds tensor parallelism with sequence parallelism always on. Between layers, each rank of a tensor-parallel group holds its own share of the tokens. Layers that mix tokens gather them inside their own matrix multiplications, with plain local tensors and explicit collectives. Symmetric memory can overlap that communication with compute. The runtime keeps its gradient rule, and data parallelism composes on top.
 
+This DEP builds on the `ParameterRuntime` of DEP-0013 (#143) and its implementation in `d9d.parallel.runtime` (#151, #152, #153). It also uses the parameter groups of `forward_steps()` (#150) and split backward (#147), which main already has.
+
 ## Motivation
 
-*   **Activations of long sequences**: FSDP shards parameters, gradients and optimizer states, but every rank holds the activations of its whole microbatch. With activation checkpointing of every layer, Qwen3-32B still saves 64 layer inputs of 5120 bf16 values per token, 640 KiB. A sequence of 128k tokens then needs 80 GiB, as much as an H100 holds. d9d has no context parallelism. With 1F1B schedules, the first pipeline stage holds `1 / pp` of the layers for `pp` microbatches in flight, so it saves no memory.
+*   **Activations of long sequences**: FSDP shards parameters, gradients and optimizer states, but every rank holds the activations of its whole microbatch. With activation checkpointing of every layer, Qwen3-32B still saves 64 layer inputs of 5120 bf16 values per token, 640 KiB. A sequence of 128k tokens then needs 80 GiB, more than the 80 GB of an H100. d9d has no context parallelism. With 1F1B schedules, the first pipeline stage holds `1 / pp` of the layers for `pp` microbatches in flight, so it saves no memory.
 *   **Small batches on many GPUs**: Every data-parallel rank needs at least one microbatch per step. A step of 16 sequences can therefore use at most 16 GPUs for data parallelism. Pipeline parallelism adds GPUs, but it needs several microbatches per step to keep its stages busy.
 
 Tensor parallelism solves both: a group of `tp` GPUs computes one microbatch, and each GPU saves `1 / tp` of its layer inputs.
@@ -28,9 +30,16 @@ A model with tensor parallelism flattens the tokens of a microbatch to `(num_tok
 
 The tokens are flattened, not split along `seq_len`, because the fused operations of PyTorch gather along dim 0. A gather along `seq_len` of `(batch, seq_len, hidden_size)` copies the tensor for every `batch > 1`, and padded microbatches have `batch > 1`.
 
-`num_tokens` must divide by `tp`. The backbone checks it and raises with a hint: pad the microbatch with `pad_to_multiple_of` of `pad_stack_1d()`.
+With tensor parallelism, the backbone passes every microbatch to its layers as one row of `num_tokens` tokens. It flattens the position ids to `(1, num_tokens)` and always passes `VarlenMetadata`. It reads `(batch, seq_len)` from the position ids, which every stage gets in full:
 
-Token-wise modules need no change: norms, residuals, the embedding lookup and MoE layers compute on the token shard as on any other set of tokens. A module that mixes tokens, such as attention, must gather them. `GroupedQueryAttention` checks that its input has the layout of its mode. A layer that tensor parallelism missed therefore raises instead of attending within the token shard. One Qwen3 layer computes:
+*   **Padded microbatch**: One segment per row of `(batch, seq_len)`. Attention then sees the same keys as in the batch.
+*   **Concatenated row**: The segments of the row, including its padding segment, because the microbatch already has `batch = 1`.
+
+The segments and the attention window refer to positions in the full row. After the gather, attention takes them unchanged, so a segment can span several token shards.
+
+`num_tokens` must divide by `tp`. The backbone checks it and raises with a hint. A padded microbatch uses `pad_to_multiple_of` of `pad_stack_1d()`. A concatenated row has the length of its samples, so the collator of the job appends padding tokens as a segment of their own. `concat_collate()` cannot add them, because it does not know the padding value of each tensor. Their labels are `LM_IGNORE_INDEX`. The collator builds the pooling mask from the boundaries of the real samples and pads it with zeros, as the aggregation mask.
+
+Token-wise modules need no change: norms, residuals, the embedding lookup and MoE layers compute on the token shard as on any other set of tokens. A module that mixes tokens, such as attention, must gather them. With tensor parallelism, `GroupedQueryAttention` requires a token shard and `varlen`, and raises otherwise. `MultiHeadLatentAttention` and `GatedDeltaNet` unpack `(batch, seq_len, hidden_size)`, so they raise on a token shard. A d9d layer that tensor parallelism missed therefore raises instead of attending within the token shard. A custom layer that accepts any shape gets no such check. One Qwen3 layer computes:
 
 ```mermaid
 flowchart LR
@@ -48,7 +57,7 @@ flowchart LR
 
 ### Gradients
 
-The runtime sums the gradient of a parameter over every `Replicate` dimension and leaves other `Shard` dimensions to the layer. This rule stays correct with token shards, because each rank applies a replicated parameter to its own part of the work:
+After the final backward pass of a step, the runtime sums the gradient of a parameter over every `Replicate` dimension. It leaves a `Shard` to the layer if the dimension is not in `gather_dims`, the dimensions that data parallelism shards. This rule stays correct with token shards, because each rank applies a replicated parameter to its own part of the work:
 
 *   **Column-parallel and row-parallel weights**: A column-parallel weight is `Shard(0)` along `tp`, e.g. q, k, v, gate and up. A row-parallel weight is `Shard(1)`, e.g. o and down. Both see all tokens of their part of the layer. Their gradients are complete, and the layer owns `tp`.
 *   **Replicated weights on token shards**: Norms, embeddings, heads, routers and experts see only the token shard. Their gradients are partial, and the sum over `tp` completes them.
@@ -123,15 +132,23 @@ def local_tokens(values: Tensor, tp: TensorParallelGroup) -> Tensor:
     """
 
 
-def gather_tokens(tokens: Tensor, tp: TensorParallelGroup) -> Tensor:
-    """Gathers the token shards of the group. The backward pass keeps the gradient of the own shard.
+def gather_tokens(tokens: Tensor, sizes: Sequence[int], tp: TensorParallelGroup) -> Tensor:
+    """Concatenates the rows of all ranks in rank order. The backward pass keeps the gradient of the own rows.
 
     Args:
-        tokens: The token shard of this rank. Shape: ``(num_local_tokens, ...)``.
+        tokens: The rows of this rank. Shape: ``(sizes[rank], ...)``.
+        sizes: The row count of each rank, which every rank knows, e.g. ``[num_local_tokens] * tp`` for token
+            shards.
         tp: The tensor-parallel group.
 
     Returns:
-        All tokens. Shape: ``(num_tokens, ...)``.
+        The rows of all ranks. Shape: ``(sum(sizes), ...)``.
+
+    Every rank of the group must call it, also a rank with zero rows.
+
+    Raises:
+        ValueError: If ``sizes`` does not have one entry per rank, or if ``tokens`` does not have ``sizes[rank]``
+            rows.
     """
 
 
@@ -139,7 +156,7 @@ def reduce_tokens(values: Tensor, tp: TensorParallelGroup) -> Tensor:
     """Sums values over the group. The backward pass passes the gradient through.
 
     Args:
-        values: The part of this rank, with zeros where other ranks contribute.
+        values: The partial sum of this rank, e.g. a sum over its token shard.
         tp: The tensor-parallel group.
 
     Returns:
@@ -147,9 +164,9 @@ def reduce_tokens(values: Tensor, tp: TensorParallelGroup) -> Tensor:
     """
 ```
 
-The backward passes follow from the invariant. After `gather_tokens()`, every rank computes the same loss, so every rank gets the same gradient of the gathered tokens. Each rank keeps its own rows. A reduce-scatter there would add up `tp` equal copies. `reduce_tokens()` sums rows that only one rank filled, so its gradient also needs no communication.
+The backward passes follow from the invariant. After `gather_tokens()`, every rank computes the same loss, so every rank gets the same gradient of the gathered rows. Each rank keeps its own rows. A reduce-scatter there would add up `tp` equal copies. After `reduce_tokens()`, every rank also gets the same gradient of the sum, and it is the gradient of each partial sum. So this gradient also needs no communication.
 
-The two matrix-multiplication primitives work with split backward (#147). They check each gradient direction with `needs_input_grad()`, as grouped matrix multiplication does:
+The two matrix-multiplication primitives work with split backward (#147). They check each gradient direction with `needs_input_grad()` of `d9d_autograd.split_backward`, as grouped matrix multiplication does. The input pass writes no weight gradient, as the runtime requires of a pass with `final=None`:
 
 *   **Column-parallel input gradient**: One reduce-scatter of `cat(dY_1, ..., dY_n) @ cat(W_1, ..., W_n)` for all weights.
 *   **Column-parallel weight gradient**: The forward pass saves only the token shard, and the weight pass gathers the tokens again.
@@ -234,15 +251,15 @@ This DEP supports equal TP shards. Before replacing parameters, `parallelize_ten
 
 The pattern follows `MoELayer.enable_distributed_communicator()`: the module gets a process group, but never reads a device mesh. The d9d modules implement the protocol:
 
-*   **`GroupedQueryAttention`**: The q, k, v and output gate weights are column-parallel, and o is row-parallel. Each rank computes its own heads. The query and key-value head counts must divide by `tp`. The layer reads `(batch, seq_len)` from the rotary embeddings, which every rank holds in full, to restore the sequences after the gather.
+*   **`GroupedQueryAttention`**: The q, k, v and output gate weights are column-parallel, and o is row-parallel. Each rank computes its own heads. The query and key-value head counts must divide by `tp`. After the gather, the layer computes on one row of `num_tokens` tokens with the segments of `varlen`. So it needs no `(batch, seq_len)`.
 *   **`SwiGLU`**: The gate and up weights are column-parallel and share one `all_gather_matmul()`, and down is row-parallel.
 *   **Backbones**: `Qwen3DenseModel` and `Qwen3MoEModel` take the token shard of `input_ids`, pass token shards between stages and aggregate hidden states over the tensor-parallel group.
-*   **`SplitLanguageModellingHead`**: It computes CCE on the token shard with the token shard of the labels, then gathers the losses.
-*   **`ClassificationHead` and `EmbeddingHead`**: The pooling mask selects positions in `(batch, seq_len)` order. Every rank holds the full mask, so it knows the global index of each of its selected tokens. It applies the head to them and writes the results to their rows of a zero tensor. `reduce_tokens()` then assembles all rows. Without a pooling mask, the head gathers its outputs.
+*   **`SplitLanguageModellingHead`**: It computes `linear_cross_entropy()` on the token shard with the token shard of the labels. It gathers the losses and reshapes them to the shape of the labels. The kernel bounds the dropped gradient of a token by the largest gradient mass of the call. With `grad_threshold > 0`, the gradients therefore depend on the token shard, as they already depend on the microbatch.
+*   **`ClassificationHead` and `EmbeddingHead`**: The pooling mask selects positions in `(batch, seq_len)` order, also in a concatenated row. A token shard is a contiguous range of positions, so the selected tokens of the ranks follow each other in rank order. Every rank holds the full mask, so it knows how many tokens each rank selects. A rank applies the head to its own selected tokens, and `gather_tokens()` concatenates the results with these sizes. Without a pooling mask, every token counts as selected. The head then returns `(1, num_tokens, out_features)`, the layout of one row, because it gets no `(batch, seq_len)`.
 
 A module that wraps its projections, e.g. with LoRA adapters, would be bypassed, because the primitives read the weights directly. `enable_tensor_parallel()` rejects a projection that is not an `nn.Linear`.
 
-The hidden states aggregator sums the masked hidden states of the token shard. It divides them by the token count of the full mask. In `pack()`, it reduces the stacked results over the tensor-parallel group once, in fp32, before it prepends the incoming snapshot. Between pipeline stages, the transfer holds the token shard, so `stage_transfer_spec()` describes `(num_tokens / tp, hidden_size)`.
+The hidden states aggregator sums the masked hidden states of the token shard into the rows of the batch, in fp32. A token shard can span several rows. It divides the sums by the token count of each row of the full mask. In `pack()`, it sums the stacked results over the tensor-parallel group once with `reduce_tokens()`, in fp32, before it prepends the incoming snapshot. Between pipeline stages, the transfer holds the token shard, so `stage_transfer_spec()` describes `(num_tokens / tp, hidden_size)`.
 
 The model parallelizers place every module of the model:
 
@@ -265,7 +282,7 @@ def parallelize_qwen3_dense_model(
     """
 ```
 
-`parallelize_qwen3_moe_model()` takes only `attention_async_min_tokens`, because its MoE layers compute on token shards. The head parallelizers of `d9d.models` enable tensor parallelism on their heads. All of them, and `parallelize_expert_parallel()`, place parameters on meshes with `tp`.
+`parallelize_qwen3_moe_model()` takes only `attention_async_min_tokens`, because its MoE layers compute on token shards. `MoELayer.tokens_per_expert` then counts the tokens of the token shard, as it already counts only the tokens of its data-parallel rank. The sum over `dp` and `tp` gives the count of the step. The head parallelizers of `d9d.models` enable tensor parallelism on their heads. All of them, and `parallelize_expert_parallel()`, place parameters on meshes with `tp`.
 
 ### Data parallelism over tensor parallelism
 
@@ -277,10 +294,12 @@ When both shard dim 0, the data shard dimension gets `_StridedShard(0, split_fac
 
 The runtime and the gradient norm then change in four places:
 
-*   **Axis roles**: A gathered parameter can also be split along other dimensions. `classify_axes()` and `split_placement_dims()` accept `_StridedShard`, which is not a subclass of `Shard` in PyTorch.
+*   **Dimension roles**: `split_placement_dims()` accepts `_StridedShard`, which is not a subclass of `Shard` in PyTorch. `classify_dims()` accepts `_StridedShard(0)` along the gather dimension and a gathered parameter that another dimension also shards. Today both raise.
 *   **Unsharded shape**: The gathered weight has the local shape along the dimensions of its layer, e.g. `(out_features / tp, in_features)`, not the global shape.
-*   **Shard sizes**: The runtime takes the size of the data shard of each rank from the placements, as PyTorch computes it. It no longer assumes chunks of the global shape, which do not match `_StridedShard` for uneven sizes.
-*   **Gradient norm**: The norm of a parameter sharded along several mesh dimensions is reduced over all of them.
+*   **Shard sizes**: `shard_sizes()` computes the chunks of `torch.chunk` from the global shape, and `plan_buckets()` rejects other shards. A row-parallel weight fails even with `Shard(0)`, because its rows are shorter. `shard_sizes()` uses the local shape along the other dimensions instead. With equal TP shards, its chunks match `_StridedShard`.
+*   **Gradient norm**: The norm of a parameter sharded along several mesh dimensions is reduced over all of them. Today it raises.
+
+The runtime keys its buckets by the roles of the mesh dimensions. A split weight has no replica dimension along `tp`, and a norm has `tp` as one. Each layer therefore gets two gathered buckets and two all-gathers.
 
 `distribute_tensor()`, `DTensor.full_tensor()` and Distributed Checkpoint support `_StridedShard`, so checkpoints and the Hugging Face mappers need no change.
 
@@ -292,13 +311,14 @@ With token shards, every rank of a tensor-parallel group holds other tokens or o
 
 Symmetric memory keeps one workspace per process group. PyTorch allocates it outside the caching allocator and keeps the largest size that a fused operation requested, in forward or in backward. The reduce-scatter requests two token shards of its output, e.g. 64 MiB for 32k tokens, `hidden_size` 4096, bf16 and `tp = 8`. The gather requests one token shard of its input. Up to 2048 tokens, on GPUs with multicast, it requests the full gathered input instead, at most 16 MiB for `hidden_size` 4096 in bf16.
 
-`torch.cuda.memory_allocated()` and the memory budget of the runtime do not count the symmetric workspace. `TrainSleeper.sleep()` does not free it, like the buffers of NCCL. Freeing both belongs to `SleepTag.COMMS`.
+`torch.cuda.memory_allocated()` does not count the symmetric workspace, unlike the buffers of the runtime. `TrainSleeper.sleep()` does not free it, like the buffers of NCCL. Freeing both belongs to `SleepTag.COMMS`.
 
 ### Verification
 
 The implementation must keep the following measurable, with the commands and the configuration in the PR:
 
-*   **Correctness**: Qwen3 Dense and Qwen3 MoE with `tp` 2 and 4 match one device within the tolerances of `d9d_dev`. The comparisons cover composition with FSDP, HSDP and PP. This holds for synchronous and asynchronous communication, full and split backward, activation checkpointing, every head and uneven data shards. Pooling cases include ranks with no selected tokens. Dropout is off in these comparisons, because the masks depend on `tp`. A Hugging Face checkpoint loads and exports back unchanged.
+*   **Correctness**: Qwen3 Dense and Qwen3 MoE with `tp` 2 and 4 match one device within the tolerances of `d9d_dev`. The comparisons cover composition with FSDP, HSDP and PP. This holds for synchronous and asynchronous communication, full and split backward, activation checkpointing, every head and uneven data shards. Dropout is off and `grad_threshold` is `0` in these comparisons, because the masks and the dropped gradients depend on `tp`. A Hugging Face checkpoint loads and exports back unchanged.
+*   **Microbatch layouts**: The comparisons cover padded microbatches and concatenated rows with a padding segment, whose segments span token shards. One device computes the same padded microbatches. Pooling cases include ranks with no selected tokens.
 *   **Partial training**: The primitives match eager gradients when inputs or weights are frozen, including training only a row-parallel projection. This holds for full and split backward.
 *   **Placement validation**: A split dimension not divisible by `tp` is rejected before parameter replacement. Even TP shards compose with uneven data shards and round-trip through a checkpoint.
 *   **Gradient lifetime**: The weight pass of a row-parallel block frees the gathered output gradient, even while the caller keeps the forward output. A frozen weight keeps no gathered output gradient.
@@ -317,7 +337,7 @@ mesh:
 ```
 
 ```python
-def parallelize_model_stage(self, context: ParallelizeModelStageContext[Qwen3DenseForCausalLM]):
+def parallelize_model_stage(self, context: ParallelizeModelStageContext[DecoderForCausalLM[Qwen3DenseModel]]):
     parallelize_qwen3_dense_model(
         context.dist_context,
         context.model.model,
@@ -373,8 +393,7 @@ parallelize_hsdp(context.model, mesh=dp_tp_mesh, shard_dim=DenseDim.DP_CP_SHARD)
 
 *   **Dropout masks**: The compute fork includes `tp`, so the same seed draws other numbers than before, also with `tp = 1`.
 *   **Meshes of parameters**: With `tensor_parallel > 1`, a parameter without `tp` in its mesh is rejected. A custom parallelizer adds `DenseDim.TP` or `ExpertDim.TP` to the meshes it passes.
-*   **Custom heads and aggregators**: With `tensor_parallel > 1`, the backbone passes token shards of `(num_local_tokens, hidden_size)`, not `(batch, seq_len, hidden_size)`. A custom head implements `ModuleSupportsTensorParallel`, and a custom aggregator reduces over the tensor-parallel group in `pack()`. Without tensor parallelism, nothing changes.
-*   **Sharding**: The runtime now gathers a parameter that another dimension also splits. DEP-0013 rejected it.
+*   **Custom heads and aggregators**: With `tensor_parallel > 1`, the backbone passes token shards of `(num_local_tokens, hidden_size)`, not `(batch, seq_len, hidden_size)`. A custom head implements `ModuleSupportsTensorParallel`, and a custom aggregator reduces over the tensor-parallel group in `pack()`. A custom layer gets flattened position ids and `varlen` also for a padded microbatch. A pooling head without a pooling mask returns one row of `(1, num_tokens, out_features)`. Without tensor parallelism, nothing changes.
 
 ## Alternatives Considered
 
@@ -414,23 +433,28 @@ A layer could time both modes at run time and keep the faster one. Ranks could c
 
 torchtitan selects the mode in its job config. The d9d mesh config states only sizes, and the strategy of each module is the code of the provider. Attention and MLP also need different thresholds.
 
+### Restore the batch shape in attention
+
+Attention could read `(batch, seq_len)` from the shape of the rotary embeddings and keep the batch layout after the gather. The layer would then infer its layout from the data. `self_attention()` already turns a batch into segments for the SDPA backends, so one row with segments computes the same.
+
+### Assemble pooled rows with a sum
+
+The pooling heads could write their rows into a zero tensor of all selected tokens and sum it over the group. This all-reduce moves about twice the data of the gather. With `TokenPoolingType.all`, it would sum a zero tensor of `(num_tokens, out_features)`.
+
 ### Vocabulary-parallel language modeling head
 
-Megatron-Core splits the vocabulary of the head and of the embedding. With token shards and CCE, the head never materializes the full logits, so the split saves only the weight memory, which FSDP already shards.
-
-## Prerequisites
-
-This DEP builds on the `ParameterRuntime` of DEP-0013 (#143) and its implementation (#151, #152, #153), including split backward (#147).
+Megatron-Core splits the vocabulary of the head and of the embedding. With token shards and `linear_cross_entropy()`, the head never materializes the full logits, so the split saves only the weight memory, which FSDP already shards.
 
 ## Deferred Work
 
 *   **Vocabulary-parallel embedding and head**: They would save the gathered weight memory of large vocabularies. FSDP already shards this memory between steps, so the gain is small.
 *   **Expert tensor parallelism**: Splitting the FFN of each expert would reduce its weight memory per rank. Another option places experts over `dp * cp * tp`. It needs a new expert placement and token dispatch, so it gets its own DEP.
 *   **Fewer key-value heads than `tp`**: Replicating the key-value heads would allow `tp` beyond the key-value head count. The limit depends on the model. [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json) and [Qwen3-235B-A22B](https://huggingface.co/Qwen/Qwen3-235B-A22B/blob/main/config.json) have four key-value heads, so this DEP supports them only up to `tp = 4`.
-*   **Other token-mixing layers**: MLA and gated DeltaNet need their own implementations. Their models keep rejecting `tensor_parallel > 1`.
+*   **Other token-mixing layers**: `MultiHeadLatentAttention` and `GatedDeltaNet` need their own implementations. Until then, they raise on token shards.
 *   **Context parallelism**: With CP, token shards split the CP-local sequence. CP does not exist in d9d yet.
-*   **LoRA on split projections**: A row-parallel projection needs an all-reduce of the low-rank activations. It needs PEFT layers that know tensor parallelism, so it waits for a user who needs it.
-*   **Weight concatenation once per region**: The primitives could concatenate the weights of a region once for all its microbatches. The copies cost at most 2% at 16k tokens, so this waits for a profile that shows it.
+*   **LoRA with tensor parallelism**: `LoRALinear` is not an `nn.Linear`, so `enable_tensor_parallel()` rejects every projection with an adapter. It needs PEFT layers that know tensor parallelism, so it waits for a user who needs it.
+*   **Weights of one call next to each other**: The runtime gathers the weights of a layer into one buffer. If it placed q, k and v next to each other, the call could take a view instead of a copy. The copies cost at most 2% at 16k tokens, so this waits for a profile that shows it.
+*   **One gathered bucket per layer**: A bucket could hold parameters with different replica dimensions, because they share the gather. It would save one all-gather per layer.
 *   **Freeing communication resources**: `SleepTag.COMMS` should free the symmetric memory and the NCCL buffers. PyTorch has no public API to free the workspace and the group registrations of the fused operations. Freeing them would also let a process create its groups again with asynchronous communication.
 *   **Asynchronous communication between nodes**: Symmetric memory over NVSHMEM could overlap the communication of groups that span nodes. The fused operations of PyTorch need CUDA peer access today.
 *   **Default thresholds**: Measured defaults per GPU could replace `None` once real runs calibrate them.
