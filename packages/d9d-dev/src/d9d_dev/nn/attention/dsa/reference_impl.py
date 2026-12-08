@@ -154,3 +154,35 @@ def indexer_kl(
     log_p = scores.masked_fill(empty, 0.0).log_softmax(-1)
     kl = torch.special.xlogy(target, target) - target * log_p.masked_fill(target == 0, 0.0)
     return kl.sum() / scores.shape[:2].numel()
+
+
+def pool_kl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    blocks: torch.Tensor,
+    starts: torch.Tensor,
+    teacher_q: torch.Tensor,
+    teacher_k: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Returns the mean KL from the teacher's attention mass on each selected pool to the indexer's distribution."""
+    total = q.new_zeros((), dtype=torch.float32)
+    seq = q.size(1)
+    for start in range(0, seq, 1024):
+        rows = slice(start, start + 1024)
+        ids = blocks[0, rows]
+        valid = ids >= 0
+        safe = ids.clamp_min(0).long()
+        dots = torch.einsum("rhd,rcd->rhc", q[0, rows].float(), k[0].float()[safe])
+        scores = (dots.relu() * weights[0, rows, :, None].float()).sum(1) * q.size(-1) ** -0.5
+        with torch.no_grad():
+            tokens = starts[safe][..., None] + torch.arange(4)
+            logits = torch.einsum("rhd,rcthd->rhct", teacher_q[0, rows].float(), teacher_k[0].float()[tokens]) * scale
+            logits = logits.masked_fill(~valid[:, None, :, None], -torch.inf).flatten(2)
+            empty = logits.isneginf().all(-1, keepdim=True)
+            probs = logits.masked_fill(empty, 0.0).softmax(-1).masked_fill(empty, 0.0)
+            target = probs.unflatten(-1, (-1, 4)).sum(-1).mean(1)
+        log_p = scores.masked_fill(~valid, -torch.inf).masked_fill(~valid.any(-1, keepdim=True), 0.0).log_softmax(-1)
+        total = total + (torch.special.xlogy(target, target) - target * log_p.masked_fill(target == 0, 0.0)).sum()
+    return total / seq
