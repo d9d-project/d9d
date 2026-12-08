@@ -28,6 +28,13 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Supports optional [QK Normalization](https://arxiv.org/abs/2302.05442).
 *   Supports optional sigmoid output gating.
 
+A producer can share its projected K/V with later layers, as in [Gemma 4](https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma4/modeling_gemma4.py). Construct each consumer with `reuse_kv=True`. Pass the last producer's pair for the same attention type, positions and packed batch. Consumers have their own query and output projections. Gradients from every consumer flow back to the producer's K/V projections.
+
+```python
+x, kv = producer(x, rope, pack, return_kv=True)
+x = consumer(x, rope, pack, shared_kv=kv)
+```
+
 ### Multi-Head Latent Attention
 
 `MultiHeadLatentAttention` implements Multi-Head Latent Attention (MLA) from [DeepSeek-V2](https://arxiv.org/abs/2405.04434).
