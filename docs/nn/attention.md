@@ -88,6 +88,14 @@ uv run python -m d9d_dev.nn.attention.benchmark --layer dsa --seq 262144 --budge
 
 When the budget covers all blocks, routing enumerates the completed blocks within each document. On the selected path, the GQA layer and the KL teacher reuse the same token indices. Devices and dtypes outside the fused attention path use chunked PyTorch operations on selected keys.
 
+### MiniMax Sparse Attention
+
+`MiniMaxSparseAttention` selects historical blocks of `block_size` tokens independently for each KV group, using the largest token score in each block. `num_blocks` counts blocks, and the current causal block always takes one of them. `return_indexer_loss=True` returns the projected output and the mean token-level KL. `indexer_warmup=True` returns dense GQA outputs and the full-history KL for joint training. [MiniMax Sparse Attention](https://arxiv.org/html/2606.13392v1#S3.SS2)
+
+When every document fits within `num_blocks` blocks, the layer uses causal GQA and skips routing. Selected attention uses a chunked PyTorch implementation on devices or dtypes outside the fused path.
+
+### DeepSeek-V4 Compressed Attention
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

@@ -1,7 +1,12 @@
+from __future__ import annotations
+
 import dataclasses
-from typing import Literal, Protocol, overload
+from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 import torch
+
+if TYPE_CHECKING:
+    from .sdpa import AttentionWindow
 
 
 @dataclasses.dataclass
@@ -25,6 +30,26 @@ class VarlenMetadata:
         """Returns the segment index of each token in the packed row."""
         positions = torch.arange(seq_len, device=self.cu_seqlens.device)
         return torch.bucketize(positions, self.cu_seqlens[1:-1], right=True)
+
+
+class KeySelection(Protocol):
+    """Protocol for a selection of keys that attends to the projected queries, keys and values of a layer."""
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        scale: float,
+        varlen: VarlenMetadata | None,
+        window: AttentionWindow,
+    ) -> torch.Tensor:
+        """Attends each query to its selected keys within its segment and window.
+
+        Returns:
+            The attended values. Shape: ``(batch, seq_len, num_heads, head_dim)``.
+        """
+        ...
 
 
 class SparseAttention(Protocol):
