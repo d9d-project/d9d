@@ -10,8 +10,8 @@ class OfflinePipelineExecutor(PipelineSchedule[Any, Any, Any]):
     """Executor that runs the model immediately without pipeline parallelism.
 
     This schedule treats the model as a single stage. It runs the forward pass, and optionally the
-    backward pass, for every microbatch in the pack. It serves single-device runs through the pipeline
-    API.
+    backward pass, for every microbatch in the pack. It serves runs without pipeline parallelism through
+    the pipeline API.
     """
 
     def __init__(self, model: nn.Module, do_backward: bool):

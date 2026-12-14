@@ -53,7 +53,7 @@ class PipeliningConfig(BaseModel):
     """Configuration for pipeline parallelism orchestration.
 
     Attributes:
-        schedule: The pipeline schedule configuration.
+        schedule: The pipeline schedule configuration. It is not used without pipeline parallelism.
     """
 
     model_config = ConfigDict(extra="forbid")
