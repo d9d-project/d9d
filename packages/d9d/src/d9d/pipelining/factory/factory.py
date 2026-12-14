@@ -141,9 +141,8 @@ def build_schedule(
     """Constructs the pipeline schedule and instantiates model stages.
 
     With a ``pp_mesh`` of more than one rank, it builds a ``PipelineScheduleExecutor`` with the stages this rank
-    hosts. Without pipeline parallelism, it builds an ``OfflinePipelineExecutor`` that runs the model as one stage
-    and ignores the schedule of ``program_builder``. It runs the forward pass and then the backward pass of each
-    microbatch, so the activations of only one microbatch stay alive.
+    hosts. Otherwise, it builds an ``OfflinePipelineExecutor`` that runs the model as one stage and ignores the
+    schedule.
     The number of microbatches is not fixed here: each step takes it from the pack it receives.
 
     Args:
