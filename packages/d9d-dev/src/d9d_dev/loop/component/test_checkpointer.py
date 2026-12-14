@@ -10,8 +10,8 @@ from d9d.loop.component.job_schedule import JobSchedule
 from d9d.loop.config import CheckpointingConfig, GarbageCollectionConfig, JobScheduleConfig, StepActionSpecial
 from d9d.loop.event import EventBus
 from d9d.loop.event.catalogue import (
-    EVENT_TRAIN_CHECKPOINT_SAVE_POST,
-    EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
+    EVENT_CHECKPOINT_SAVE_POST,
+    EVENT_CHECKPOINT_SAVE_PRE,
     EventCheckpointSaveContext,
 )
 from d9d.parallel import parallelize_fsdp
@@ -44,8 +44,6 @@ def _build_checkpointer(
         gc=ManualGarbageCollector(GarbageCollectionConfig(period_steps=StepActionSpecial.disable), schedule),
         run_name=None,
         event_bus=event_bus,
-        event_save_pre=EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
-        event_save_post=EVENT_TRAIN_CHECKPOINT_SAVE_POST,
     )
 
 
@@ -94,8 +92,8 @@ def test_checkpoint_save_events(dist_ctx_factory, shared_tmp_dir):
         draws.append(torch.rand(1))
 
     event_bus = EventBus()
-    event_bus.subscribe(EVENT_TRAIN_CHECKPOINT_SAVE_PRE, lambda ctx: _on_save("pre", ctx))
-    event_bus.subscribe(EVENT_TRAIN_CHECKPOINT_SAVE_POST, lambda ctx: _on_save("post", ctx))
+    event_bus.subscribe(EVENT_CHECKPOINT_SAVE_PRE, lambda ctx: _on_save("pre", ctx))
+    event_bus.subscribe(EVENT_CHECKPOINT_SAVE_POST, lambda ctx: _on_save("post", ctx))
 
     schedule = JobSchedule(config=JobScheduleConfig(total_steps=3), stream=_FakeStream())
     checkpointer = _build_checkpointer(

@@ -48,12 +48,12 @@ trainer:
 
 ## Events
 
-The loop triggers two events around each save, on every rank. Their context holds the directory of the checkpoint and its step.
+The job triggers two events around each save, on every rank. Their context holds the directory of the checkpoint and its step.
 
-*   **`EVENT_TRAIN_CHECKPOINT_SAVE_PRE`**: Before the save. The oldest checkpoints still exist.
-*   **`EVENT_TRAIN_CHECKPOINT_SAVE_POST`**: After all ranks have saved the checkpoint and the main process has deleted the oldest checkpoints.
+*   **`EVENT_CHECKPOINT_SAVE_PRE`**: Before the save. The oldest checkpoints still exist.
+*   **`EVENT_CHECKPOINT_SAVE_POST`**: After all ranks have saved the checkpoint and the main process has deleted the oldest checkpoints.
 
-An inference job triggers `EVENT_INFERENCE_CHECKPOINT_SAVE_PRE` and `EVENT_INFERENCE_CHECKPOINT_SAVE_POST` instead.
+Training and inference jobs trigger the same events.
 
 This task copies each checkpoint to remote storage in the background. With `num_to_keep`, a save can delete the checkpoint that is still being copied. So the task waits for the copy before the next save:
 
@@ -64,8 +64,8 @@ from pathlib import Path
 from d9d.loop.control import FinalizeContext, RegisterTaskEventsContext, TrainTask
 from d9d.loop.event import subscribe, subscribe_annotated
 from d9d.loop.event.catalogue import (
-    EVENT_TRAIN_CHECKPOINT_SAVE_POST,
-    EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
+    EVENT_CHECKPOINT_SAVE_POST,
+    EVENT_CHECKPOINT_SAVE_PRE,
     EventCheckpointSaveContext,
 )
 
@@ -84,12 +84,12 @@ class UploadingTask(TrainTask):
         self._is_main_process = context.dist_context.is_main_process
         subscribe_annotated(context.event_bus, self)
 
-    @subscribe(EVENT_TRAIN_CHECKPOINT_SAVE_PRE)
+    @subscribe(EVENT_CHECKPOINT_SAVE_PRE)
     def _wait_for_upload(self, ctx: EventCheckpointSaveContext) -> None:
         if self._upload is not None:
             self._upload.result()
 
-    @subscribe(EVENT_TRAIN_CHECKPOINT_SAVE_POST)
+    @subscribe(EVENT_CHECKPOINT_SAVE_POST)
     def _start_upload(self, ctx: EventCheckpointSaveContext) -> None:
         # Every rank sees the whole checkpoint directory, so one rank copies it.
         if self._is_main_process:

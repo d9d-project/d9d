@@ -40,8 +40,6 @@ from ..event.catalogue.common import (
     EventStepContext,
 )
 from ..event.catalogue.inference import (
-    EVENT_INFERENCE_CHECKPOINT_SAVE_POST,
-    EVENT_INFERENCE_CHECKPOINT_SAVE_PRE,
     EVENT_INFERENCE_CONFIG_STARTED,
     EVENT_INFERENCE_DATA_STREAM_READY,
     EVENT_INFERENCE_FINISHED,
@@ -162,8 +160,6 @@ class InferenceConfigurator:
             gc=gc,
             run_name=None,
             event_bus=event_bus,
-            event_save_pre=EVENT_INFERENCE_CHECKPOINT_SAVE_PRE,
-            event_save_post=EVENT_INFERENCE_CHECKPOINT_SAVE_POST,
         )
 
         profiler = JobProfiler(dist_context=dist_context, schedule=schedule, config=self._parameters.profiling)

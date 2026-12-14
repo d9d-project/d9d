@@ -1,4 +1,4 @@
-"""Event contexts shared by the training and inference loops."""
+"""Events and event contexts shared by the training and inference loops."""
 
 import dataclasses
 from pathlib import Path
@@ -8,6 +8,8 @@ from torch import nn
 
 from d9d.data import MicrobatchPackStream
 from d9d.dist_context import DistributedContext
+
+from ..core import Event
 
 if TYPE_CHECKING:
     from ...component import JobSchedule
@@ -68,3 +70,10 @@ class EventCheckpointSaveContext:
 
     path: Path
     step: int
+
+
+EVENT_CHECKPOINT_SAVE_PRE = Event[EventCheckpointSaveContext](id="checkpoint_save.pre")
+"""Triggered on every rank before a checkpoint is saved and before the oldest checkpoints are deleted."""
+
+EVENT_CHECKPOINT_SAVE_POST = Event[EventCheckpointSaveContext](id="checkpoint_save.post")
+"""Triggered on every rank after all ranks have saved the checkpoint and the oldest checkpoints are deleted."""

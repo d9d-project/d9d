@@ -76,7 +76,7 @@ The loop runs until it reaches `JobSchedule.total_steps`, as in [training](./tra
 
 4.  **Checkpointing**:
     *   If configured, the engine saves the *progress* of the job. A restarted job then skips the data it already processed.
-    *   Triggers the `EVENT_INFERENCE_CHECKPOINT_SAVE_PRE` event before the save and the `EVENT_INFERENCE_CHECKPOINT_SAVE_POST` event after it.
+    *   Triggers the `EVENT_CHECKPOINT_SAVE_PRE` event before the save and the `EVENT_CHECKPOINT_SAVE_POST` event after it.
 
 ### 3. Finalization
 

@@ -1,6 +1,8 @@
 """Events that the training and inference loops trigger, and their contexts."""
 
 from .common import (
+    EVENT_CHECKPOINT_SAVE_POST,
+    EVENT_CHECKPOINT_SAVE_PRE,
     EventCheckpointSaveContext,
     EventConfigurationStartedContext,
     EventDataStreamReadyContext,
@@ -8,8 +10,6 @@ from .common import (
     EventStepContext,
 )
 from .inference import (
-    EVENT_INFERENCE_CHECKPOINT_SAVE_POST,
-    EVENT_INFERENCE_CHECKPOINT_SAVE_PRE,
     EVENT_INFERENCE_CONFIG_STARTED,
     EVENT_INFERENCE_DATA_STREAM_READY,
     EVENT_INFERENCE_FINISHED,
@@ -23,8 +23,6 @@ from .inference import (
     EventInferenceReadyContext,
 )
 from .train import (
-    EVENT_TRAIN_CHECKPOINT_SAVE_POST,
-    EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
     EVENT_TRAIN_CONFIG_STARTED,
     EVENT_TRAIN_DATA_STREAM_READY,
     EVENT_TRAIN_FINISHED,
@@ -50,8 +48,8 @@ from .train import (
 )
 
 __all__ = [
-    "EVENT_INFERENCE_CHECKPOINT_SAVE_POST",
-    "EVENT_INFERENCE_CHECKPOINT_SAVE_PRE",
+    "EVENT_CHECKPOINT_SAVE_POST",
+    "EVENT_CHECKPOINT_SAVE_PRE",
     "EVENT_INFERENCE_CONFIG_STARTED",
     "EVENT_INFERENCE_DATA_STREAM_READY",
     "EVENT_INFERENCE_FINISHED",
@@ -61,8 +59,6 @@ __all__ = [
     "EVENT_INFERENCE_READY",
     "EVENT_INFERENCE_STEP_POST",
     "EVENT_INFERENCE_STEP_PRE",
-    "EVENT_TRAIN_CHECKPOINT_SAVE_POST",
-    "EVENT_TRAIN_CHECKPOINT_SAVE_PRE",
     "EVENT_TRAIN_CONFIG_STARTED",
     "EVENT_TRAIN_DATA_STREAM_READY",
     "EVENT_TRAIN_FINISHED",
