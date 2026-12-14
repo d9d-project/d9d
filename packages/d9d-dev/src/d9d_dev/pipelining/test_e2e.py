@@ -24,6 +24,7 @@ from d9d_autograd_dev.split_backward.definitions import (
     register_grad_hooks,
 )
 
+from d9d_dev.nn.helper.tolerances import forward_tolerance_for
 from d9d_dev.pipelining.definitions import PipelineModel
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
@@ -198,3 +199,42 @@ def test_e2e_local(freeze_w1: bool):
 
     assert torch.allclose(model.w2.grad, snapshot[0]["w2"], rtol=1e-3)
     assert torch.allclose(model.w3.grad, snapshot[0]["w3"], rtol=1e-3)
+
+
+@pytest.mark.distributed
+def test_e2e_without_pipeline_parallelism(dist_ctx_factory):
+    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8))
+    x, y = build_inputs(x_with_grad=False)
+    model = build_model(PipelineModel)
+    snapshot = _do_standard_backward([model], x, y)
+
+    events = []
+
+    def _loss_fn(result: Transfer, microbatch_idx: int):
+        events.append(("forward", microbatch_idx))
+        loss = result.x.sum()
+        loss.register_hook(lambda grad: events.append(("backward", microbatch_idx)))
+        return loss
+
+    # The default schedule runs all forward passes first. Without pipeline parallelism, d9d does not use it.
+    schedule_info, modules = build_schedule(
+        pp_mesh=dist_ctx.mesh_for(BASE_DOMAIN)[BaseDim.PP],
+        program_builder=build_program_builder(PipelineScheduleGPipeConfig()),
+        model_provider=lambda stage_info: model,
+    )
+
+    assert modules == {0: model}
+    assert schedule_info.has_first_stage
+    assert schedule_info.has_last_stage
+
+    n_microbatches = 4
+    schedule_info.schedule.step(
+        inputs_microbatches=tuple(Transfer(x=x_mb) for x_mb in torch.tensor_split(x, n_microbatches, dim=0)),
+        shared_microbatches=tuple(Shared(y=y_mb) for y_mb in torch.tensor_split(y, n_microbatches, dim=0)),
+        handler=FunctionStepHandler(_loss_fn),
+    )
+
+    assert events == [event for i in range(n_microbatches) for event in [("forward", i), ("backward", i)]]
+    tolerance = forward_tolerance_for(torch.float32)
+    for param, name in [(model.w1, "w1"), (model.w2, "w2"), (model.w3, "w3")]:
+        torch.testing.assert_close(param.grad, snapshot[0][name], atol=tolerance.atol, rtol=tolerance.rtol)

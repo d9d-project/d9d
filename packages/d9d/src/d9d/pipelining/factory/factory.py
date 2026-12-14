@@ -140,13 +140,15 @@ def build_schedule(
 ) -> tuple[PipelineScheduleInfo, dict[int, nn.Module]]:
     """Constructs the pipeline schedule and instantiates model stages.
 
-    With ``pp_mesh``, it builds a ``PipelineScheduleExecutor`` with the stages this rank hosts.
-    Without it, it builds an ``OfflinePipelineExecutor`` that runs the model directly.
+    With a ``pp_mesh`` of more than one rank, it builds a ``PipelineScheduleExecutor`` with the stages this rank
+    hosts. Without pipeline parallelism, it builds an ``OfflinePipelineExecutor`` that runs the model as one stage
+    and ignores the schedule of ``program_builder``. It runs the forward pass and then the backward pass of each
+    microbatch, so the activations of only one microbatch stay alive.
     The number of microbatches is not fixed here: each step takes it from the pack it receives.
 
     Args:
-        pp_mesh: The one-dimensional pipeline-parallel mesh, or ``None`` to run the model without
-            distribution.
+        pp_mesh: The one-dimensional pipeline-parallel mesh. ``None`` or a mesh of one rank runs the model
+            without pipeline parallelism.
         program_builder: The builder of the schedule programs. Use ``build_program_builder`` for a built-in
             schedule, or pass your own ``PipelineProgramBuilder``.
         model_provider: A factory function that accepts stage info and returns the ``nn.Module``
@@ -159,14 +161,14 @@ def build_schedule(
     Raises:
         ValueError: If ``pp_mesh`` has more than one dimension.
     """
-    if pp_mesh is None:
-        return _build_schedule_local(program_builder=program_builder, model_provider=model_provider)
-
-    if pp_mesh.ndim != 1:
+    if pp_mesh is not None and pp_mesh.ndim != 1:
         raise ValueError(
             f"pp_mesh must have one dimension, but pp_mesh.ndim ({pp_mesh.ndim}). Pass the pipeline-parallel "
             'dimension only, e.g. mesh["pp"].'
         )
+
+    if pp_mesh is None or pp_mesh.size() == 1:
+        return _build_schedule_local(program_builder=program_builder, model_provider=model_provider)
 
     return _build_schedule_distributed(
         pp_mesh=pp_mesh,

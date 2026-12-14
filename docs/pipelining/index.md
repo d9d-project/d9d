@@ -201,6 +201,8 @@ class MyModelChunk(
 | `{"schedule": "zero_bubble_v"}`                                       | [Zero Bubble V](https://arxiv.org/abs/2401.10241). Hosts 2 stages per rank in a V shape. Splits the backward pass into input-gradient and weight-gradient parts.                                                  |
 | `{"schedule": "dual_pipe_v"}`                                         | [DualPipeV](https://github.com/deepseek-ai/DualPipe). A bidirectional schedule that hosts 2 stages per rank in a V shape and pairs forward and backward passes of different microbatches.                         |
 
+Without pipeline parallelism, i.e. with a `pp` size of 1, d9d does not use the schedule. It runs the model as one stage and runs the forward pass and then the backward pass of each microbatch.
+
 Some schedules limit the number of microbatches per step:
 
 *   `dual_pipe_v` needs at least `2 * pp_size` microbatches.
