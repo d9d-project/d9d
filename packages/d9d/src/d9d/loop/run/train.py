@@ -49,6 +49,8 @@ from ..event.catalogue.common import (
     EventStepContext,
 )
 from ..event.catalogue.train import (
+    EVENT_TRAIN_CHECKPOINT_SAVE_POST,
+    EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
     EVENT_TRAIN_CONFIG_STARTED,
     EVENT_TRAIN_DATA_STREAM_READY,
     EVENT_TRAIN_FINISHED,
@@ -207,6 +209,9 @@ class TrainingConfigurator:
             config=self._parameters.checkpointing,
             gc=gc,
             run_name=self._parameters.run.name,
+            event_bus=event_bus,
+            event_save_pre=EVENT_TRAIN_CHECKPOINT_SAVE_PRE,
+            event_save_post=EVENT_TRAIN_CHECKPOINT_SAVE_POST,
         )
 
         profiler = JobProfiler(dist_context=dist_context, schedule=schedule, config=self._parameters.profiling)

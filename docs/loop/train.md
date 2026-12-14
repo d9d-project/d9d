@@ -117,6 +117,7 @@ The loop runs until it reaches `JobSchedule.total_steps` (see [Data Loading](./i
 
 8.  **Checkpointing**
     *   If the step matches `checkpointing.period_steps` or is the last step, the trainer saves a checkpoint. This is a global barrier. See [Checkpointing](./checkpointing.md).
+    *   Triggers the `EVENT_TRAIN_CHECKPOINT_SAVE_PRE` event before the save and the `EVENT_TRAIN_CHECKPOINT_SAVE_POST` event after it.
 
 ### 3. Finalization
 

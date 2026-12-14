@@ -9,8 +9,11 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.profiler import record_function
 
 from d9d.dist_context import DistributedContext
+from d9d.rng import fork_rng_child
 
 from ..config import CheckpointingConfig
+from ..event import Event, EventBus
+from ..event.catalogue.common import EventCheckpointSaveContext
 from .garbage_collector import ManualGarbageCollector
 from .job_schedule import JobSchedule
 
@@ -30,7 +33,8 @@ class StateCheckpointer:
     """Lifecycle manager for distributed training checkpoints.
 
     It saves and loads the job state with PyTorch Distributed Checkpoint (DCP). It names checkpoints
-    by step, keeps only the latest ones and synchronizes the ranks around each save and load.
+    by step, keeps only the latest ones and synchronizes the ranks around each save and load. It triggers
+    an event before and after each save.
     """
 
     def __init__(
@@ -40,6 +44,9 @@ class StateCheckpointer:
         config: CheckpointingConfig,
         gc: ManualGarbageCollector,
         run_name: str | None,
+        event_bus: EventBus,
+        event_save_pre: Event[EventCheckpointSaveContext],
+        event_save_post: Event[EventCheckpointSaveContext],
     ):
         """Constructs the ``StateCheckpointer`` object.
 
@@ -49,10 +56,16 @@ class StateCheckpointer:
             config: The checkpointing configuration.
             gc: The garbage collector used to free memory around checkpoint I/O.
             run_name: The run name to append to the save directory. ``None`` uses the save directory as is.
+            event_bus: The event bus that triggers the save events.
+            event_save_pre: The event to trigger before each save.
+            event_save_post: The event to trigger after each save.
         """
         self._dist_context = dist_context
         self._schedule = schedule
         self._gc = gc
+        self._event_bus = event_bus
+        self._event_save_pre = event_save_pre
+        self._event_save_post = event_save_post
 
         if run_name:
             self._save_dir = config.save_dir / run_name
@@ -93,9 +106,15 @@ class StateCheckpointer:
             shutil.rmtree(delete_dir)
 
     def _checkpoint(self, state: Stateful):
-        with record_function("Checkpoint Save"):
-            next_checkpoint_id = self._next_checkpoint_id()
+        next_checkpoint_id = self._next_checkpoint_id()
+        event_context = EventCheckpointSaveContext(path=next_checkpoint_id, step=self._schedule.current_step)
 
+        # The save runs outside the fork of any step, so fork per step to give the events of each save their own seed.
+        with (
+            record_function("Checkpoint Save"),
+            fork_rng_child("checkpoint", self._schedule.current_step),
+            self._event_bus.bounded(self._event_save_pre, self._event_save_post, event_context),
+        ):
             logger.info("Freeing up memory before checkpointing")
             self._free_memory()
             logger.info("Waiting for world before saving checkpoint")
@@ -116,6 +135,9 @@ class StateCheckpointer:
 
     def checkpoint_if_needed(self, state: Stateful):
         """Saves a checkpoint if the current step matches the configured period or is the last step.
+
+        It triggers the pre-save event before the save. It triggers the post-save event after all ranks have saved
+        the checkpoint and the oldest checkpoints are deleted.
 
         Args:
             state: The ``Stateful`` object to save.

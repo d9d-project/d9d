@@ -4,6 +4,7 @@ import dataclasses
 
 from ..core import Event
 from .common import (
+    EventCheckpointSaveContext,
     EventConfigurationStartedContext,
     EventDataStreamReadyContext,
     EventModelStagesReadyContext,
@@ -52,3 +53,12 @@ EVENT_INFERENCE_FORWARD_POST = Event[EventStepContext](id="inference.forward.pos
 
 EVENT_INFERENCE_FINISHED = Event[EventInferenceFinishedContext](id="inference.finished")
 """Triggered when the entire inference execution loop finishes successfully."""
+
+
+# Checkpoint Events
+
+EVENT_INFERENCE_CHECKPOINT_SAVE_PRE = Event[EventCheckpointSaveContext](id="inference.checkpoint_save.pre")
+"""Triggered on every rank before a checkpoint is saved and before the oldest checkpoints are deleted."""
+
+EVENT_INFERENCE_CHECKPOINT_SAVE_POST = Event[EventCheckpointSaveContext](id="inference.checkpoint_save.post")
+"""Triggered on every rank after all ranks have saved the checkpoint and the oldest checkpoints are deleted."""

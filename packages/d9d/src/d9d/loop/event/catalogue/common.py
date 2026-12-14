@@ -1,6 +1,7 @@
 """Event contexts shared by the training and inference loops."""
 
 import dataclasses
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -54,3 +55,16 @@ class EventModelStagesReadyContext:
     """
 
     modules: dict[int, nn.Module]
+
+
+@dataclasses.dataclass(kw_only=True)
+class EventCheckpointSaveContext:
+    """Context provided around the save of a checkpoint.
+
+    Attributes:
+        path: The directory of the checkpoint, ``<save_dir>/save-<step>`` or ``<save_dir>/<run.name>/save-<step>``.
+        step: The number of completed steps that the checkpoint holds.
+    """
+
+    path: Path
+    step: int

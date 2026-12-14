@@ -8,6 +8,7 @@ from d9d.tracker import TrackerWriter
 from ...sleep import SleepTag
 from ..core import Event
 from .common import (
+    EventCheckpointSaveContext,
     EventConfigurationStartedContext,
     EventDataStreamReadyContext,
     EventModelStagesReadyContext,
@@ -122,3 +123,12 @@ EVENT_TRAIN_WAKE_PRE = Event[EventSleepContext](id="train.wake.pre")
 
 EVENT_TRAIN_WAKE_POST = Event[EventSleepContext](id="train.wake.post")
 """Triggered after every selected subsystem has been restored to GPU."""
+
+
+# Checkpoint Events
+
+EVENT_TRAIN_CHECKPOINT_SAVE_PRE = Event[EventCheckpointSaveContext](id="train.checkpoint_save.pre")
+"""Triggered on every rank before a checkpoint is saved and before the oldest checkpoints are deleted."""
+
+EVENT_TRAIN_CHECKPOINT_SAVE_POST = Event[EventCheckpointSaveContext](id="train.checkpoint_save.post")
+"""Triggered on every rank after all ranks have saved the checkpoint and the oldest checkpoints are deleted."""
