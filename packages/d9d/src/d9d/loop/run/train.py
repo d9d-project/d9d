@@ -207,6 +207,7 @@ class TrainingConfigurator:
             config=self._parameters.checkpointing,
             gc=gc,
             run_name=self._parameters.run.name,
+            event_bus=event_bus,
         )
 
         profiler = JobProfiler(dist_context=dist_context, schedule=schedule, config=self._parameters.profiling)

@@ -46,6 +46,65 @@ trainer:
     num_to_keep: 2
 ```
 
+## Events
+
+The job triggers two events around each save, on every rank. Their context holds the directory of the checkpoint and its step.
+
+*   **`EVENT_CHECKPOINT_SAVE_PRE`**: Before the save. The oldest checkpoints still exist.
+*   **`EVENT_CHECKPOINT_SAVE_POST`**: After all ranks have saved the checkpoint and the main process has deleted the oldest checkpoints.
+
+Training and inference jobs trigger the same events.
+
+This task copies each checkpoint to remote storage in the background. With `num_to_keep`, a save can delete the checkpoint that is still being copied. So the task waits for the copy before the next save:
+
+```python
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+from d9d.loop.control import FinalizeContext, RegisterTaskEventsContext, TrainTask
+from d9d.loop.event import subscribe, subscribe_annotated
+from d9d.loop.event.catalogue import (
+    EVENT_CHECKPOINT_SAVE_POST,
+    EVENT_CHECKPOINT_SAVE_PRE,
+    EventCheckpointSaveContext,
+)
+
+
+def upload_to_storage(path: Path) -> None:
+    ...  # Copies the directory to your remote storage.
+
+
+class UploadingTask(TrainTask):
+    def __init__(self):
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._upload: Future | None = None
+        self._is_main_process = False
+
+    def register_events(self, context: RegisterTaskEventsContext) -> None:
+        self._is_main_process = context.dist_context.is_main_process
+        subscribe_annotated(context.event_bus, self)
+
+    @subscribe(EVENT_CHECKPOINT_SAVE_PRE)
+    def _wait_for_upload(self, ctx: EventCheckpointSaveContext) -> None:
+        if self._upload is not None:
+            self._upload.result()
+
+    @subscribe(EVENT_CHECKPOINT_SAVE_POST)
+    def _start_upload(self, ctx: EventCheckpointSaveContext) -> None:
+        # Every rank sees the whole checkpoint directory, so one rank copies it.
+        if self._is_main_process:
+            self._upload = self._executor.submit(upload_to_storage, ctx.path)
+
+    def finalize(self, ctx: FinalizeContext) -> None:
+        self._executor.shutdown(wait=True)
+
+    def build_forward_inputs(self, ctx):
+        ...  # Task logic
+
+    def compute_loss(self, ctx):
+        ...  # Task logic
+```
+
 ## Resuming
 
 At the start, every rank looks for the latest `save-<step>` in the directory of the job and loads it. If there is none, the job starts from the first step. After a load, the job continues as follows:

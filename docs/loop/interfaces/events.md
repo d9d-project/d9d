@@ -88,26 +88,25 @@ You can define and trigger your own events in custom logic.
 
 ```python
 import dataclasses
-from pathlib import Path
 
 from d9d.loop.event import Event, EventBus
 
 
 @dataclasses.dataclass(kw_only=True)
-class CheckpointContext:
+class EvaluationFinishedContext:
     step: int
-    path: Path
+    accuracy: float
 
 
 # Define a new event.
-EVENT_CHECKPOINT_SAVED = Event[CheckpointContext](id="user.checkpoint_saved")
+EVENT_EVALUATION_FINISHED = Event[EvaluationFinishedContext](id="user.evaluation_finished")
 
 
 # Trigger it from your task.
 def process_something(bus: EventBus):
     bus.trigger(
-        EVENT_CHECKPOINT_SAVED,
-        CheckpointContext(step=1000, path=Path("/checkpoints/step_1000")),
+        EVENT_EVALUATION_FINISHED,
+        EvaluationFinishedContext(step=1000, accuracy=0.92),
     )
 ```
 
