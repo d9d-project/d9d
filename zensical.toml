@@ -131,6 +131,7 @@ nav = [
         "kernel/attention_merge.md",
         "kernel/linear_cross_entropy.md",
         "kernel/rms_norm.md",
+        "kernel/sparse_attention.md",
     ] },
 ]
 
