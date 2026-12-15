@@ -28,6 +28,13 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Supports optional [QK Normalization](https://arxiv.org/abs/2302.05442).
 *   Supports optional sigmoid output gating.
 
+To share projected keys and values across layers (as in Gemma 4), call the producing `GroupedQueryAttention` with `return_kv=True` and pass the returned `KeyValueStates` to one or more downstream `SharedKeyValueAttention` layers. Consumers own only their query, optional gate and output projections; gradients flow back into the producer's key and value projections. Both producer and consumer must sit on the same pipeline stage.
+
+```python
+x, kv = producer(x, rope, varlen, return_kv=True)
+x = consumer(x, rope, varlen, shared_kv=kv)
+```
+
 ### Multi-Head Latent Attention
 
 `MultiHeadLatentAttention` implements Multi-Head Latent Attention (MLA) from [DeepSeek-V2](https://arxiv.org/abs/2405.04434).
