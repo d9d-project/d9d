@@ -1,3 +1,5 @@
+from typing import Literal, overload
+
 import torch
 from torch import nn
 
@@ -26,16 +28,30 @@ class LowRankProjection(nn.Module):
         self.norm = RMSNorm(bottleneck, eps=norm_eps)
         self.up_proj = nn.Linear(bottleneck, out_features, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @overload
+    def forward(self, x: torch.Tensor, *, return_latent: Literal[False] = False) -> torch.Tensor: ...
+
+    @overload
+    def forward(self, x: torch.Tensor, *, return_latent: Literal[True]) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def forward(
+        self, x: torch.Tensor, *, return_latent: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Applies the low-rank projection to the inputs.
 
         Args:
             x: Input tensor. Shape: ``(..., in_features)``.
+            return_latent: If ``True``, also returns the normalized intermediate bottleneck tensor.
 
         Returns:
-            Projected output tensor. Shape: ``(..., out_features)``.
+            Projected output tensor of shape ``(..., out_features)``, or ``(output, latent)`` when
+            ``return_latent`` is ``True``.
         """
-        return self.up_proj(self.norm(self.down_proj(x)))
+        latent = self.norm(self.down_proj(x))
+        out = self.up_proj(latent)
+        if return_latent:
+            return out, latent
+        return out
 
     def reset_parameters(self):
         """Resets module parameters."""
