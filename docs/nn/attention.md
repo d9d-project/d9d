@@ -60,6 +60,13 @@ out, kl = result.output, result.indexer_loss
 *   `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` with `output` and the mean block-level KL `indexer_loss`.
 *   `indexer_loss(...)` runs dense warm-up distillation against all complete blocks in each query's causal history.
 
+### MiniMax Sparse Attention
+
+`MiniMaxSparseAttention` selects historical blocks of `block_size` tokens independently for each KV group using the maximum token dot product in each block. Each query always includes its current causal block and up to `num_blocks - 1` earlier blocks.
+
+*   When every document fits within `block_size * num_blocks` tokens, attention falls back to the configured dense SDPA backend while preserving cross-rank FSDP collective symmetry.
+*   `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` with the per-KV-group token-level KL `indexer_loss`; pass `indexer_warmup=True` for joint dense training with full-history KL.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:
