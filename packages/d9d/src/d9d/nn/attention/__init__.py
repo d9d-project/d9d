@@ -3,7 +3,10 @@
 from .grouped_query import GroupedQueryAttention
 from .multi_head_latent import LowRankProjection, MultiHeadLatentAttention
 from .sparse import (
+    CompressedIndexer,
+    CompressedSparseAttention,
     GroupedQuerySparseAttention,
+    HierarchicalCompressedAttention,
     IndexRouting,
     LightningIndexer,
     MiniMaxBlockIndexer,
@@ -13,12 +16,16 @@ from .sparse import (
     QwenSparseAttention,
     SparseAttentionOutput,
     SparseIndexer,
+    TokenCompressor,
 )
 from .types import VarlenMetadata
 
 __all__ = [
+    "CompressedIndexer",
+    "CompressedSparseAttention",
     "GroupedQueryAttention",
     "GroupedQuerySparseAttention",
+    "HierarchicalCompressedAttention",
     "IndexRouting",
     "LightningIndexer",
     "LowRankProjection",
@@ -30,5 +37,6 @@ __all__ = [
     "QwenSparseAttention",
     "SparseAttentionOutput",
     "SparseIndexer",
+    "TokenCompressor",
     "VarlenMetadata",
 ]
