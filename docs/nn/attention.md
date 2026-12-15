@@ -106,9 +106,15 @@ A kernel of your own can take extra inputs, e.g. a learned bias per query and he
 
 It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) and requires the `d9d[linear-attention]` extra.
 
+### Kimi Delta Attention
+
+`KimiDeltaAttention` implements [Kimi Delta Attention (KDA)](https://arxiv.org/abs/2510.26692). It is a linear attention layer with a learned per-key-channel decay gate and short causal convolutions.
+
+It uses kernels from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) and requires the `d9d[linear-attention]` extra.
+
 ## Variable-Length Attention
 
-A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` restarts its convolution and its recurrent state at every segment.
+A batch can be one row that concatenates several segments, e.g. the samples of [Sample Concatenation](../data/index.md#sample-concatenation). Pass the segment boundaries to a layer as a `VarlenMetadata` in its `varlen` argument, and the layer keeps the segments separate. Softmax attention layers compute block-diagonal attention. `GatedDeltaNet` and `KimiDeltaAttention` restart their convolution and their recurrent state at every segment.
 
 The batch must contain only this row, and `cu_seqlens[-1]` must equal the row length. The layers do not check this, because the check would wait for the GPU.
 

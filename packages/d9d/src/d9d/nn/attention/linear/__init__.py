@@ -6,10 +6,12 @@ from .gated_deltanet import (
     LogSigmoidDecayGateParameters,
     MambaDecayGateParameters,
 )
+from .kimi_delta import KimiDeltaAttention
 
 __all__ = [
     "AnyDecayGateParameters",
     "GatedDeltaNet",
+    "KimiDeltaAttention",
     "LogSigmoidDecayGateParameters",
     "MambaDecayGateParameters",
 ]
