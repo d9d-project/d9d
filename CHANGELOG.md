@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.33.0 (2026-12-15)
+
+### Bug Fixes
+
+- **loop**: Keep the optimizer state when resuming
+  ([#144](https://github.com/d9d-project/d9d/pull/144),
+  [`6b5482f`](https://github.com/d9d-project/d9d/commit/6b5482f4a7e586e963663f046c8e30929a1d4f0a))
+
+- **pipelining**: Run forward and backward per microbatch without pipeline parallelism
+  ([#206](https://github.com/d9d-project/d9d/pull/206),
+  [`3b67417`](https://github.com/d9d-project/d9d/commit/3b67417ea6c7fb8614721d8a68e478db9294b231))
+
+### Features
+
+- **loop**: Trigger events before and after a checkpoint save
+  ([#205](https://github.com/d9d-project/d9d/pull/205),
+  [`1278d6b`](https://github.com/d9d-project/d9d/commit/1278d6b449e651762bf60a3b4f8bf5d9fbf9116d))
+
+
 ## v0.32.0 (2026-12-07)
 
 ### Features
