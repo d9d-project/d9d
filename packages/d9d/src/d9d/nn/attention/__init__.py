@@ -7,6 +7,8 @@ from .sparse import (
     IndexRouting,
     LightningIndexer,
     MultiHeadLatentSparseAttention,
+    QwenBlockIndexer,
+    QwenSparseAttention,
     SparseAttentionOutput,
     SparseIndexer,
 )
@@ -20,6 +22,8 @@ __all__ = [
     "LowRankProjection",
     "MultiHeadLatentAttention",
     "MultiHeadLatentSparseAttention",
+    "QwenBlockIndexer",
+    "QwenSparseAttention",
     "SparseAttentionOutput",
     "SparseIndexer",
     "VarlenMetadata",
