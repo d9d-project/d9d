@@ -67,6 +67,13 @@ out, kl = result.output, result.indexer_loss
 *   When every document fits within `block_size * num_blocks` tokens, attention falls back to the configured dense SDPA backend while preserving cross-rank FSDP collective symmetry.
 *   `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` with the per-KV-group token-level KL `indexer_loss`; pass `indexer_warmup=True` for joint dense training with full-history KL.
 
+### DeepSeek-V4 Compressed Attention
+
+`CompressedSparseAttention` (CSA) and `HierarchicalCompressedAttention` (HCA) implement shared-KV compressed attention with a local sliding window, learned gated token compression (`TokenCompressor`), per-head attention sinks, trailing interleaved RoPE and grouped low-rank output projections.
+
+*   **CSA** (`CompressedSparseAttention`) pools overlapping four-token windows and pairs them with a `CompressedIndexer` that selects up to `index_top_k` summaries per query. Pass `return_indexer_loss=True` to receive `SparseAttentionOutput` with the auxiliary KL loss.
+*   **HCA** (`HierarchicalCompressedAttention`) pools non-overlapping 128-token windows and attends densely to every completed summary plus the local window.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

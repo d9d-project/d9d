@@ -1,5 +1,11 @@
 """Sparse attention layers, projections and indexers."""
 
+from .compressed import (
+    CompressedIndexer,
+    CompressedSparseAttention,
+    HierarchicalCompressedAttention,
+    TokenCompressor,
+)
 from .dsa import GroupedQuerySparseAttention, MultiHeadLatentSparseAttention
 from .lightning_indexer import LightningIndexer
 from .microblocks import Microblocks
@@ -9,8 +15,11 @@ from .qsa import QwenBlockIndexer, QwenSparseAttention
 from .types import IndexRouting, SparseAttentionOutput, SparseIndexer
 
 __all__ = [
+    "CompressedIndexer",
+    "CompressedSparseAttention",
     "GroupedQueryProjections",
     "GroupedQuerySparseAttention",
+    "HierarchicalCompressedAttention",
     "IndexRouting",
     "LatentAttentionProjections",
     "LatentProjectionOutput",
@@ -23,4 +32,5 @@ __all__ = [
     "QwenSparseAttention",
     "SparseAttentionOutput",
     "SparseIndexer",
+    "TokenCompressor",
 ]
