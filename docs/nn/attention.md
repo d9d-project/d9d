@@ -53,6 +53,25 @@ result = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=T
 out, kl = result.output, result.indexer_loss
 ```
 
+#### Cross-Layer Index Sharing
+
+With [IndexCache](https://arxiv.org/abs/2603.12201), a producing `MultiHeadLatentSparseAttention` layer computes key routing once and shares it with downstream `SharedMultiHeadLatentSparseAttention` consumers. Consumers project their own Q, K and V and distill their attention distributions back into the producer's indexer. Producer and consumers must live on the same pipeline stage and use identical positions and `varlen` boundaries.
+
+```python
+# Sparse training with shared routing
+res = producer(x, rope, varlen, return_indexer_loss=True, return_routing=True)
+x, route = res.output, res.routing
+losses = [res.indexer_loss]
+for consumer in consumers:
+    c_res = consumer(x, rope, varlen, routing=route, return_indexer_loss=True)
+    x = c_res.output
+    losses.append(c_res.indexer_loss)
+
+# Dense warm-up with shared routing
+kl0, warmup_route = producer.indexer_loss(x, rope, varlen, return_routing=True)
+kl1 = consumer.indexer_loss(x_next, rope, varlen, routing=warmup_route)
+```
+
 ### Qwen Sparse Attention
 
 `QwenSparseAttention` routes each query to complete four-token microblocks within its document plus up to three trailing causal tokens from the current incomplete block. `token_budget` counts tokens in complete blocks (must be a positive multiple of 4).
