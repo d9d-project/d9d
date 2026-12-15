@@ -138,17 +138,24 @@ class BackwardPass:
         # The regions run in reverse order, each once: a skipped region would leave a gradient buffer without memory,
         # and a region out of order would reduce gradients that are not complete yet.
         self._next_index = len(regions) - 1
+        self._failed = False
 
     @contextmanager
     def region(self) -> Generator[None, None, None]:
         """Runs the next region in reverse order with its weights, and reduces the complete gradients after it.
 
         Raises:
-            ValueError: If the bound parameters are closed, if the pass already ran all its regions, if the final pass
-                of the step already reduced a bucket of the region, if a gradient buffer of the region belongs to
-                another stream than the current one, or if autograd replaced a gradient instead of accumulating it.
+            ValueError: If the bound parameters are closed, if a region of this pass raised, if the previous pass did
+                not run all its regions, if the pass already ran all its regions, if the final pass of the step already
+                reduced a bucket of the region, if a gradient buffer of the region belongs to another stream than the
+                current one, or if autograd replaced a gradient instead of accumulating it.
         """
         self._bound.require_open()
+        if self._failed:
+            raise ValueError(
+                f"A region of this backward pass of the module ({self._bound.name}) raised. Call zero_grad() and "
+                "start a new pass with backward()."
+            )
         if self._next_index < 0:
             raise ValueError(
                 f"The backward pass of the module ({self._bound.name}) already ran all its regions. Start the next "
@@ -159,15 +166,21 @@ class BackwardPass:
         next_group = self._regions[index - 1].group if index > 0 else None
         writes = self._kind is not BackwardKind.inputs
         if writes:
+            if index == len(self._regions) - 1:
+                self._bound.begin_backward()
             for reduction in region.prepare:
                 reduction.prepare()
-        with nullcontext() if region.group is None else self._bound.weights(region.group, next_group):
-            # Without try: the reductions run only after a successful region.
-            yield
+        try:
+            with nullcontext() if region.group is None else self._bound.weights(region.group, next_group):
+                yield
+        except BaseException:
+            # A failed region leaves partial gradients, which no reduction may read.
+            self._failed = True
+            raise
         self._next_index -= 1
         if not writes:
             return
         for reduction in region.reduce:
             reduction.reduce(self._kind is BackwardKind.final)
         if self._next_index < 0:
-            self._bound.free_pending_gradients()
+            self._bound.end_backward()

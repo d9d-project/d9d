@@ -102,6 +102,8 @@ The kind of a pass decides what it reduces:
 
 The runtime reduces only gradients that autograd accumulates in place. `backward(create_graph=True)` replaces the gradient instead, so the reduction raises.
 
+If a region raises, its pass leaves partial gradients. The pass then refuses further regions, and the next pass that writes gradients raises until `zero_grad()` clears them.
+
 ### Finish
 
 `wait()` raises if a trainable bucket has no reduction in a final pass, or if a gradient was replaced. Then it orders the compute stream after the reductions and frees the gradient buffers and the unsharded weights. Last, it runs the post-accumulate-grad hooks of the sharded parameters. `wait()` runs once per step: a second call raises, also after a hook raised, so no hook runs twice.

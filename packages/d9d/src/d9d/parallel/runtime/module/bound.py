@@ -66,6 +66,8 @@ class BoundModule:
         self._reductions = reductions
         self._streams = streams
         self._closed = False
+        # Whether a backward pass that writes gradients started and did not run all its regions.
+        self._unfinished_backward = False
 
     @property
     def name(self) -> str:
@@ -177,17 +179,34 @@ class BoundModule:
                 if gather not in following:
                     gather.free()
 
-    def free_pending_gradients(self):
-        """Frees the gradient buffers that the reduce stream may still read, after its reads.
+    def begin_backward(self):
+        """Marks the start of a backward pass that writes gradients.
 
-        The end of a backward pass calls it, so the buffers do not stay through the forward passes that follow.
+        Raises:
+            ValueError: If the previous such pass did not run all its regions, e.g. because a region raised.
         """
+        # The gradients of an unfinished pass are partial, and the next pass would add to them.
+        if self._unfinished_backward:
+            raise ValueError(
+                f"A backward pass of the module ({self.name}) did not run all its regions, e.g. because a region "
+                "raised. Call zero_grad() before the next backward pass."
+            )
+        self._unfinished_backward = True
+
+    def end_backward(self):
+        """Marks the end of a backward pass that writes gradients and frees its pending gradient buffers.
+
+        The buffers are freed after the reads of the reduce stream, so they do not stay through the forward passes
+        that follow.
+        """
+        self._unfinished_backward = False
         self._streams.pending.free_all()
 
     def zero_grad(self):
-        """Zeroes the gradients."""
+        """Zeroes the gradients, also the partial ones of an unfinished backward pass."""
         for reduction in self._reductions:
             reduction.zero_grad()
+        self._unfinished_backward = False
 
     def invalidate_weights(self):
         """Drops the unsharded weights, so the next region gathers the sharded weights again."""

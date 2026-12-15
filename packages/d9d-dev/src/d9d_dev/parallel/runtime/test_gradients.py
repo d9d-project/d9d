@@ -243,6 +243,14 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, after
                     raise RuntimeError("Injected failure inside the region.")
             raise RuntimeError("Injected failure before wait().")
 
+        # Without zero_grad(), a retry would add to the partial or already summed gradients.
+        retries = [lambda: parameters.backward(BackwardKind.final).region()]
+        if not after_reduction:
+            retries.append(backward.region)
+        for retry in retries:
+            with pytest.raises(ValueError, match=r"zero_grad\(\)"), retry():
+                pass
+
         bound.zero_grad()
         run_one_region(bound, model, lambda: model(_inputs(dist.get_rank())).square().sum().backward())
         for rank in range(dist.get_world_size()):
