@@ -70,6 +70,9 @@ def test_reproducibility_and_state_dict(state_dtype, grad_dtype):
     optim2.load_state_dict(state_dict)
 
     assert (optim1._generator.get_state() == optim2._generator.get_state()).all()
+    for key in ("exp_avg", "exp_avg_sq"):
+        assert optim2.state[param2][key].dtype == state_dtype
+        assert torch.equal(optim1.state[param1][key], optim2.state[param2][key])
 
     param1.grad = grad_step2.clone()
     param2.grad = grad_step2.clone()

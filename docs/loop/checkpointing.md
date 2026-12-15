@@ -18,6 +18,8 @@ A training checkpoint also holds:
 *   The optimizer and the LR scheduler.
 *   The metrics and the experiment tracker.
 
+A resumed job steps the optimizer as an uninterrupted job would, also for a parameter that has had no gradient yet. A custom optimizer must meet one condition for this, see [Custom Optimizer](./interfaces/optimizer.md#custom-optimizer).
+
 With `model_stage_factory.checkpoint_only_trainable_parameters`, a checkpoint holds only the parameters that require gradients, e.g. the LoRA adapters. On resume, the job loads the frozen parameters again from the model state that `model_stage_factory.source_checkpoint` points to.
 
 A checkpoint holds no state of the global generators. The loop derives their seeds from `base_seed` and the position of each call, e.g. the step. So a resumed job draws the same random numbers as an uninterrupted one, if user code follows the [rules](./determinism.md#rules-for-user-code). See [Random Numbers in the Loop](./determinism.md).
