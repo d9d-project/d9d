@@ -145,23 +145,22 @@ def _rotate_every_two(x: torch.Tensor) -> torch.Tensor:
     Returns:
         The rotated tensor.
     """
-    x_unflattened = x.view(*x.shape[:-1], -1, 2)
+    x_unflattened = x.view(*x.shape[:-1], x.shape[-1] // 2, 2)
     x1 = x_unflattened[..., 0]
     x2 = x_unflattened[..., 1]
     return torch.stack((-x2, x1), dim=-1).view(*x.shape)
 
 
-def _apply_rotary_pos_emb(
-    q: torch.Tensor,
-    k: torch.Tensor,
+def _rotate_tensor(
+    states: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
     style: RotaryEmbeddingStyle,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Applies rotary position embeddings to ``q`` and ``k``.
+) -> torch.Tensor:
+    """Applies rotary position embeddings to a single tensor.
 
     Returns:
-        A tuple of rotated ``(q, k)`` tensors.
+        The rotated tensor.
 
     Raises:
         ValueError: If the RoPE style is unknown.
@@ -177,9 +176,22 @@ def _apply_rotary_pos_emb(
         case _:
             raise ValueError(f"Unknown RoPE style ({style}).")
 
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-    return q_embed, k_embed
+    return (states * cos) + (rotate_fn(states) * sin)
+
+
+def _apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    style: RotaryEmbeddingStyle,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Applies rotary position embeddings to ``q`` and ``k``.
+
+    Returns:
+        A tuple of rotated ``(q, k)`` tensors.
+    """
+    return _rotate_tensor(q, cos, sin, style), _rotate_tensor(k, cos, sin, style)
 
 
 class RotaryEmbeddingApplicator(nn.Module):
@@ -193,6 +205,24 @@ class RotaryEmbeddingApplicator(nn.Module):
         """
         super().__init__()
         self._style = style
+
+    def rotate(
+        self,
+        states: torch.Tensor,
+        position_embedding_cos: torch.Tensor,
+        position_embedding_sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotates a single state tensor using provided cosine and sine embeddings.
+
+        Args:
+            states: Query or key tensor. Shape: ``(batch, seq_len, num_heads, head_dim)``.
+            position_embedding_cos: Cosine values for the positions. Shape: ``(batch, seq_len, head_dim)``.
+            position_embedding_sin: Sine values for the positions. Shape: ``(batch, seq_len, head_dim)``.
+
+        Returns:
+            The rotated tensor, with the input shape.
+        """
+        return _rotate_tensor(states, position_embedding_cos, position_embedding_sin, style=self._style)
 
     def forward(
         self,

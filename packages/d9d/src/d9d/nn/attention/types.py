@@ -19,3 +19,27 @@ class VarlenMetadata:
 
     cu_seqlens: torch.Tensor
     max_seqlen: int
+
+    def segment_ids(self, seq_len: int) -> torch.Tensor:
+        """Returns the zero-based segment index of each token position without host synchronization.
+
+        Args:
+            seq_len: Total length of the concatenated row.
+
+        Returns:
+            Segment index per token position in ``torch.int64``. Shape: ``(seq_len,)``.
+        """
+        positions = torch.arange(seq_len, device=self.cu_seqlens.device, dtype=self.cu_seqlens.dtype)
+        return torch.searchsorted(self.cu_seqlens[1:], positions, right=True)
+
+    def segment_bounds(self, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns inclusive start and exclusive end token positions of each token's segment.
+
+        Args:
+            seq_len: Total length of the concatenated row.
+
+        Returns:
+            Tuple ``(starts, ends)``, each with the dtype of ``cu_seqlens`` and shape ``(seq_len,)``.
+        """
+        seg = self.segment_ids(seq_len)
+        return self.cu_seqlens[seg], self.cu_seqlens[seg + 1]
