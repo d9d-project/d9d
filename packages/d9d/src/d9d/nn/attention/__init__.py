@@ -9,6 +9,7 @@ from .sparse import (
     MultiHeadLatentSparseAttention,
     QwenBlockIndexer,
     QwenSparseAttention,
+    SharedMultiHeadLatentSparseAttention,
     SparseAttentionOutput,
     SparseIndexer,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "MultiHeadLatentSparseAttention",
     "QwenBlockIndexer",
     "QwenSparseAttention",
+    "SharedMultiHeadLatentSparseAttention",
     "SparseAttentionOutput",
     "SparseIndexer",
     "VarlenMetadata",

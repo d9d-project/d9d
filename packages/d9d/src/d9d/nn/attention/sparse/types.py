@@ -1,35 +1,70 @@
-from dataclasses import dataclass
-from typing import Any, Protocol
+from collections.abc import Callable
+from typing import Any, NamedTuple, Protocol
 
 import torch
 
 from ..types import VarlenMetadata
 
 
-@dataclass(frozen=True)
-class IndexRouting:
+class IndexRouting(NamedTuple):
     """Routing decision produced by a sparse indexer for one forward pass.
+
+    Implemented as a ``NamedTuple`` so both ``d9d_pytree`` and ``torch.utils.checkpoint``
+    traverse all contained tensors automatically.
 
     Attributes:
         indices: Selected key positions per query (``int32``), or ``None`` when every query
             attends densely over its causal segment.
         state: Indexer-specific projected state retained when computing the auxiliary distillation loss.
         is_warmup: Whether the routing corresponds to a dense warm-up pass.
+        shape: ``(batch, seq_len)`` of the producing pass for consumer validation, or ``None``.
+        packed: Whether the producing pass used packed ``varlen`` metadata.
+        loss_fn: Bound indexer loss function used by shared consumers.
     """
 
     indices: torch.Tensor | None
     state: Any = None
     is_warmup: bool = False
+    shape: tuple[int, int] | None = None
+    packed: bool = False
+    loss_fn: Callable[..., torch.Tensor] | None = None
+
+    def compute_loss(
+        self,
+        teacher_q: torch.Tensor,
+        teacher_k: torch.Tensor,
+        attention_scale: float,
+        varlen: VarlenMetadata | None,
+    ) -> torch.Tensor:
+        """Distills a consumer's detached teacher queries and keys into the producer's indexer.
+
+        Args:
+            teacher_q: Detached main-attention queries.
+            teacher_k: Detached main-attention keys.
+            attention_scale: Softmax scale of the consumer's main attention.
+            varlen: Segment boundaries of a concatenated row, or ``None``.
+
+        Returns:
+            Scalar fp32 KL divergence averaged over batch and query positions.
+
+        Raises:
+            ValueError: If this routing does not carry differentiable indexer state.
+        """
+        if self.state is None or self.loss_fn is None:
+            raise ValueError(
+                "routing does not carry differentiable indexer state. "
+                "Request return_indexer_loss=True (or warm-up) on the producing layer."
+            )
+        return self.loss_fn(self, teacher_q, teacher_k, attention_scale, varlen)
 
 
-@dataclass(frozen=True)
-class SparseAttentionOutput:
+class SparseAttentionOutput(NamedTuple):
     """Output returned by sparse attention layers.
 
     Attributes:
         output: Projected attention output. Shape: ``(batch, seq_len, hidden_size)``.
         indexer_loss: Scalar fp32 KL distillation loss when requested, otherwise ``None``.
-        routing: Optional routing payload for cross-layer index sharing.
+        routing: Optional ``IndexRouting`` payload for cross-layer index sharing.
     """
 
     output: torch.Tensor
