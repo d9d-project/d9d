@@ -1,11 +1,10 @@
 import dataclasses
-import math
 from collections.abc import Iterator, Mapping, Sequence
-from typing import cast
+from typing import TypeAlias, cast
 
 import torch
 from torch import Tensor, nn
-from torch.distributed import DeviceMesh, ProcessGroup
+from torch.distributed import ProcessGroup
 from torch.distributed.tensor import DTensor, Shard
 
 from d9d.parallel.placement import split_placement_dims
@@ -14,67 +13,60 @@ from .parameter import GroupName, ParameterName, ParameterPlan, local_tensor
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class DimRoles:
-    """The roles of the mesh dimensions of a parameter.
+class _Collectives:
+    """The process groups of the collectives of a parameter.
 
-    A dimension that is neither the gather dimension nor a replica dimension shards the parameter for its layer, e.g.
-    for expert parallelism. The runtime leaves it alone.
+    A mesh dimension that neither gathers nor sums the gradients shards the parameter for its layer, e.g. for expert
+    parallelism. The runtime leaves it alone.
 
     Attributes:
-        gather: The dimension that the runtime gathers before compute, or ``None``.
-        replicas: The dimensions over which the runtime sums the gradients.
+        gather_group: The process group of the gather dimension, or ``None`` without a gather.
+        replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
     """
 
-    gather: str | None
-    replicas: tuple[str, ...]
+    gather_group: ProcessGroup | None
+    replica_process_groups: tuple[ProcessGroup, ...]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class BucketKey:
-    """The properties that the parameters of one bucket share.
+class _GatheredKey:
+    """The properties that the parameters of one gathered bucket share."""
 
-    Attributes:
-        mesh: The device mesh of the parameters, or ``None`` for plain tensors.
-        roles: The roles of the mesh dimensions.
-        dtype: The dtype of the weights.
-        grad_dtype: The dtype of the gradients, or ``None`` in a frozen bucket.
-        groups: The groups that hold the gathered parameters, or empty without a gather.
-        trainable: Whether the parameters are trainable.
-    """
-
-    mesh: DeviceMesh | None
-    roles: DimRoles
+    collectives: _Collectives
     dtype: torch.dtype
     grad_dtype: torch.dtype | None
     groups: frozenset[GroupName]
-    trainable: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LocalKey:
+    """The properties that the parameters of one local bucket share."""
+
+    collectives: _Collectives
+    grad_dtype: torch.dtype
 
 
 @dataclasses.dataclass(slots=True)
-class BucketPlan:
-    """The plan of one bucket: parameters that share their collectives and buffers.
+class GatheredBucketPlan:
+    """The plan of a gathered bucket: parameters that the runtime gathers with one all-gather before their regions.
 
     Attributes:
         parameters: The parameters, in buffer order.
-        gather_group: The process group of the gather dimension, or ``None`` without a gather.
+        gather_group: The process group of the gather dimension.
         replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
         dtype: The dtype of the weights.
         grad_dtype: The dtype of the gradients, or ``None`` in a frozen bucket.
-        trainable: Whether the parameters are trainable.
     """
 
     parameters: list[ParameterPlan]
-    gather_group: ProcessGroup | None
-    replica_process_groups: list[ProcessGroup]
+    gather_group: ProcessGroup
+    replica_process_groups: tuple[ProcessGroup, ...]
     dtype: torch.dtype
     grad_dtype: torch.dtype | None
-    trainable: bool
 
     @property
     def numel(self) -> int:
         """The number of elements of the buffers, including the padding of uneven chunks."""
-        if self.gather_group is None:
-            return sum(local_tensor(parameter.sharded.data).numel() for parameter in self.parameters)
         parts = self.gather_group.size()
         return sum(parts * chunk_width(parameter.sharded, parts) for parameter in self.parameters)
 
@@ -84,43 +76,59 @@ class BucketPlan:
         return frozenset(group for parameter in self.parameters for group in parameter.groups)
 
 
-def chunk_places(
-    gather_group: ProcessGroup, parameters: Sequence[ParameterPlan], flat: Tensor
-) -> dict[ParameterName, Tensor]:
+@dataclasses.dataclass(slots=True)
+class LocalBucketPlan:
+    """The plan of a local bucket: trainable parameters that regions compute with their local tensors, without a gather.
+
+    Attributes:
+        parameters: The parameters, in buffer order.
+        replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
+        grad_dtype: The dtype of the gradients.
+    """
+
+    parameters: list[ParameterPlan]
+    replica_process_groups: tuple[ProcessGroup, ...]
+    grad_dtype: torch.dtype
+
+    @property
+    def numel(self) -> int:
+        """The number of elements of the gradient buffer."""
+        return sum(local_tensor(parameter.sharded.data).numel() for parameter in self.parameters)
+
+    @property
+    def groups(self) -> frozenset[GroupName]:
+        """The groups that hold the parameters of the bucket."""
+        return frozenset(group for parameter in self.parameters for group in parameter.groups)
+
+
+AnyBucketPlan: TypeAlias = GatheredBucketPlan | LocalBucketPlan
+"""Type alias for the plan of a gathered or a local bucket."""
+
+
+def chunk_places(plan: GatheredBucketPlan, flat: Tensor) -> dict[ParameterName, Tensor]:
     """Returns the place of each parameter in a flat buffer of a gathered bucket.
 
     Args:
-        gather_group: The process group of the gather dimension.
-        parameters: The parameters of the bucket, in buffer order.
+        plan: The plan of the bucket.
         flat: A buffer with the padded chunks of all parameters.
 
     Returns:
         The place of each parameter: its padded chunks of all ranks, next to each other.
     """
-    parts = gather_group.size()
+    parts = plan.gather_group.size()
     places, offset = {}, 0
-    for parameter in parameters:
+    for parameter in plan.parameters:
         width = chunk_width(parameter.sharded, parts)
         places[parameter.name] = flat[parts * offset : parts * (offset + width)]
         offset += width
     return places
 
 
-def classify_dims(parameter: ParameterPlan, data: DTensor, gather_dims: frozenset[str]) -> DimRoles:
-    """Assigns a role to each mesh dimension of a parameter.
+def _collectives(parameter: ParameterPlan, gather_dims: frozenset[str]) -> _Collectives:
+    data = parameter.sharded.data
+    if not isinstance(data, DTensor):
+        return _Collectives(gather_group=None, replica_process_groups=())
 
-    Args:
-        parameter: The parameter, whose name the errors report.
-        data: The data of the sharded parameter.
-        gather_dims: The mesh dimensions along which data parallelism shards parameters.
-
-    Returns:
-        The roles of the mesh dimensions.
-
-    Raises:
-        ValueError: If the parameter is sharded along several gather dimensions, not with ``Shard(0)``, or along a
-            gather dimension and another one.
-    """
     dims = split_placement_dims(data)
     names = cast(tuple[str, ...], data.device_mesh.mesh_dim_names)
     gathered = [name for name in dims.shard_dim_names if name in gather_dims]
@@ -137,54 +145,29 @@ def classify_dims(parameter: ParameterPlan, data: DTensor, gather_dims: frozense
             "dimension and along another mesh dimension. Shard it along gather dimensions or other ones, not both."
         )
 
-    return DimRoles(gather=gathered[0] if gathered else None, replicas=dims.replicate_dim_names)
-
-
-def _bucket_key(parameter: ParameterPlan, gather_dims: frozenset[str]) -> BucketKey:
-    data = parameter.sharded.data
-    mesh, roles = None, DimRoles(gather=None, replicas=())
-    if isinstance(data, DTensor):
-        mesh, roles = data.device_mesh, classify_dims(parameter, data, gather_dims)
-    return BucketKey(
-        mesh=mesh,
-        roles=roles,
-        dtype=parameter.sharded.dtype,
-        # The gradient dtype of a frozen parameter does not matter, so frozen parameters share buckets regardless.
-        grad_dtype=parameter.sharded.grad_dtype if parameter.trainable else None,
-        # Gathered weights live only in their groups. Weights without a gather live all the time.
-        groups=frozenset() if roles.gather is None else frozenset(parameter.groups),
-        trainable=parameter.trainable,
-    )
-
-
-def _new_bucket(key: BucketKey) -> BucketPlan:
-    gather_group, replica_process_groups = None, []
-    if key.mesh is not None:
-        if key.roles.gather is not None:
-            gather_group = key.mesh[key.roles.gather].get_group()
-        if key.roles.replicas:
-            # From the innermost mesh dimension to the outermost, the order of the gradient synchronizer, so the sums
-            # round the same way.
-            replica_process_groups = key.mesh[key.roles.replicas].get_all_groups()[::-1]
-
-    return BucketPlan(
-        parameters=[],
-        gather_group=gather_group,
+    replica_process_groups: tuple[ProcessGroup, ...] = ()
+    if dims.replicate_dim_names:
+        # From the innermost mesh dimension to the outermost, the order of the gradient synchronizer, so the sums
+        # round the same way.
+        replica_process_groups = tuple(data.device_mesh[dims.replicate_dim_names].get_all_groups()[::-1])
+    return _Collectives(
+        gather_group=data.device_mesh[gathered[0]].get_group() if gathered else None,
         replica_process_groups=replica_process_groups,
-        dtype=key.dtype,
-        grad_dtype=key.grad_dtype,
-        trainable=key.trainable,
     )
 
 
 def plan_buckets(
     members: Mapping[GroupName, Sequence[ParameterPlan]], bucket_size_mib: int, gather_dims: frozenset[str]
-) -> tuple[list[BucketPlan], list[ParameterPlan]]:
+) -> tuple[list[AnyBucketPlan], list[ParameterPlan]]:
     """Puts the parameters of a module into buckets.
+
+    Parameters share a gathered bucket when they share the groups that hold them, the process groups and the dtypes.
+    Parameters share a local bucket when they share the process groups and the gradient dtype, up to
+    ``bucket_size_mib``.
 
     Args:
         members: The parameters of each group by its name, in the order of the groups.
-        bucket_size_mib: The size limit of buckets without a gather, in MiB.
+        bucket_size_mib: The size limit of local buckets, in MiB.
         gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:
@@ -195,22 +178,52 @@ def plan_buckets(
         ValueError: If the placements of a parameter are not supported, or if the shard of a gathered parameter does
             not match ``torch.chunk``.
     """
-    buckets: list[BucketPlan] = []
+    buckets: list[AnyBucketPlan] = []
     loose: list[ParameterPlan] = []
-    open_buckets: dict[BucketKey, BucketPlan] = {}
+    gathered: dict[_GatheredKey, GatheredBucketPlan] = {}
+    # The open local bucket of each key with the bytes of its gradients.
+    local: dict[_LocalKey, tuple[LocalBucketPlan, int]] = {}
     max_bytes = bucket_size_mib * 1024 * 1024
     for parameter in _reduction_order(members):
-        key = _bucket_key(parameter, gather_dims)
-        # Without a gather or gradients, the runtime has nothing to do for a parameter.
-        if key.roles.gather is None and not parameter.trainable:
+        collectives = _collectives(parameter, gather_dims)
+        gather_group, grad_dtype = collectives.gather_group, parameter.grad_dtype
+        if gather_group is not None:
+            # Gathered weights live only in their groups, so a bucket holds the parameters of the same groups,
+            # whatever their size.
+            gathered_key = _GatheredKey(
+                collectives=collectives,
+                dtype=parameter.sharded.dtype,
+                grad_dtype=grad_dtype,
+                groups=frozenset(parameter.groups),
+            )
+            gathered_bucket = gathered.get(gathered_key)
+            if gathered_bucket is None:
+                gathered_bucket = GatheredBucketPlan(
+                    parameters=[],
+                    gather_group=gather_group,
+                    replica_process_groups=collectives.replica_process_groups,
+                    dtype=parameter.sharded.dtype,
+                    grad_dtype=grad_dtype,
+                )
+                gathered[gathered_key] = gathered_bucket
+                buckets.append(gathered_bucket)
+            _check_shard(gather_group, parameter)
+            gathered_bucket.parameters.append(parameter)
+        elif grad_dtype is not None:
+            local_key = _LocalKey(collectives=collectives, grad_dtype=grad_dtype)
+            nbytes = local_tensor(parameter.sharded.data).numel() * grad_dtype.itemsize
+            local_bucket, filled = local.get(local_key, (None, 0))
+            if local_bucket is None or filled + nbytes > max_bytes:
+                local_bucket = LocalBucketPlan(
+                    parameters=[], replica_process_groups=collectives.replica_process_groups, grad_dtype=grad_dtype
+                )
+                filled = 0
+                buckets.append(local_bucket)
+            local_bucket.parameters.append(parameter)
+            local[local_key] = (local_bucket, filled + nbytes)
+        else:
+            # Without a gather or gradients, the runtime has nothing to do for a parameter.
             loose.append(parameter)
-            continue
-        bucket = open_buckets.get(key)
-        if bucket is None or _overflows(bucket, parameter, max_bytes):
-            bucket = _new_bucket(key)
-            open_buckets[key] = bucket
-            buckets.append(bucket)
-        _add_parameter(bucket, parameter)
     return buckets, loose
 
 
@@ -225,21 +238,6 @@ def _reduction_order(members: Mapping[GroupName, Sequence[ParameterPlan]]) -> It
         for parameter in reversed(parameters):
             if last[parameter.name] == group:
                 yield parameter
-
-
-def _overflows(bucket: BucketPlan, parameter: ParameterPlan, max_bytes: int) -> bool:
-    # A gathered bucket holds the parameters of its groups, whatever their size.
-    if bucket.gather_group is not None:
-        return False
-    # A bucket without a gather is trainable, and plan_groups() rejects a trainable parameter without grad_dtype.
-    itemsize = cast(torch.dtype, bucket.grad_dtype).itemsize
-    return (bucket.numel + local_tensor(parameter.sharded.data).numel()) * itemsize > max_bytes
-
-
-def _add_parameter(bucket: BucketPlan, parameter: ParameterPlan):
-    if bucket.gather_group is not None:
-        _check_shard(bucket.gather_group, parameter)
-    bucket.parameters.append(parameter)
 
 
 def _check_shard(gather_group: ProcessGroup, parameter: ParameterPlan):
@@ -279,7 +277,6 @@ def shard_sizes(sharded: nn.Parameter, parts: int) -> list[int]:
     Returns:
         The number of elements of each shard, by rank.
     """
-    # Matches a DTensor with Shard(0), which follows torch.chunk: full chunks first, so the last ones are smaller.
-    rows, row_size = sharded.shape[0], math.prod(sharded.shape[1:])
-    full = math.ceil(rows / parts)
-    return [max(0, min(full, rows - full * rank)) * row_size for rank in range(parts)]
+    # A DTensor with Shard(0) follows torch.chunk, which returns fewer chunks than parts when the rows run out.
+    sizes = [chunk.numel() for chunk in torch.chunk(torch.empty(sharded.shape, device="meta"), parts)]
+    return sizes + [0] * (parts - len(sizes))

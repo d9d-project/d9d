@@ -7,13 +7,14 @@ from torch import nn
 
 from ..bucket import (
     AnyReduction,
+    BucketGradients,
     ParameterHandle,
+    SideStreams,
     WeightGather,
     bind_parameters,
-    install_tensor_hook_bridge,
     release_parameter,
 )
-from ..plan import GroupName, ParameterName, module_path
+from ..plan import GroupName, module_path
 
 
 @dataclasses.dataclass(slots=True)
@@ -35,27 +36,36 @@ class BoundGroup:
     reductions: list[AnyReduction]
 
 
-class ParameterGroups:
-    """The parameter groups of one bound module, which put the unsharded weights of a group into its modules."""
+class BoundModule:
+    """The unsharded parameters, the weight gathers and the gradient reductions of one registered module while bound."""
 
-    def __init__(self, module: nn.Module, groups: list[BoundGroup]):
-        """Constructs the ``ParameterGroups`` object.
-
-        It makes the tensor hooks of the sharded parameters run on the gradients of the unsharded ones.
+    def __init__(
+        self,
+        module: nn.Module,
+        groups: list[BoundGroup],
+        handles: list[ParameterHandle],
+        gathers: list[WeightGather],
+        reductions: list[AnyReduction],
+        streams: SideStreams,
+    ):
+        """Constructs the ``BoundModule`` object.
 
         Args:
-            module: The registered module, which errors name the other modules from.
-            groups: The groups of the module.
+            module: The registered module.
+            groups: The groups of the module, which refer to the items of ``handles``, ``gathers`` and
+                ``reductions``.
+            handles: The parameters of the module, each once.
+            gathers: The weight gathers of the module, each once.
+            reductions: The gradient reductions of the module, each once.
+            streams: The side streams of the runtime.
         """
         self._module = module
         self._groups = groups
+        self._handles = handles
+        self._gathers = gathers
+        self._reductions = reductions
+        self._streams = streams
         self._closed = False
-        for handle in self._handles().values():
-            install_tensor_hook_bridge(handle)
-
-    def _handles(self) -> dict[ParameterName, ParameterHandle]:
-        # A tied parameter is in several groups.
-        return {handle.plan.name: handle for group in self._groups for handle in group.handles}
 
     @property
     def name(self) -> str:
@@ -63,23 +73,23 @@ class ParameterGroups:
         return type(self._module).__name__
 
     @property
-    def groups(self) -> list[BoundGroup]:
-        """The groups of the module."""
-        return self._groups
+    def gradients(self) -> list[BucketGradients]:
+        """The gradients of the trainable buckets."""
+        return [reduction.gradients for reduction in self._reductions]
 
-    def display_name(self, group: BoundGroup) -> str:
-        """Returns the name of a group in errors.
+    def describe(self, order: Sequence[BoundGroup | None]) -> list[str | None]:
+        """Returns the names of the groups of an order in errors.
 
         Args:
-            group: A group of the module.
+            order: The group of each region, or ``None`` for a region without a group.
 
         Returns:
-            The name of the group, or the class name of the registered module for its own group.
+            The name of each group, with the class name of the registered module for its own group.
         """
-        return group.name or self.name
+        return [None if group is None else group.name or self.name for group in order]
 
     def require_open(self):
-        """Checks that the groups are not closed.
+        """Checks that the module is still bound.
 
         Raises:
             ValueError: If ``close()`` ran.
@@ -119,12 +129,27 @@ class ParameterGroups:
         Returns:
             The names of the parameters.
         """
-        used = {handle.plan.name for group in order if group is not None for handle in group.handles}
-        return [name for name in self._handles() if name not in used]
+        used = {id(handle) for group in order if group is not None for handle in group.handles}
+        return [handle.plan.name for handle in self._handles if id(handle) not in used]
+
+    def unreduced_groups(self) -> list[str]:
+        """Returns the names of the groups that no final backward pass of the step reduced.
+
+        Returns:
+            The names of the groups.
+        """
+        unreduced = [
+            group for group in self._groups if any(not reduction.gradients.reduced for reduction in group.reductions)
+        ]
+        return [name for name in self.describe(unreduced) if name is not None]
 
     @contextmanager
     def weights(self, group: BoundGroup, next_group: BoundGroup | None) -> Generator[None, None, None]:
-        """Puts the unsharded weights of a group into its modules, as ``ModuleParameters.group_weights()`` does.
+        """Puts the unsharded weights of a group into its modules for a region.
+
+        It gathers the weights unless a previous region prefetched or kept them, and starts the gather of
+        ``next_group``. On exit, it puts the sharded parameters back and frees the weights of ``group`` that
+        ``next_group`` does not use.
 
         Args:
             group: The group.
@@ -152,11 +177,31 @@ class ParameterGroups:
                 if gather not in following:
                     gather.free()
 
+    def free_pending_gradients(self):
+        """Frees the gradient buffers that the reduce stream may still read, after its reads.
+
+        The end of a backward pass calls it, so the buffers do not stay through the forward passes that follow.
+        """
+        self._streams.pending.free_all()
+
+    def zero_grad(self):
+        """Zeroes the gradients."""
+        for reduction in self._reductions:
+            reduction.zero_grad()
+
+    def invalidate_weights(self):
+        """Drops the unsharded weights, so the next region gathers the sharded weights again."""
+        for gather in self._gathers:
+            gather.invalidate()
+
     def close(self):
-        """Removes the hooks and frees the unsharded parameters.
+        """Frees the buffers and the unsharded parameters, and sets the gradients of the sharded parameters to ``None``.
 
         Afterwards, ``require_open()`` raises.
         """
-        for handle in self._handles().values():
+        self.invalidate_weights()
+        for reduction in self._reductions:
+            reduction.close()
+        for handle in self._handles:
             release_parameter(handle)
         self._closed = True

@@ -2,7 +2,6 @@ import dataclasses
 from collections.abc import Sequence
 
 from torch import Tensor, nn
-from torch.utils.hooks import RemovableHandle
 
 from ..plan import ParameterPlan, local_tensor
 
@@ -14,12 +13,10 @@ class ParameterHandle:
     Attributes:
         plan: The plan of the parameter.
         unsharded: The local parameter that regions compute with. Autograd writes its gradient.
-        hook: The hook that runs the tensor hooks of the sharded parameter, or ``None`` without one.
     """
 
     plan: ParameterPlan
     unsharded: nn.Parameter
-    hook: RemovableHandle | None
 
 
 def new_unsharded(plan: ParameterPlan, data: Tensor) -> nn.Parameter:
@@ -34,7 +31,7 @@ def new_unsharded(plan: ParameterPlan, data: Tensor) -> nn.Parameter:
         ``grad_dtype`` of the sharded parameter.
     """
     # Without training, a backward pass for input gradients must not leave gradients on the unsharded parameters.
-    unsharded = nn.Parameter(data, requires_grad=plan.trainable)
+    unsharded = nn.Parameter(data, requires_grad=plan.grad_dtype is not None)
     unsharded.grad_dtype = plan.sharded.grad_dtype
     return unsharded
 
@@ -49,32 +46,7 @@ def make_local_handle(plan: ParameterPlan) -> ParameterHandle:
         The handle. Its unsharded parameter views the local data.
     """
     local = local_tensor(plan.sharded.data).detach()
-    return ParameterHandle(plan=plan, unsharded=new_unsharded(plan, local), hook=None)
-
-
-def install_tensor_hook_bridge(handle: ParameterHandle):
-    """Runs the tensor hooks of the sharded parameter on each gradient of the unsharded one.
-
-    The hooks see the local gradient of each backward pass, before any reduction. Hooks that are added or removed later
-    take effect at once. Without gradients, it installs nothing.
-
-    Args:
-        handle: The parameter. Its ``hook`` gets the installed hook.
-    """
-    if not handle.unsharded.requires_grad:
-        return
-    sharded = handle.plan.sharded
-
-    # The hooks are read at every call, so the bridge follows later changes to them.
-    def _run_hooks(grad: Tensor) -> Tensor:
-        # ruff: ignore[private-member-access] - PyTorch has no public reader of hooks
-        for hook in list((sharded._backward_hooks or {}).values()):
-            result = hook(grad)
-            if result is not None:
-                grad = result
-        return grad
-
-    handle.hook = handle.unsharded.register_hook(_run_hooks)
+    return ParameterHandle(plan=plan, unsharded=new_unsharded(plan, local))
 
 
 def run_post_accumulate_hooks(handle: ParameterHandle):
@@ -106,13 +78,11 @@ def bind_parameters(handles: Sequence[ParameterHandle], unsharded: bool):
 
 
 def release_parameter(handle: ParameterHandle):
-    """Removes the hook of a parameter and frees the data and the gradient of its unsharded parameter.
+    """Frees the data and the gradient of the unsharded parameter of a parameter.
 
     Args:
         handle: The parameter.
     """
-    if handle.hook is not None:
-        handle.hook.remove()
     # A graph that the caller still holds, e.g. through a logged loss, keeps the unsharded parameter alive. So it
     # must keep neither the gradient buffer nor the local data, which an offload replaces.
     handle.unsharded.grad = None

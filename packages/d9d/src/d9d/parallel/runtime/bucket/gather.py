@@ -3,9 +3,8 @@ import dataclasses
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.distributed import ProcessGroup
 
-from ..plan import BucketPlan, chunk_places, local_tensor
+from ..plan import GatheredBucketPlan, chunk_places, local_tensor
 from .buffer import ManagedBuffer
 from .parameter import ParameterHandle, new_unsharded
 
@@ -26,17 +25,16 @@ class _WeightSlot:
 class WeightGather:
     """The unsharded weights of a gathered bucket, which one all-gather fills from the shards of all ranks."""
 
-    def __init__(self, plan: BucketPlan, gather_group: ProcessGroup, gather_stream: torch.cuda.Stream):
+    def __init__(self, plan: GatheredBucketPlan, gather_stream: torch.cuda.Stream):
         """Constructs the ``WeightGather`` object.
 
         It creates the unsharded parameters, which have no memory until ``start()``.
 
         Args:
             plan: The plan of the bucket.
-            gather_group: The process group of the gather dimension.
             gather_stream: The stream that gathers the weights and owns their memory.
         """
-        self._gather_group = gather_group
+        self._gather_group = plan.gather_group
         self._stream = gather_stream
         # The event after the gather on the gather stream, while the weights are gathering or gathered.
         self._gathered: torch.cuda.Event | None = None
@@ -44,14 +42,14 @@ class WeightGather:
         self._buffer = ManagedBuffer(plan.numel, plan.dtype, gather_stream)
         # The views need memory to be created. The parameters view one Storage, so one resize frees all of them.
         self._buffer.acquire()
-        places = chunk_places(gather_group, plan.parameters, self._buffer.tensor)
+        places = chunk_places(plan, self._buffer.tensor)
         self._slots: list[_WeightSlot] = []
         for parameter in plan.parameters:
             place = places[parameter.name]
             unsharded = new_unsharded(parameter, place[: parameter.sharded.numel()].view(parameter.sharded.shape))
-            handle = ParameterHandle(plan=parameter, unsharded=unsharded, hook=None)
+            handle = ParameterHandle(plan=parameter, unsharded=unsharded)
             # Views of .data, because a write to the weights bumps the version that saved graphs check.
-            self._slots.append(_WeightSlot(handle=handle, chunks=place.data.view(gather_group.size(), -1)))
+            self._slots.append(_WeightSlot(handle=handle, chunks=place.data.view(self._gather_group.size(), -1)))
         self._buffer.release(after=None)
 
     @property
@@ -74,25 +72,24 @@ class WeightGather:
         # The optimizer writes the sharded weights on the compute stream, and the gather reads them.
         self._stream.wait_event(weights_written)
         with torch.cuda.stream(self._stream):
-            pieces = []
-            for slot in self._slots:
-                shard = local_tensor(slot.handle.plan.sharded.data).reshape(-1)
-                pieces.append(shard)
-                if shard.numel() < slot.chunks.shape[1]:
-                    pieces.append(shard.new_zeros(slot.chunks.shape[1] - shard.numel()))
-
+            parts, widths = self._gather_group.size(), [slot.chunks.shape[1] for slot in self._slots]
             # One collective per bucket: many small collectives cost more launches and reach less bandwidth than one
             # large one.
-            source = torch.cat(pieces)
-            gathered = source.new_empty(source.numel() * self._gather_group.size())
+            gathered = self._buffer.tensor.new_empty(self._buffer.tensor.numel())
+            # The input is the part of the output that this rank fills, as in FSDP2, so it needs no copy of its own.
+            # The padding of short shards stays uninitialized, because no unsharded parameter views it.
+            own = gathered.view(parts, -1)[self._gather_group.rank()]
+            shards = [local_tensor(slot.handle.plan.sharded.data).reshape(-1) for slot in self._slots]
+            torch._foreach_copy_(
+                [piece[: shard.numel()] for piece, shard in zip(own.split(widths), shards, strict=True)], shards
+            )
             # A synchronous collective orders the current stream, here the gather stream, after it. The host does not
-            # wait, and the gather stream can free the temporaries right after the copy below.
-            dist.all_gather_single(gathered, source, group=self._gather_group)
+            # wait, and the gather stream can free the output right after the copy below.
+            dist.all_gather_single(gathered, own, group=self._gather_group)
             # The collective puts the chunks of one rank next to each other, but a parameter needs its own chunks next
             # to each other.
-            chunks = [slot.chunks for slot in self._slots]
             torch.split_with_sizes_copy(
-                gathered.view(self._gather_group.size(), -1), [chunk.shape[1] for chunk in chunks], dim=1, out=chunks
+                gathered.view(parts, -1), widths, dim=1, out=[slot.chunks for slot in self._slots]
             )
             self._gathered = self._stream.record_event()
 

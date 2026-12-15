@@ -9,7 +9,7 @@ from .plan import module_path, plan_modules
 
 
 class ParameterRuntime:
-    """The registered modules and the configuration of data parallelism that its caller drives region by region.
+    """The engine of data parallelism that its caller drives region by region.
 
     A region is a part of the forward pass that needs the parameters of one group.
     """
@@ -18,9 +18,9 @@ class ParameterRuntime:
         """Constructs the ``ParameterRuntime`` object.
 
         Args:
-            gather_dims: The mesh dimensions along which data parallelism shards parameters. A ``Shard`` along any other
-                dimension stays for its layer.
-            bucket_size_mib: The size limit of buckets without a gather, in MiB.
+            gather_dims: The mesh dimensions along which data parallelism shards parameters. The runtime leaves a
+                ``Shard`` along any other dimension to the layer.
+            bucket_size_mib: The size limit of local buckets, in MiB.
             training: Whether the job computes gradients.
 
         Raises:

@@ -1,6 +1,6 @@
 import dataclasses
 from collections.abc import Iterable, Sequence
-from typing import cast
+from typing import TypeAlias
 
 import torch
 import torch.distributed as dist
@@ -10,9 +10,10 @@ from torch.distributed.tensor import DTensor
 
 from d9d.parallel.placement import dist_grad_from_local
 
-from ..plan import BucketPlan, chunk_places, chunk_width, local_tensor, shard_sizes
-from .buffer import ManagedBuffer, PendingGradientBuffers
+from ..plan import GatheredBucketPlan, LocalBucketPlan, chunk_places, chunk_width, local_tensor, shard_sizes
+from .buffer import ManagedBuffer
 from .parameter import ParameterHandle, run_post_accumulate_hooks
+from .streams import SideStreams
 
 
 def _check_accumulated(grads: Iterable[tuple[ParameterHandle, Tensor]]):
@@ -22,6 +23,17 @@ def _check_accumulated(grads: Iterable[tuple[ParameterHandle, Tensor]]):
                 f"The gradient of the parameter ({handle.plan.name}) was replaced during the backward pass, e.g. by "
                 "backward(create_graph=True). Call backward() without create_graph=True."
             )
+
+
+def _require_unreduced(gradients: "BucketGradients", handles: Iterable[ParameterHandle]):
+    # A pass after the final one would add unsummed gradients to the summed ones, or write a buffer that the sum still
+    # reads.
+    if gradients.reduced:
+        names = [handle.plan.name for handle in handles]
+        raise ValueError(
+            f"The final backward pass of this step already reduced the gradients of the parameters ({names}). Mark "
+            "only the last backward pass of the step as final, and call zero_grad() before the next step."
+        )
 
 
 class BucketGradients:
@@ -139,39 +151,35 @@ class _GradientSlot:
     chunks: Tensor
 
 
-class ShardedReduction:
+class GatheredReduction:
     """The gradient buffer of a trainable gathered bucket and the reduce-scatter into its gradient shard."""
 
     def __init__(
         self,
-        plan: BucketPlan,
-        gather_group: ProcessGroup,
+        plan: GatheredBucketPlan,
+        grad_dtype: torch.dtype,
         handles: Sequence[ParameterHandle],
-        reduce_stream: torch.cuda.Stream,
-        pending: PendingGradientBuffers,
+        streams: SideStreams,
     ):
-        """Constructs the ``ShardedReduction`` object.
+        """Constructs the ``GatheredReduction`` object.
 
         It points the gradients of the unsharded parameters at the gradient buffer, which has no memory until
         ``prepare()``. The buffer belongs to the current stream, so the backward passes must run on it.
 
         Args:
             plan: The plan of the bucket.
-            gather_group: The process group of the gather dimension, which reduce-scatters.
+            grad_dtype: The ``grad_dtype`` of the plan, which a trainable bucket has.
             handles: The parameters, in buffer order.
-            reduce_stream: The stream that reduces gradients.
-            pending: The gradient buffers that the reduce stream may still read.
+            streams: The side streams of the runtime.
         """
+        gather_group = plan.gather_group
         self._gather_group = gather_group
-        # The bucket is trainable, and plan_groups() rejects a trainable parameter without grad_dtype.
-        grad_dtype = cast(torch.dtype, plan.grad_dtype)
-        self._reduce_stream = reduce_stream
-        self._pending = pending
+        self._streams = streams
 
         parts = gather_group.size()
         self._buffer = ManagedBuffer(plan.numel, grad_dtype, torch.cuda.current_stream())
         self._buffer.acquire()
-        places = chunk_places(gather_group, plan.parameters, self._buffer.tensor)
+        places = chunk_places(plan, self._buffer.tensor)
         self._slots: list[_GradientSlot] = []
         for handle in handles:
             place = places[handle.plan.name]
@@ -204,15 +212,18 @@ class ShardedReduction:
         """Gives the gradient buffer zeroed memory for a backward pass.
 
         Raises:
-            ValueError: If the current stream is not the stream that constructed the reduction.
+            ValueError: If the final backward pass of the step already reduced the bucket, or if the current stream is
+                not the stream that constructed the reduction.
         """
+        _require_unreduced(self._gradients, (slot.handle for slot in self._slots))
         buffer = self._buffer
         # Autograd writes the gradient buffer on the current stream. On another stream than its home, the waits for
         # the reduce stream would order the wrong stream.
         buffer.require_writer()
         # The previous backward pass of this bucket can still have the buffer pending, so it keeps its memory.
-        if not self._pending.take_back(buffer):
-            self._pending.make_room()
+        pending = self._streams.pending
+        if not pending.take_back(buffer):
+            pending.make_room()
             buffer.acquire()
         # On the compute stream: on the reduce stream, the backward pass would wait for all queued reductions.
         buffer.tensor.zero_()
@@ -230,7 +241,7 @@ class ShardedReduction:
             ValueError: If autograd replaced a gradient instead of accumulating it.
         """
         _check_accumulated((slot.handle, slot.grad) for slot in self._slots)
-        stream = self._reduce_stream
+        stream = self._streams.reduce
         stream.wait_event(torch.cuda.current_stream().record_event())
 
         with torch.cuda.stream(stream):
@@ -238,18 +249,21 @@ class ShardedReduction:
             # the gather.
             source = torch.cat([slot.chunks for slot in self._slots], dim=1).view(-1)
             # After this copy, the reduce stream reads only its own temporaries.
-            self._pending.push(self._buffer, stream.record_event())
+            self._streams.pending.push(self._buffer, stream.record_event())
             shard = self._gradients.tensor
             output = torch.empty_like(shard)
             dist.reduce_scatter_single(output, source, op=dist.ReduceOp.SUM, group=self._gather_group)
             shard.add_(output)
-            if final:
+        if final:
+            all_reduce = self._streams.all_reduce
+            all_reduce.wait_event(stream.record_event())
+            with torch.cuda.stream(all_reduce):
                 self._gradients.reduce_replicas()
 
     def _free_buffer(self):
         if self._buffer.allocated:
             # A pending buffer waits for its reads. A backward pass that raised leaves a buffer that it never reduced.
-            self._pending.take_back(self._buffer)
+            self._streams.pending.take_back(self._buffer)
             self._buffer.release(after=None)
 
     def zero_grad(self):
@@ -263,24 +277,23 @@ class ShardedReduction:
         self._gradients.clear()
 
 
-class ReplicatedReduction:
-    """The gradients of trainable parameters without a gather, which autograd accumulates into directly."""
+class LocalReduction:
+    """The gradients of a local bucket, which autograd accumulates into directly."""
 
-    def __init__(self, plan: BucketPlan, handles: Sequence[ParameterHandle], reduce_stream: torch.cuda.Stream):
-        """Constructs the ``ReplicatedReduction`` object.
+    def __init__(self, plan: LocalBucketPlan, handles: Sequence[ParameterHandle], streams: SideStreams):
+        """Constructs the ``LocalReduction`` object.
 
         It points the gradients of the sharded and unsharded parameters at one flat buffer.
 
         Args:
             plan: The plan of the bucket.
             handles: The parameters, in buffer order.
-            reduce_stream: The stream that reduces gradients.
+            streams: The side streams of the runtime.
         """
-        self._reduce_stream = reduce_stream
+        self._streams = streams
 
         device = handles[0].unsharded.device
-        # The bucket is trainable, and plan_groups() rejects a trainable parameter without grad_dtype.
-        tensor = torch.zeros((plan.numel,), dtype=cast(torch.dtype, plan.grad_dtype), device=device)
+        tensor = torch.zeros((plan.numel,), dtype=plan.grad_dtype, device=device)
         # Each parameter with its gradient in the flat buffer, for the unsharded and the sharded parameter alike.
         self._grads: list[tuple[ParameterHandle, Tensor]] = []
         offset = 0
@@ -300,6 +313,14 @@ class ReplicatedReduction:
         """The full gradients of the parameters."""
         return self._gradients
 
+    def prepare(self):
+        """Checks that a backward pass may write the gradients.
+
+        Raises:
+            ValueError: If the final backward pass of the step already reduced the bucket.
+        """
+        _require_unreduced(self._gradients, (handle for handle, _ in self._grads))
+
     @torch.no_grad()
     def reduce(self, final: bool):
         """Sums the gradients across replicas on the final backward pass of the step.
@@ -313,7 +334,7 @@ class ReplicatedReduction:
         _check_accumulated(self._grads)
         if not final:
             return
-        stream = self._reduce_stream
+        stream = self._streams.all_reduce
         stream.wait_event(torch.cuda.current_stream().record_event())
         with torch.cuda.stream(stream):
             self._gradients.reduce_replicas()
@@ -328,4 +349,5 @@ class ReplicatedReduction:
         self._grads = []
 
 
-AnyReduction = ShardedReduction | ReplicatedReduction
+AnyReduction: TypeAlias = GatheredReduction | LocalReduction
+"""Type alias for the reduction of a gathered or a local bucket."""

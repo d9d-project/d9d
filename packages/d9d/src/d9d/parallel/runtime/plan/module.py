@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 
 from torch import nn
 
-from .bucket import BucketPlan, plan_buckets
+from .bucket import AnyBucketPlan, plan_buckets
 from .parameter import GroupName, ParameterName, ParameterPlan, group_names, plan_parameters
 
 
@@ -20,7 +20,7 @@ class ModulePlan:
     """
 
     roots: dict[GroupName, nn.Module]
-    buckets: list[BucketPlan]
+    buckets: list[AnyBucketPlan]
     loose: list[ParameterPlan]
 
     @property
@@ -40,7 +40,7 @@ def plan_modules(
     Args:
         modules: The roots of the other groups of each registered module, by module.
         training: Whether the job computes gradients.
-        bucket_size_mib: The size limit of buckets without a gather, in MiB.
+        bucket_size_mib: The size limit of local buckets, in MiB.
         gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:

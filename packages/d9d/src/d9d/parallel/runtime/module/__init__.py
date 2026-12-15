@@ -1,6 +1,7 @@
-"""The parameters of each registered module: its groups, its regions and its backward passes."""
+"""The parameters of each registered module: its groups, its regions and its forward and backward passes."""
 
-from .parameters import BoundModule, ModuleParameters, bind_module
-from .regions import BackwardPass
+from .bound import BoundModule
+from .parameters import ModuleParameters, bind_module
+from .regions import BackwardKind, BackwardPass, ForwardPass
 
-__all__ = ["BackwardPass", "BoundModule", "ModuleParameters", "bind_module"]
+__all__ = ["BackwardKind", "BackwardPass", "BoundModule", "ForwardPass", "ModuleParameters", "bind_module"]

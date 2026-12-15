@@ -3,7 +3,7 @@ import copy
 import pytest
 import torch
 import torch.distributed as dist
-from d9d.pipelining.api import mark_parameter_group, marked_parameter_groups
+from d9d.parallel.runtime import BackwardKind
 from torch import nn
 from torch.distributed.tensor import DTensor
 
@@ -27,52 +27,50 @@ class _Model(nn.Module):
         self.embed = nn.Parameter(torch.randn(_HIDDEN, _HIDDEN, device="cuda") * 0.3)
         self.scale = nn.Parameter(torch.randn(_HIDDEN, device="cuda"))
         self.frozen = nn.Parameter(torch.randn(_HIDDEN, device="cuda"), requires_grad=False)
-        self.first = mark_parameter_group(_Layer())
-        self.second = mark_parameter_group(_Layer())
+        self.first = _Layer()
+        self.second = _Layer()
         self.second.linear.weight = self.first.linear.weight
 
-    # Only makes marked_parameter_groups() accept the marks. The test drives the regions itself.
-    async def forward_steps(self, steps, inputs):
-        raise NotImplementedError
+    def group_roots(self):
+        return [self.first, self.second]
 
-    def region_modules(self):
-        return self, self.first, self.second, self.first, self
+    def region_roots(self):
+        # The region without a group uses no parameters.
+        return self, None, self.first, self.second, self.first, self
 
     def region(self, index, hidden):
         match index:
             case 0:
                 return torch.tanh(hidden @ self.embed.T + self.scale + self.frozen)
-            case 1 | 3:
+            case 1:
+                return hidden * 0.5
+            case 2 | 4:
                 return torch.tanh(self.first.linear(hidden))
-            case 2:
+            case 3:
                 return torch.tanh(self.second.linear(hidden))
-            case 4:
+            case 5:
                 return (hidden @ self.embed).square().sum() * self.scale.sum() * 1e-2
 
 
 def _inputs(rank, microbatch):
-    generator = torch.Generator(device="cuda").manual_seed(100 * rank + microbatch)
-    return torch.randn(3, _HIDDEN, device="cuda", generator=generator)
+    return torch.sin(torch.arange(3 * _HIDDEN, device="cuda").view(3, _HIDDEN) * (rank + 1) + 7 * microbatch)
 
 
-def _microbatch(parameters, model, order, inputs, final, prefetch, dtype):
+def _microbatch(parameters, model, inputs, kind):
     regions = []
-    hidden = inputs if dtype is None else inputs.to(dtype)
-    for index, group in enumerate(order):
-        region_inputs = hidden.detach().requires_grad_(index > 0)
-        # As a caller does, the prefetch follows the order that the first microbatch recorded.
-        recorded = parameters.order
-        next_group = recorded[index + 1] if prefetch and recorded is not None and index + 1 < len(order) else None
-        with parameters.group_weights(group, next_group):
-            hidden = model.region(index, region_inputs)
-        regions.append((region_inputs, hidden))
-    parameters.record_order(order)
+    hidden = inputs
+    with parameters.forward() as forward:
+        for index, root in enumerate(model.region_roots()):
+            # Each region gets its own graph, as a pipeline stage does, so the backward pass can run region by region.
+            region_inputs = hidden.detach().requires_grad_(index > 0)
+            with forward.region(root):
+                hidden = model.region(index, region_inputs)
+            regions.append((region_inputs, hidden))
 
-    backward = parameters.backward(final=final)
+    backward = parameters.backward(kind)
     grad = None
-    for index in reversed(range(len(order))):
-        region_inputs, outputs = regions[index]
-        with backward.region(index):
+    for region_inputs, outputs in reversed(regions):
+        with backward.region():
             torch.autograd.backward(outputs, grad)
         grad = region_inputs.grad
 
@@ -108,29 +106,26 @@ def _sgd(model):
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
-@pytest.mark.parametrize("prefetch", [False, True])
-def test_regions_match_one_device(dist_ctx_factory, mesh, prefetch):
+def test_regions_match_one_device(dist_ctx_factory, mesh):
     dist_ctx = dist_ctx_factory(mesh)
     model = _Model()
     reference = copy.deepcopy(model)
     place_hsdp(model, dist_ctx)
     runtime = make_runtime()
-    runtime.register(model, marked_parameter_groups(model))
-    bound = runtime.bind()
-    try:
+    runtime.register(model, model.group_roots())
+    with runtime.bind() as bound:
         parameters = bound.parameters(model)
-        order = tuple(model.region_modules())
+        regions = len(model.region_roots())
         tolerance = grad_tolerance_for(torch.float32)
-        # Several steps check that the gathers read the weights that the previous optimizer step wrote.
+        # Several steps check that the gathers read the weights that the previous optimizer step wrote. The first
+        # microbatch records the order, and the later ones prefetch along it.
         for step in range(3):
             bound.zero_grad()
             for microbatch in range(2):
-                inputs = _inputs(dist.get_rank(), 10 * step + microbatch)
-                _microbatch(parameters, model, order, inputs, final=microbatch == 1, prefetch=prefetch, dtype=None)
+                kind = BackwardKind.final if microbatch == 1 else BackwardKind.intermediate
+                _microbatch(parameters, model, _inputs(dist.get_rank(), 10 * step + microbatch), kind)
             bound.wait()
-            _reference_step(reference, step, len(order))
+            _reference_step(reference, step, regions)
             _assert_grads_match(model, reference, tolerance)
             _sgd(model)
             _sgd(reference)
-    finally:
-        bound.close()

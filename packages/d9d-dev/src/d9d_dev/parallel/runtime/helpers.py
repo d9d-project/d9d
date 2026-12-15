@@ -2,7 +2,7 @@ from collections.abc import Callable
 
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
-from d9d.parallel.runtime import BoundParameters, ParameterRuntime
+from d9d.parallel.runtime import BackwardKind, BoundParameters, ParameterRuntime
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
@@ -41,10 +41,15 @@ def make_runtime(training: bool = True) -> ParameterRuntime:
 
 
 def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[[], None]):
-    """Runs the forward and backward pass of a module without other groups and finishes the gradients of the step."""
+    """Runs a module without other groups in one backward region and finishes the gradients of the step.
+
+    An empty forward pass records the order. The closure runs the forward and the backward pass with the weights of the
+    backward region.
+    """
     parameters = bound.parameters(module)
-    parameters.record_order((module,))
-    with parameters.backward(final=True).region(0):
+    with parameters.forward() as forward, forward.region(module):
+        pass
+    with parameters.backward(BackwardKind.final).region():
         closure()
     bound.wait()
 

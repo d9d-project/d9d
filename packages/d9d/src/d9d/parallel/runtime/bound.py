@@ -23,6 +23,7 @@ class BoundParameters:
         """
         self._streams = streams
         self._modules = modules
+        self._parameters = {module: ModuleParameters(bound) for module, bound in modules.items()}
         self._closed = False
         # Whether wait() finished the gradients of the current step.
         self._finished = False
@@ -60,9 +61,9 @@ class BoundParameters:
             ValueError: If the bound parameters are closed, or if ``module`` is not registered.
         """
         self._require_open()
-        if module not in self._modules:
+        if module not in self._parameters:
             raise ValueError(f"The module ({type(module).__name__}) is not registered. Call register() before bind().")
-        return self._modules[module].parameters
+        return self._parameters[module]
 
     def wait(self):
         """Finishes the gradients of the step and runs the post-accumulate-grad hooks of the sharded parameters.
@@ -83,8 +84,8 @@ class BoundParameters:
             if missing:
                 raise ValueError(
                     f"The backward passes of the module ({type(module).__name__}) did not reduce the parameter "
-                    f"groups ({missing}). Run a backward pass with final=True over every region of the module before "
-                    "wait()."
+                    f"groups ({missing}). Run a backward pass of the kind BackwardKind.final over every region of the "
+                    "module before wait()."
                 )
 
         gradients = self._gradients()
@@ -146,8 +147,8 @@ class BoundParameters:
     def close(self):
         """Releases the buffers, the hooks and the unsharded parameters.
 
-        It sets the gradients of the sharded parameters to ``None``. Afterwards, the methods of this object and of its
-        ``ModuleParameters`` raise. A second call does nothing.
+        It sets the gradients of the sharded parameters to ``None``. Afterwards, the other methods of this object and
+        the methods of its ``ModuleParameters`` raise. A second call does nothing.
         """
         if self._closed:
             return
@@ -155,4 +156,5 @@ class BoundParameters:
         for bound in self._modules.values():
             bound.close()
         self._modules = {}
+        self._parameters = {}
         self._closed = True

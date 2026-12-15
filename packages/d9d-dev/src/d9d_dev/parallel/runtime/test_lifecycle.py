@@ -1,11 +1,11 @@
 import pytest
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters
-from d9d.pipelining.api import mark_parameter_group, marked_parameter_groups
+from d9d.parallel.runtime import BackwardKind, ParameterRuntime
 from torch import nn
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
-from d9d_dev.parallel.runtime.helpers import distribute_parameters, make_runtime, run_one_region
+from d9d_dev.parallel.runtime.helpers import make_runtime, run_one_region
 
 
 def _parameters():
@@ -48,6 +48,9 @@ def test_wait_finishes_each_step_once():
                 torch.ones_like(parameters["optional"]) if use_optional else torch.zeros_like(parameters["optional"])
             )
             torch.testing.assert_close(parameters["optional"].grad, expected)
+    # The with block closes the bound parameters, which drops the gradients.
+    assert bound.closed
+    assert parameters["used"].grad is None
 
 
 @pytest.mark.local
@@ -92,14 +95,21 @@ def test_wait_preconditions_can_be_corrected():
     with runtime.bind() as bound:
         bound.zero_grad()
         module_parameters = bound.parameters(parameters)
-        with module_parameters.group_weights(parameters, None):
+        # A backward pass inside the forward pass writes the gradients, but nothing reduces them.
+        with module_parameters.forward() as forward, forward.region(parameters):
             _backward(parameters, use_optional=False)
         with pytest.raises(ValueError, match="did not reduce the parameter groups"):
             bound.wait()
 
+        # A pass that writes no weight gradients reduces nothing.
         bound.zero_grad()
-        module_parameters.record_order((parameters,))
-        with module_parameters.backward(final=True).region(0):
+        with module_parameters.backward(BackwardKind.inputs).region():
+            pass
+        with pytest.raises(ValueError, match="did not reduce the parameter groups"):
+            bound.wait()
+
+        bound.zero_grad()
+        with module_parameters.backward(BackwardKind.final).region():
             _backward(parameters, use_optional=False)
         expected = parameters["used"].grad
         parameters["used"].grad = torch.empty_like(expected)
@@ -114,29 +124,57 @@ def test_wait_preconditions_can_be_corrected():
 class _Groups(nn.Module):
     def __init__(self):
         super().__init__()
-        self.first = mark_parameter_group(nn.Linear(4, 4, device="cuda"))
-        self.second = mark_parameter_group(nn.Linear(4, 4, device="cuda"))
-
-    async def forward_steps(self, steps, inputs):
-        hidden = await steps.call(self.first, inputs)
-        return await steps.call(self.second, hidden)
+        self.first = nn.Linear(4, 4, device="cuda")
+        self.second = nn.Linear(4, 4, device="cuda")
 
 
-def _record_twice(runtime, bound, model):
-    bound.parameters(model).record_order((model, model.first, model.second))
-    bound.parameters(model).record_order((model, model.second, model.first))
+def _forward(bound, model, roots):
+    with bound.parameters(model).forward() as forward:
+        for root in roots:
+            with forward.region(root):
+                pass
+
+
+def _change_order(runtime, bound, model):
+    _forward(bound, model, (model, model.first, model.second))
+    _forward(bound, model, (model, model.second, model.first))
+
+
+def _step(bound, model):
+    _forward(bound, model, (model, model.first, model.second))
+    backward = bound.parameters(model).backward(BackwardKind.final)
+    for _ in range(3):
+        with backward.region():
+            pass
+    return backward
+
+
+def _region_after_the_last(runtime, bound, model):
+    with _step(bound, model).region():
+        pass
+
+
+def _second_final_pass(runtime, bound, model):
+    _step(bound, model)
+    _step(bound, model)
 
 
 def _use_parameters_after_rebind(runtime, bound, model):
     parameters = bound.parameters(model)
     bound.close()
-    with runtime.bind(), parameters.group_weights(model, None):
+    with runtime.bind(), parameters.forward():
         pass
 
 
-def _register_foreign_group(runtime, bound, model):
+def _register_with_roots(runtime, bound, roots):
+    other = nn.Sequential(nn.Linear(4, 4))
     bound.close()
-    runtime.register(nn.Linear(4, 4), [model.first])
+    runtime.register(other, roots(other))
+
+
+def _bind_again(runtime, bound, model):
+    bound.close()
+    runtime.bind()
 
 
 def _tie_across_modules(runtime, bound, model):
@@ -147,7 +185,14 @@ def _tie_across_modules(runtime, bound, model):
     runtime.bind()
 
 
+def _without_grad_dtype(runtime, bound, model):
+    model.first.weight.grad_dtype = None
+    _bind_again(runtime, bound, model)
+
+
 def _step_after_close(runtime, bound, model):
+    bound.close()
+    # A second close does nothing.
     bound.close()
     bound.zero_grad()
 
@@ -157,30 +202,38 @@ def _step_after_close(runtime, bound, model):
     ("call", "match"),
     [
         pytest.param(
+            lambda runtime, bound, model: ParameterRuntime(gather_dims=(), bucket_size_mib=0, training=True),
+            r"bucket_size_mib \(0\) must be positive",
+            id="bucket_size",
+        ),
+        pytest.param(
             lambda runtime, bound, model: bound.parameters(nn.Linear(4, 4)),
             r"module \(Linear\) is not registered",
             id="unknown_module",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.parameters(model).record_order((nn.Linear(4, 4),)),
+            lambda runtime, bound, model: _forward(bound, model, (nn.Linear(4, 4),)),
             r"module \(Linear\) is not the root of a parameter group",
             id="unknown_group",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.parameters(model).record_order((model, model.first)),
+            lambda runtime, bound, model: _forward(bound, model, (model, model.first)),
             r"omitted the parameters",
             id="omitted",
         ),
         pytest.param(
-            _record_twice,
-            r"order \(\['_Groups', 'second', 'first'\]\) of the module \(_Groups\) differs",
+            _change_order,
+            r"enters the group \(second\) at the region \(1\), but the recorded order is "
+            r"\(\['_Groups', 'first', 'second'\]\)",
             id="changed_order",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.parameters(model).backward(final=True),
+            lambda runtime, bound, model: bound.parameters(model).backward(BackwardKind.final),
             r"no recorded order",
-            id="backward",
+            id="backward_before_forward",
         ),
+        pytest.param(_region_after_the_last, r"already ran all its regions", id="region_after_the_last"),
+        pytest.param(_second_final_pass, r"already reduced the gradients", id="second_final_pass"),
         pytest.param(
             lambda runtime, bound, model: runtime.register(nn.Linear(4, 4), []),
             r"Close the BoundParameters first",
@@ -191,7 +244,13 @@ def _step_after_close(runtime, bound, model):
             r"already bound. Close the BoundParameters first",
             id="bind_twice",
         ),
+        pytest.param(
+            lambda runtime, bound, model: (bound.close(), runtime.register(model, [])),
+            r"already registered",
+            id="register_twice",
+        ),
         pytest.param(_tie_across_modules, r"Place tied parameters in one registered module", id="tied_across_modules"),
+        pytest.param(_without_grad_dtype, r"has grad_dtype None", id="without_grad_dtype"),
         pytest.param(
             lambda runtime, bound, model: bound.scale_grads(torch.ones((), device="cuda")),
             r"Call wait\(\) before scale_grads\(\)",
@@ -199,39 +258,69 @@ def _step_after_close(runtime, bound, model):
         ),
         pytest.param(_use_parameters_after_rebind, r"belong to a closed bind", id="parameters_after_rebind"),
         pytest.param(_step_after_close, r"bound parameters are closed. Call bind\(\) again", id="step_after_close"),
-        pytest.param(_register_foreign_group, r"is not a submodule of the module", id="foreign_group"),
+        pytest.param(
+            lambda runtime, bound, model: _register_with_roots(runtime, bound, lambda other: [model.first]),
+            r"is not a submodule of the module",
+            id="foreign_root",
+        ),
+        pytest.param(
+            lambda runtime, bound, model: _register_with_roots(runtime, bound, lambda other: [other]),
+            r"is not a submodule of the module",
+            id="module_as_root",
+        ),
+        pytest.param(
+            lambda runtime, bound, model: _register_with_roots(runtime, bound, lambda other: [other[0], other[0]]),
+            r"is repeated",
+            id="repeated_root",
+        ),
     ],
 )
 def test_runtime_rejects_misuse(call, match):
     runtime = make_runtime()
     model = _Groups()
-    runtime.register(model, marked_parameter_groups(model))
+    runtime.register(model, [model.first, model.second])
     with runtime.bind() as bound, pytest.raises(ValueError, match=match):
         call(runtime, bound, model)
 
 
-@pytest.mark.local
-def test_registration_and_close_are_checked():
-    runtime = make_runtime()
-    module = nn.Linear(4, 4, device="cuda")
-    runtime.register(module, [])
-    with pytest.raises(ValueError, match="already registered"):
-        runtime.register(module, [])
-    bound = runtime.bind()
-    bound.close()
-    # A second close does nothing.
-    bound.close()
-    for call in (lambda: bound.parameters(module), lambda: bound.scale_grads(torch.ones(())), bound.wait):
-        with pytest.raises(ValueError, match=r"Call bind\(\) again"):
-            call()
+def _uneven_shard(mesh):
+    # Rank 0 holds 3 rows and rank 1 one row, while torch.chunk gives every rank 2 rows.
+    rows = {0: 3, 1: 1}.get(mesh.get_local_rank(), 2)
+    local = torch.zeros(rows, 16, device="cuda")
+    return DTensor.from_local(local, mesh, (Shard(0),), shape=torch.Size((16, 16)), stride=(16, 1))
 
 
 @pytest.mark.distributed
-def test_bind_rejects_shards_that_it_cannot_gather(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=8)))
-    model = nn.Linear(16, 16, bias=False, device="cuda")
-    distribute_parameters(model, dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD], (Shard(1),))
+@pytest.mark.parametrize(
+    ("shard", "match"),
+    [
+        pytest.param(
+            lambda dist_ctx: _distribute(dist_ctx, (DenseDim.DP_CP_SHARD,), (Shard(1),)),
+            r"cannot gather",
+            id="not_shard_0",
+        ),
+        pytest.param(
+            lambda dist_ctx: _distribute(dist_ctx, (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD), (Shard(0), Shard(0))),
+            r"along a gather dimension and along another mesh dimension",
+            id="gather_and_other_dimension",
+        ),
+        pytest.param(
+            lambda dist_ctx: _uneven_shard(dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD]),
+            r"but torch.chunk gives",
+            id="not_torch_chunk",
+        ),
+    ],
+)
+def test_bind_rejects_shards_that_it_cannot_gather(dist_ctx_factory, shard, match):
+    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=4)))
+    model = nn.Module()
+    model.weight = nn.Parameter(shard(dist_ctx))
     runtime = make_runtime()
     runtime.register(model, [])
-    with pytest.raises(ValueError, match="cannot gather"):
+    with pytest.raises(ValueError, match=match):
         runtime.bind()
+
+
+def _distribute(dist_ctx, dims, placements):
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[dims]
+    return distribute_tensor(torch.zeros(16, 16, device="cuda"), mesh, placements)

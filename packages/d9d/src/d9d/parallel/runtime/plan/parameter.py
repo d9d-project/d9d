@@ -2,6 +2,7 @@ import dataclasses
 from collections.abc import Sequence
 from typing import TypeAlias
 
+import torch
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 
@@ -27,14 +28,14 @@ class ParameterPlan:
         owners: Each module that holds the parameter, with its name there. A tied parameter has several.
         sharded: The parameter that the optimizer and checkpoints see: a ``DTensor``, or a plain tensor in a job
             without parallelism.
-        trainable: Whether the job computes the gradient of the parameter.
+        grad_dtype: The dtype of the gradient, or ``None`` if the job computes no gradient of the parameter.
         groups: The groups that hold the parameter. A tied parameter or a shared module has several.
     """
 
     name: ParameterName
     owners: list[tuple[nn.Module, str]]
     sharded: nn.Parameter
-    trainable: bool
+    grad_dtype: torch.dtype | None
     groups: set[GroupName]
 
 
@@ -130,11 +131,13 @@ def plan_parameters(
 
 
 def _new_plan(name: ParameterName, param: nn.Parameter, training: bool) -> ParameterPlan:
-    plan = ParameterPlan(name=name, owners=[], sharded=param, trainable=training and param.requires_grad, groups=set())
+    trainable = training and param.requires_grad
     # PyTorch accepts a gradient of any dtype with grad_dtype None, but a gradient buffer needs one dtype.
-    if plan.trainable and param.grad_dtype is None:
+    if trainable and param.grad_dtype is None:
         raise ValueError(
             f"The trainable parameter ({name}) has grad_dtype None, so the runtime cannot allocate its gradient "
             "buffer. Set grad_dtype to a dtype, e.g. param.grad_dtype = param.dtype."
         )
-    return plan
+    return ParameterPlan(
+        name=name, owners=[], sharded=param, grad_dtype=param.grad_dtype if trainable else None, groups=set()
+    )

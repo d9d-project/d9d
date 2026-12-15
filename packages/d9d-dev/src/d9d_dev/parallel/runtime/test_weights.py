@@ -1,6 +1,6 @@
 import pytest
 import torch
-from d9d.pipelining.api import mark_parameter_group, marked_parameter_groups
+from d9d.parallel.runtime import BackwardKind
 from torch import nn
 
 from d9d_dev.parallel.runtime.helpers import MESHES, make_runtime, place_hsdp, run_one_region
@@ -19,7 +19,7 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
     inputs = torch.ones((1, 16), device="cuda")
 
     def _forward():
-        with torch.no_grad(), bound.parameters(model).group_weights(model, None):
+        with torch.no_grad(), bound.parameters(model).forward() as forward, forward.region(model):
             return model(inputs)
 
     bound = runtime.bind()
@@ -50,13 +50,9 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
 class _TiedGroups(nn.Module):
     def __init__(self):
         super().__init__()
-        self.first = mark_parameter_group(nn.Linear(4, 4, bias=False, device="cuda"))
-        self.second = mark_parameter_group(nn.Linear(4, 4, bias=False, device="cuda"))
+        self.first = nn.Linear(4, 4, bias=False, device="cuda")
+        self.second = nn.Linear(4, 4, bias=False, device="cuda")
         self.second.weight = self.first.weight
-
-    async def forward_steps(self, steps, inputs):
-        hidden = await steps.call(self.first, inputs)
-        return await steps.call(self.second, hidden)
 
 
 class _AliasGroup(nn.Module):
@@ -64,70 +60,87 @@ class _AliasGroup(nn.Module):
         super().__init__()
         self.scale = scale
 
-    def forward(self, inputs):
-        return inputs * self.scale
-
 
 class _AliasModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.scale = nn.Parameter(torch.ones(4, 4, device="cuda"))
         # The group holds the parameter that the module owns, as a shared embedding of a head does.
-        self.alias = mark_parameter_group(_AliasGroup(self.scale))
-
-    async def forward_steps(self, steps, inputs):
-        return await steps.call(self.alias, inputs)
+        self.alias = _AliasGroup(self.scale)
 
 
 def _aliases():
     module = nn.Module()
     module.first = nn.Parameter(torch.ones(4, 4, device="cuda"))
     module.second = module.first
-    return module, [(module, module, "first", "second")]
+    return module, [], [(module, lambda: (module.first, module.second))]
 
 
 def _tied_groups():
     model = _TiedGroups()
-    return model, [(model.first, model.second, "weight", "weight"), (model.second, model.first, "weight", "weight")]
+
+    def uses():
+        return model.first.weight, model.second.weight
+
+    return model, [model.first, model.second], [(model.first, uses), (model.second, uses)]
 
 
 def _alias_group():
     model = _AliasModel()
-    return model, [(model.alias, model, "scale", "scale")]
+    return model, [model.alias], [(model.alias, lambda: (model.alias.scale, model.scale))]
 
 
 @pytest.mark.local
 @pytest.mark.parametrize("build", [_aliases, _tied_groups, _alias_group], ids=["aliases", "tied_groups", "alias_group"])
 def test_one_parameter_has_one_unsharded_parameter(build):
-    model, uses = build()
+    model, roots, uses = build()
     originals = {id(param): param for param in model.parameters()}
     runtime = make_runtime()
-    runtime.register(model, marked_parameter_groups(model))
-    bound = runtime.bind()
-    try:
+    runtime.register(model, roots)
+    with runtime.bind() as bound:
         # The optimizer writes the sharded parameter, and every group that uses it must see the write.
         for param in originals.values():
             param.data.fill_(2)
-        parameters = bound.parameters(model)
-        for group, other, name, other_name in uses:
-            with parameters.group_weights(group, None):
-                param = getattr(group, name)
-                assert param is getattr(other, other_name)
-                assert torch.equal(param, torch.full_like(param, 2))
+        with bound.parameters(model).forward() as forward:
+            for root, owners in uses:
+                with forward.region(root):
+                    param, *others = owners()
+                    # The region computes with the unsharded parameter, which every owner holds.
+                    assert id(param) not in originals
+                    assert all(other is param for other in others)
+                    assert torch.equal(param, torch.full_like(param, 2))
         assert {id(param): param for param in model.parameters()} == originals
-    finally:
-        bound.close()
 
 
-@pytest.mark.local
-def test_close_frees_what_bind_allocated():
+@pytest.mark.distributed
+@pytest.mark.parametrize("mesh", MESHES)
+def test_close_frees_what_bind_allocated(dist_ctx_factory, mesh):
     model = nn.Linear(1024, 1024, device="cuda")
+    place_hsdp(model, dist_ctx_factory(mesh))
     runtime = make_runtime()
     runtime.register(model, [])
     allocated = torch.cuda.memory_allocated()
     for _ in range(3):
-        bound = runtime.bind()
+        with runtime.bind() as bound:
+            bound.zero_grad()
+            run_one_region(bound, model, lambda: model(torch.ones(2, 1024, device="cuda")).sum().backward())
+        assert torch.cuda.memory_allocated() == allocated
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mesh", MESHES)
+def test_backward_pass_frees_its_gradient_buffers(dist_ctx_factory, mesh):
+    model = nn.Linear(1024, 1024, device="cuda")
+    place_hsdp(model, dist_ctx_factory(mesh))
+    runtime = make_runtime()
+    runtime.register(model, [])
+    with runtime.bind() as bound:
         bound.zero_grad()
-        run_one_region(bound, model, lambda: model(torch.ones(2, 1024, device="cuda")).sum().backward())
-        bound.close()
+        parameters = bound.parameters(model)
+        with parameters.forward() as forward, forward.region(model):
+            pass
+        allocated = torch.cuda.memory_allocated()
+        # The forward passes that follow an intermediate pass, e.g. in 1F1B, must not keep its gradient buffers.
+        with parameters.backward(BackwardKind.intermediate).region():
+            model(torch.ones(2, 1024, device="cuda")).sum().backward()
         assert torch.cuda.memory_allocated() == allocated
