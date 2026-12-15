@@ -12,6 +12,8 @@ The `d9d.loop.auto` package builds standard optimizers from a Pydantic configura
 
 For a custom optimizer, implement the `OptimizerProvider` protocol. It receives the model stage and returns a PyTorch optimizer. Each optimizer step runs with the global generators seeded per step and stage, so an optimizer can draw from them. See [Random Numbers in the Loop](../determinism.md).
 
+Before a checkpoint, the loop creates the state of a parameter that has had no gradient yet with a step on zero gradients at a zero learning rate. Then it restores the optimizer from its `state_dict()`. So such a step must not change the parameters.
+
 ## Usage
 
 `AutoOptimizerConfig` is a discriminated union, so validate it with a Pydantic `TypeAdapter`:

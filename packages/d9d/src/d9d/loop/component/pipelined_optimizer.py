@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch.profiler import record_function
@@ -8,6 +8,36 @@ from d9d.optim import OptimizerProtocol
 from d9d.rng import fork_rng_child
 
 
+def _state_dict_with_placeholders(optimizer: torch.optim.Optimizer) -> tuple[dict[str, Any], list[int]]:
+    state_dict = optimizer.state_dict()
+    params = [param for group in optimizer.param_groups for param in group["params"]]
+    indices = [index for group in state_dict["param_groups"] for index in group["params"]]
+    missing = [param.requires_grad and param not in optimizer.state for param in params]
+    if not any(missing):
+        return state_dict, []
+
+    # Distributed Checkpoint saves and loads only tensors that exist, and an optimizer creates the state of a parameter
+    # on its first step with a gradient. A step on zero gradients at a zero learning rate creates it, as
+    # _init_optim_state() in torch.distributed.checkpoint.state_dict does. The step can draw from the global
+    # generators, and the loop seeds them again before each training step.
+    grads = [param.grad for param in params]
+    for param, is_missing in zip(params, missing, strict=True):
+        param.grad = torch.zeros_like(param) if is_missing else None
+    for group in optimizer.param_groups:
+        group["lr"] = torch.zeros_like(group["lr"]) if torch.is_tensor(group["lr"]) else 0.0
+    optimizer.step()
+    for param, grad in zip(params, grads, strict=True):
+        param.grad = grad
+
+    # The step changes more than the state of the parameters, e.g. the learning rate or the generator of
+    # StochasticAdamW. The state dict holds everything the optimizer needs to resume, so the one from before the step
+    # gives the rest of the checkpoint, and loading it undoes the step.
+    state_dict_with_placeholders = {**state_dict, "state": optimizer.state_dict()["state"]}
+    optimizer.load_state_dict(state_dict)
+    placeholders = [index for index, is_missing in zip(indices, missing, strict=True) if is_missing]
+    return state_dict_with_placeholders, placeholders
+
+
 class PipelinedOptimizer(OptimizerProtocol, Offloadable):
     """Optimizer that combines the optimizers of all stages hosted on a pipeline-parallel rank.
 
@@ -15,7 +45,7 @@ class PipelinedOptimizer(OptimizerProtocol, Offloadable):
     optimizer. This class exposes them as one optimizer.
     """
 
-    def __init__(self, optimizers: dict[int, OptimizerProtocol]):
+    def __init__(self, optimizers: dict[int, torch.optim.Optimizer]):
         """Constructs the ``PipelinedOptimizer`` object.
 
         Args:
@@ -27,11 +57,37 @@ class PipelinedOptimizer(OptimizerProtocol, Offloadable):
         self._offload_mirror: dict[tuple[int, int, str], OffloadedTensor] | None = None
 
     def state_dict(self) -> dict[str, Any]:
-        return {f"stage_{stage_index}": optimizer.state_dict() for stage_index, optimizer in self._optimizers.items()}
+        """Returns the state of every optimizer, with state for every trainable parameter.
+
+        A parameter that has no state yet gets placeholder state, which ``placeholders`` lists by stage. The optimizers
+        keep no placeholder state, so their steps stay the same as without the call.
+
+        Returns:
+            The state dict.
+        """
+        state_dict: dict[str, Any] = {}
+        placeholders: dict[str, list[int]] = {}
+        for stage_index, optimizer in self._optimizers.items():
+            stage_key = f"stage_{stage_index}"
+            stage_state, placeholders[stage_key] = _state_dict_with_placeholders(optimizer)
+            # Distributed Checkpoint loads a value that is not a tensor, e.g. the step of StochasticAdamW, under the
+            # string of an integer key, so the state of each parameter goes under the string of its index.
+            state = {str(index): value for index, value in stage_state["state"].items()}
+            state_dict[stage_key] = {**stage_state, "state": state}
+        state_dict["placeholders"] = placeholders
+        return state_dict
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Loads the state of every optimizer and drops the placeholder state.
+
+        Args:
+            state_dict: The state dict from ``state_dict()``.
+        """
         for stage_index, optimizer in self._optimizers.items():
-            optimizer.load_state_dict(state_dict[f"stage_{stage_index}"])
+            stage_state = state_dict[f"stage_{stage_index}"]
+            placeholders = set(state_dict["placeholders"][f"stage_{stage_index}"])
+            state = {int(key): value for key, value in stage_state["state"].items() if int(key) not in placeholders}
+            optimizer.load_state_dict({**stage_state, "state": state})
 
     def step(self) -> None:
         with record_function("Optimizer Step"):
@@ -61,7 +117,7 @@ class PipelinedOptimizer(OptimizerProtocol, Offloadable):
 
         mirror: dict[tuple[int, int, str], OffloadedTensor] = {}
         for optimizer_index, optimizer in enumerate(self._optimizers.values()):
-            for param, param_state in cast(torch.optim.Optimizer, optimizer).state.items():
+            for param, param_state in optimizer.state.items():
                 for key, value in param_state.items():
                     if not torch.is_tensor(value):
                         continue
@@ -85,7 +141,7 @@ class PipelinedOptimizer(OptimizerProtocol, Offloadable):
 
         device = ctx.device
         for optimizer_index, optimizer in enumerate(self._optimizers.values()):
-            for param, param_state in cast(torch.optim.Optimizer, optimizer).state.items():
+            for param, param_state in optimizer.state.items():
                 for key, value in param_state.items():
                     if not torch.is_tensor(value):
                         continue
