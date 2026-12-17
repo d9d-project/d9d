@@ -13,6 +13,7 @@ from .builtin import BASE_DOMAIN, _builtin_domains
 from .configured import DistributedContext
 from .domain import DeviceMeshDomain, MeshDim
 from .params import DeviceMeshParameters
+from .resources import DistributedResources
 
 # The ranks of each group of one partition, sorted. Two dimensions with the same key share their groups.
 _PartitionKey = tuple[tuple[int, ...], ...]
@@ -147,8 +148,9 @@ def init_dist_context(
 
     In a distributed job, every rank must call it with the same ``params`` and the same ``extra_domains``.
 
-    On exit, it restores the ``DTensor`` RNG tracker. If the block did not raise, it also destroys the process groups
-    that it created, including the default one.
+    On exit, it restores the ``DTensor`` RNG tracker. If the block did not raise, it also closes the resources of the
+    context and then destroys the process groups that it created, including the default one. If a resource fails to
+    close, the groups stay.
 
     Args:
         params: The parallelism degrees and the sections of the built-in domains.
@@ -160,6 +162,7 @@ def init_dist_context(
     Raises:
         ValueError: If the degrees do not match the world size or the GPUs, if a domain is invalid, or if the
             ranks pass different domains.
+        ExceptionGroup: If resources of the context fail to close.
     """
     if dist.is_initialized():
         world_size, rank = dist.get_world_size(), dist.get_rank()
@@ -188,7 +191,10 @@ def init_dist_context(
     else:
         meshes, groups = {}, []
 
-    with _dtensor_rng_tracker(meshes[BASE_DOMAIN]) if is_distributed else nullcontext():
+    with (
+        _dtensor_rng_tracker(meshes[BASE_DOMAIN]) if is_distributed else nullcontext(),
+        DistributedResources() as resources,
+    ):
         yield DistributedContext(
             rank=rank,
             world_size=world_size,
@@ -197,10 +203,12 @@ def init_dist_context(
             domain_dims=domain_dims,
             meshes=meshes,
             groups=groups,
+            resources=resources,
         )
 
     # Reached only if the block did not raise: destroying a group waits for ranks that can hang in a collective.
-    # The script can call destroy_process_group(), which destroys all groups.
+    # The script can call destroy_process_group() in the block, which destroys all groups, only if the context has no
+    # resources: they close over the groups above.
     if not dist.is_initialized():
         return
     # Reverse order, as destroy_process_group() does: ncclCommAbort() is collective in some NCCL versions.

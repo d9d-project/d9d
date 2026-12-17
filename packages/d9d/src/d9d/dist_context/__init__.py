@@ -6,6 +6,7 @@ from .domain import DeviceMeshDomain, MeshDim
 from .init import init_dist_context
 from .log import build_dist_logger
 from .params import DenseDomainConfig, DeviceMeshParameters, ExpertDomainConfig
+from .resources import DistributedResource, DistributedResources, DistributedResourceSpec
 
 __all__ = [
     "BASE_DOMAIN",
@@ -18,6 +19,9 @@ __all__ = [
     "DeviceMeshDomain",
     "DeviceMeshParameters",
     "DistributedContext",
+    "DistributedResource",
+    "DistributedResourceSpec",
+    "DistributedResources",
     "ExpertDim",
     "ExpertDomainConfig",
     "MeshDim",

@@ -8,12 +8,13 @@ import torch.distributed as dist
 from torch.distributed import DeviceMesh
 
 from .domain import DeviceMeshDomain, DimT, MeshDim
+from .resources import DistributedResources
 
 logger = logging.getLogger(__name__)
 
 
 class DistributedContext:
-    """The distributed state of one process: its rank, its GPU, its process groups and the meshes of its domains.
+    """The distributed state of one process: its rank, its GPU, its process groups, the meshes and the resources.
 
     Create it with ``init_dist_context()``. It is valid only inside the ``with`` block of ``init_dist_context()``.
     """
@@ -27,6 +28,7 @@ class DistributedContext:
         domain_dims: Mapping[DeviceMeshDomain, tuple[MeshDim, ...]],
         meshes: Mapping[DeviceMeshDomain, DeviceMesh],
         groups: list[dist.ProcessGroup],
+        resources: DistributedResources,
     ):
         """Constructs the ``DistributedContext`` object.
 
@@ -40,6 +42,7 @@ class DistributedContext:
             domain_dims: The dimensions of the mesh of every domain of the context.
             meshes: The mesh of every domain. Empty in a job without parallelism.
             groups: The process groups of the meshes, without the default process group.
+            resources: The resources that the process groups share.
         """
         self._rank = rank
         self._world_size = world_size
@@ -48,6 +51,7 @@ class DistributedContext:
         self._domain_dims = dict(domain_dims)
         self._meshes = dict(meshes)
         self._groups = list(groups)
+        self._resources = resources
 
     def _dims_of(self, domain: DeviceMeshDomain) -> tuple[MeshDim, ...]:
         if domain in self._domain_dims:
@@ -119,6 +123,11 @@ class DistributedContext:
         raise ValueError(
             f"The domain ({domain.name}) has no dimension ({dim}). Use one of {[str(item.name) for item in dims]}."
         )
+
+    @property
+    def resources(self) -> DistributedResources:
+        """The resources that the process groups share, such as communication buffers."""
+        return self._resources
 
     @property
     def is_distributed(self) -> bool:
