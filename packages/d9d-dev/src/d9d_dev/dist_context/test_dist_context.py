@@ -24,6 +24,8 @@ from d9d.dist_context import (
 from pydantic import ValidationError
 from torch.distributed.constants import default_pg_nccl_timeout
 
+from d9d_dev.dist_context.logged_resource import EventLog, LoggedResourceSpec
+
 
 class _DataContextParallelDim(StrEnum):
     PP = "pp"
@@ -267,9 +269,13 @@ def test_inconsistent_domains(dist_ctx_factory):
 
 @pytest.mark.distributed
 def test_exit_keeps_foreign_default_group():
+    log = EventLog()
     with init_dist_context(DeviceMeshParameters(data_parallel=2, context_parallel=4)) as ctx:
         group = ctx.mesh_for(BASE_DOMAIN).get_group(BaseDim.CP)
+        ctx.resources.get(LoggedResourceSpec("buffer", log, group=group))
 
+    # The resource closes while its group exists.
+    assert log.events == ["build buffer", "close buffer"]
     assert dist.is_initialized()
     # A destroyed group is no longer registered.
     with pytest.raises(KeyError):
@@ -277,13 +283,30 @@ def test_exit_keeps_foreign_default_group():
 
 
 @pytest.mark.distributed
-def test_error_in_block_keeps_groups():
+@pytest.mark.parametrize(
+    ("error_in_block", "expected_error", "expected_events"),
+    [
+        (True, pytest.RaisesExc(RuntimeError, match="error in the block"), ["build buffer"]),
+        (
+            False,
+            pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="failed to close buffer")),
+            ["build buffer", "close buffer"],
+        ),
+    ],
+)
+def test_error_keeps_groups(error_in_block, expected_error, expected_events):
+    log = EventLog()
     with (
-        pytest.raises(RuntimeError, match="error in the block"),
+        expected_error,
         init_dist_context(DeviceMeshParameters(data_parallel=2, context_parallel=4)) as ctx,
     ):
         group = ctx.mesh_for(BASE_DOMAIN).get_group(BaseDim.CP)
-        raise RuntimeError("error in the block")
+        ctx.resources.get(LoggedResourceSpec("buffer", log, fails_to_close=not error_in_block, group=group))
+        if error_in_block:
+            raise RuntimeError("error in the block")
+
+    # An error in the block leaves the resource open. A resource that fails to close raises from the exit.
+    assert log.events == expected_events
 
     # Destroying the group would wait for ranks that can hang in a collective, so it stays usable.
     value = torch.ones(1, device="cuda")

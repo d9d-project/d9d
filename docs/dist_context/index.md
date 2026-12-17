@@ -2,13 +2,13 @@
 
 ## About
 
-The `d9d.dist_context` package holds the distributed state of a process. Its `DistributedContext` knows the rank, the GPU of the rank, the process groups and the device meshes of the domains. Every component that needs these facts gets the context through its constructor. Do not read raw `os.environ` variables or create ad-hoc process groups: then the components can disagree about the topology. `DistributedContext` requires CUDA GPUs.
+The `d9d.dist_context` package holds the distributed state of a process. Its `DistributedContext` knows the rank, the GPU of the rank, the process groups and the device meshes of the domains, and holds the distributed resources of the groups. Every component that needs these facts gets the context through its constructor. Do not read raw `os.environ` variables or create ad-hoc process groups: then the components can disagree about the topology. `DistributedContext` requires CUDA GPUs.
 
 ## Creating and Closing the Context
 
 `init_dist_context()` creates the context from `DeviceMeshParameters`, once per process. In a distributed job, every rank calls it with the same arguments. It takes the world size and the rank from the default process group if one exists, and otherwise from `WORLD_SIZE` and `RANK` of the launcher. Without a launcher, the job has one rank and runs with `python`. The product of the four parallelism degrees must equal the world size.
 
-`init_dist_context()` is a context manager, and the context is valid only inside its `with` block. On exit, it destroys the groups that it created, including the default process group. If the block raises, the groups stay, so the job fails instead of hanging.
+`init_dist_context()` is a context manager, and the context is valid only inside its `with` block. On exit, it closes the [distributed resources](#distributed-resources) and then destroys the groups that it created, including the default process group. If the block raises, the resources and the groups stay, so the job fails instead of hanging. If a resource fails to close, the groups stay too.
 
 In a distributed job, the block also replaces the `DTensor` RNG tracker of the process. The default tracker of PyTorch broadcasts the generator state of rank 0, which would overwrite the seeds of the other pipeline stages. The previous tracker comes back on exit, also after an error.
 
@@ -74,6 +74,12 @@ Code that communicates checks `is_distributed` before it calls `mesh_for()`.
 A new kind of parallelism adds a domain that splits the ranks differently. For example, an image model can split the `cp` ranks into height and width. Subclass `DeviceMeshDomain` and return the dimensions of the mesh from `mesh_dims()`, outermost first. The context lays out the ranks along them row-major, as `init_device_mesh()` does. So dimensions that keep the order of the base dimensions group the ranks as they do. A domain takes its own degrees in its constructor.
 
 Pass the domain in `extra_domains` of `init_dist_context()`. The sizes of its dimensions must be positive and multiply to the world size, and the names of its dimensions must be unique. The names of all domains must be unique too. `mesh_for()` looks the mesh up by the domain object, so a domain object that was not passed raises, even if its name matches.
+
+## Distributed Resources
+
+`dist_context.resources` holds state that the ranks of process groups share, e.g. a communication buffer: one object for all modules, which the ranks build and close together. A resource is any object with `close()`. Its key is a specification, e.g. a frozen dataclass with `build()`, that holds exactly what `build()` reads. `resources.get(spec)` builds the resource once and returns it for every equal specification. A specification holds only groups of its own context. State that changes later, such as the size of a buffer, goes through methods of the resource.
+
+`build()` can request the resources it depends on. On exit, the context closes the resources in the reverse order of building, before it destroys the groups, so do not destroy the groups inside the block. All ranks request the resources in one order and skip those that they do not share, e.g. in the same `parallelize_*` function.
 
 ## Usage
 
@@ -153,6 +159,40 @@ DP_CP_DOMAIN = DataContextParallelDomain()
 
 with init_dist_context(params, extra_domains=(DP_CP_DOMAIN,)) as dist_context:
     shard_index = dist_context.coordinate(DP_CP_DOMAIN, DataContextParallelDim.DP_CP)
+```
+
+### A Distributed Resource
+
+```python
+import dataclasses
+
+import torch.distributed as dist
+
+from d9d.dist_context import EXPERT_DOMAIN, DistributedContext, DistributedResources, ExpertDim
+
+
+class CommunicationBuffer:
+    def __init__(self, group: dist.ProcessGroup):
+        ...  # Allocate together with the other ranks of the group.
+
+    def close(self):
+        ...  # Release together with the other ranks of the group.
+
+
+@dataclasses.dataclass(frozen=True)
+class CommunicationBufferSpec:
+    group: dist.ProcessGroup
+
+    def build(self, resources: DistributedResources) -> CommunicationBuffer:
+        return CommunicationBuffer(self.group)
+
+
+dist_context: DistributedContext = ...
+
+if dist_context.is_distributed:
+    group = dist_context.mesh_for(EXPERT_DOMAIN).get_group(ExpertDim.EP_SHARD)
+    # Every module of the group gets the same buffer.
+    buffer = dist_context.resources.get(CommunicationBufferSpec(group))
 ```
 
 ### Ordering the Ranks
