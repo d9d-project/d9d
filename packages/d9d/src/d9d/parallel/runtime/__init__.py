@@ -2,6 +2,14 @@
 
 from .bound import BoundParameters
 from .coordinator import ParameterRuntime
-from .module import BackwardKind, BackwardPass, ForwardPass, ModuleParameters
+from .module import BackwardKind, BackwardPass, ForwardPass, ModuleParameters, Region
 
-__all__ = ["BackwardKind", "BackwardPass", "BoundParameters", "ForwardPass", "ModuleParameters", "ParameterRuntime"]
+__all__ = [
+    "BackwardKind",
+    "BackwardPass",
+    "BoundParameters",
+    "ForwardPass",
+    "ModuleParameters",
+    "ParameterRuntime",
+    "Region",
+]

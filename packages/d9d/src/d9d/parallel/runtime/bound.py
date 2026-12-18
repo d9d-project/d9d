@@ -23,7 +23,6 @@ class BoundParameters:
         """
         self._streams = streams
         self._modules = modules
-        self._parameters = {module: ModuleParameters(bound) for module, bound in modules.items()}
         self._closed = False
         # Whether wait() finished the gradients of the current step.
         self._finished = False
@@ -46,7 +45,7 @@ class BoundParameters:
             raise ValueError("The bound parameters are closed. Call bind() again.")
 
     def _gradients(self) -> list[BucketGradients]:
-        return [item for bound in self._modules.values() for item in bound.gradients]
+        return [item for bound in self._modules.values() for item in bound.gradients.buckets]
 
     def parameters(self, module: nn.Module) -> ModuleParameters:
         """Returns the parameters of a registered module.
@@ -61,9 +60,9 @@ class BoundParameters:
             ValueError: If the bound parameters are closed, or if ``module`` is not registered.
         """
         self._require_open()
-        if module not in self._parameters:
+        if module not in self._modules:
             raise ValueError(f"The module ({type(module).__name__}) is not registered. Call register() before bind().")
-        return self._parameters[module]
+        return ModuleParameters(self._modules[module])
 
     def wait(self):
         """Finishes the gradients of the step and runs the post-accumulate-grad hooks of the sharded parameters.
@@ -71,19 +70,23 @@ class BoundParameters:
         Afterwards, the current stream sees the reduced gradients.
 
         Raises:
-            ValueError: If the bound parameters are closed, if the step is already finished, if the final backward
-                passes did not reduce a group, if a gradient of a sharded parameter was replaced, or if a hook set a
-                gradient to ``None``.
+            ValueError: If the bound parameters are closed, if the step is already finished, if a region is open, if a
+                backward pass that writes gradients raised, if a backward pass wrote a gradient outside the regions of a
+                pass that writes gradients, if the final backward passes did not reduce a group, if a gradient of a
+                sharded parameter was replaced, or if a hook set a gradient to ``None``.
         """
         self._require_open()
         if self._finished:
             raise ValueError("The gradients of this step are already finished. Call zero_grad() before the next step.")
 
-        for module, bound in self._modules.items():
+        for bound in self._modules.values():
+            bound.weights.require_no_open_regions()
+            bound.gradients.require_not_broken()
+            bound.gradients.require_no_stray()
             missing = bound.unreduced_groups()
             if missing:
                 raise ValueError(
-                    f"The backward passes of the module ({type(module).__name__}) did not reduce the parameter "
+                    f"The backward passes of the module ({bound.name}) did not reduce the parameter "
                     f"groups ({missing}). Run a backward pass of the kind BackwardKind.final over every region of the "
                     "module before wait()."
                 )
@@ -93,13 +96,14 @@ class BoundParameters:
             item.check()
 
         self._streams.wait_reductions()
-        # The optimizer writes the sharded weights after wait(), and a gather that no region used can still read them.
+        # The optimizer writes the sharded weights after wait(), and a pass that did not finish can hold the weights
+        # it prefetched.
         for bound in self._modules.values():
-            bound.invalidate_weights()
+            bound.weights.free()
         # From here on, a retry would run the hooks that already ran.
         self._finished = True
         for item in gradients:
-            item.finish()
+            item.run_hooks()
 
     @torch.no_grad()
     def scale_grads(self, factor: torch.Tensor):
@@ -112,7 +116,7 @@ class BoundParameters:
             ValueError: If the bound parameters are closed, or if ``wait()`` did not finish the step.
         """
         self._require_open()
-        # Before wait(), a reduction on the reduce stream can still overwrite the scaled gradients.
+        # Before wait(), a reduction on the reduce-scatter stream can still overwrite the scaled gradients.
         if not self._finished:
             raise ValueError("The gradients of this step are not finished. Call wait() before scale_grads().")
         tensors = [item.tensor for item in self._gradients()]
@@ -120,32 +124,24 @@ class BoundParameters:
             torch._foreach_mul_(tensors, factor)
 
     def zero_grad(self):
-        """Starts a step: zeroes the gradients and drops the unsharded weights.
+        """Starts a step: zeroes the gradients, ends every pass and drops the unsharded weights.
 
         Raises:
-            ValueError: If the bound parameters are closed.
+            ValueError: If the bound parameters are closed, or if a region is open.
         """
         self._require_open()
-        # A failed step can leave reductions queued on the reduce stream.
+        for bound in self._modules.values():
+            bound.weights.require_no_open_regions()
+        # A failed step can leave reductions queued on the reduce-scatter stream.
         self._streams.wait_reductions()
         for bound in self._modules.values():
             bound.zero_grad()
-            # A gather that started before the optimizer step holds the weights from before it.
-            bound.invalidate_weights()
+            # A failed step skips wait(), so a gather can hold the weights from before the optimizer step.
+            bound.weights.free()
         self._finished = False
 
-    def invalidate_weights(self):
-        """Drops the unsharded weights, so the next region gathers the sharded weights again.
-
-        Raises:
-            ValueError: If the bound parameters are closed.
-        """
-        self._require_open()
-        for bound in self._modules.values():
-            bound.invalidate_weights()
-
     def close(self):
-        """Releases the buffers, the hooks and the unsharded parameters.
+        """Releases the buffers and the unsharded parameters.
 
         It sets the gradients of the sharded parameters to ``None``. Afterwards, the other methods of this object and
         the methods of its ``ModuleParameters`` raise. A second call does nothing.
@@ -156,5 +152,4 @@ class BoundParameters:
         for bound in self._modules.values():
             bound.close()
         self._modules = {}
-        self._parameters = {}
         self._closed = True

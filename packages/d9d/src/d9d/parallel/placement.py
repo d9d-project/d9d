@@ -48,6 +48,18 @@ def split_placement_dims(data: DTensor) -> PlacementDims:
     return PlacementDims(replicate_dim_names=tuple(replicate_dim_names), shard_dim_names=tuple(shard_dim_names))
 
 
+def local_tensor(data: Tensor) -> Tensor:
+    """Returns the local tensor of a ``DTensor``, or the tensor itself.
+
+    Args:
+        data: A ``DTensor`` or a plain tensor.
+
+    Returns:
+        The tensor on this rank.
+    """
+    return data.to_local() if isinstance(data, DTensor) else data
+
+
 def dist_grad_from_local(data: DTensor, local_grad: Tensor) -> DTensor:
     """Builds a ``DTensor`` gradient over a local tensor, with the shape, stride and placements of a parameter.
 

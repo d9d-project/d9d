@@ -4,29 +4,24 @@ from collections.abc import Mapping, Sequence
 from torch import nn
 
 from .bucket import AnyBucketPlan, plan_buckets
-from .parameter import GroupName, ParameterName, ParameterPlan, group_names, plan_parameters
+from .parameter import GroupName, ParameterPlan, group_names, plan_parameters
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass(frozen=True, eq=False, slots=True)
 class ModulePlan:
-    """The plan of one registered module: its groups, its buckets and its parameters without a bucket.
-
-    Each parameter is in one bucket or in ``loose``.
+    """The plan of one registered module: its groups, its parameters and its buckets.
 
     Attributes:
+        name: The name of the module in errors: its class name and its place among the registered modules.
         roots: The root of each group by its name: the group of the module first, then the groups of its other roots.
-        buckets: The buckets in reduction order.
-        loose: The parameters without a bucket: those without a gather and without gradients.
+        parameters: The parameters, in the order of ``plan_parameters()``.
+        buckets: The buckets in reduction order. A parameter without a gather and without a gradient has none.
     """
 
+    name: str
     roots: dict[GroupName, nn.Module]
-    buckets: list[AnyBucketPlan]
-    loose: list[ParameterPlan]
-
-    @property
-    def parameters(self) -> list[ParameterPlan]:
-        """The parameters of the module."""
-        return [parameter for bucket in self.buckets for parameter in bucket.parameters] + self.loose
+    parameters: tuple[ParameterPlan, ...]
+    buckets: tuple[AnyBucketPlan, ...]
 
 
 def plan_modules(
@@ -51,22 +46,24 @@ def plan_modules(
             the placements of a parameter are not supported, or if a shard does not match ``torch.chunk``.
     """
     plans: dict[nn.Module, ModulePlan] = {}
-    # The first registered module of each parameter and the name of the parameter in it.
-    owners: dict[int, tuple[nn.Module, ParameterName]] = {}
+    # The first registered module of each parameter.
+    first_module: dict[nn.Parameter, nn.Module] = {}
 
-    for module, group_roots in modules.items():
+    for index, (module, group_roots) in enumerate(modules.items()):
+        # Pipeline stages often share a class, so the class name alone is ambiguous.
+        name = f"{type(module).__name__} #{index}"
         roots = group_names(module, group_roots)
-        members = plan_parameters(module, roots, training)
-        buckets, loose = plan_buckets(members, bucket_size_mib, gather_dims)
-        plan = ModulePlan(roots=roots, buckets=buckets, loose=loose)
-        for parameter in plan.parameters:
-            owner, name = owners.setdefault(id(parameter.sharded), (module, parameter.name))
+        parameters = plan_parameters(module, roots, training)
+        for parameter in parameters:
+            owner = first_module.setdefault(parameter.sharded, module)
             if owner is not module:
+                other = plans[owner]
+                other_name = next(item.name for item in other.parameters if item.sharded is parameter.sharded)
                 raise ValueError(
-                    f"The parameter ({parameter.name}) of the module ({type(module).__name__}) is the parameter "
-                    f"({name}) of the module ({type(owner).__name__}) too. Place tied parameters in one registered "
-                    "module."
+                    f"The parameter ({parameter.name}) of the module ({name}) is the parameter ({other_name}) of the "
+                    f"module ({other.name}) too. Place tied parameters in one registered module."
                 )
-        plans[module] = plan
+        buckets = plan_buckets(parameters, list(roots), bucket_size_mib, gather_dims)
+        plans[module] = ModulePlan(name=name, roots=roots, parameters=parameters, buckets=buckets)
 
     return plans

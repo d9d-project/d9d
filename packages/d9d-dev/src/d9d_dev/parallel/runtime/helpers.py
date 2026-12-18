@@ -1,8 +1,9 @@
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
-from d9d.parallel.runtime import BackwardKind, BoundParameters, ParameterRuntime
+from d9d.parallel.runtime import BackwardKind, BoundParameters, ForwardPass, ModuleParameters, ParameterRuntime, Region
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
@@ -17,13 +18,13 @@ MESHES = [
 
 def distribute_parameters(module: nn.Module, mesh: DeviceMesh, placements: tuple[Placement, ...]):
     """Turns the parameters of a module into ``DTensor`` objects without hooks. A tied parameter stays one."""
-    distributed: dict[int, nn.Parameter] = {}
+    distributed: dict[nn.Parameter, nn.Parameter] = {}
     for submodule in module.modules():
         for name, param in list(submodule.named_parameters(recurse=False, remove_duplicate=False)):
-            if id(param) not in distributed:
+            if param not in distributed:
                 data = distribute_tensor(param.data, mesh, placements)
-                distributed[id(param)] = nn.Parameter(data, requires_grad=param.requires_grad)
-            submodule.register_parameter(name, distributed[id(param)])
+                distributed[param] = nn.Parameter(data, requires_grad=param.requires_grad)
+            submodule.register_parameter(name, distributed[param])
 
 
 def place_hsdp(module: nn.Module, dist_ctx: DistributedContext):
@@ -40,6 +41,29 @@ def make_runtime(training: bool = True) -> ParameterRuntime:
     return ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, bucket_size_mib=32, training=training)
 
 
+@contextmanager
+def entered(region: Region) -> Generator[None, None, None]:
+    """Exits a region at the end of the block, with the error of the block if it raises."""
+    try:
+        yield
+    except BaseException as error:
+        region.exit(error)
+        raise
+    region.exit()
+
+
+@contextmanager
+def forward_pass(parameters: ModuleParameters) -> Generator[ForwardPass, None, None]:
+    """Runs a forward pass for the block and finishes it, with the error of the block if it raises."""
+    forward = parameters.forward()
+    try:
+        yield forward
+    except BaseException as error:
+        forward.finish(error)
+        raise
+    forward.finish()
+
+
 def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[[], None]):
     """Runs a module without other groups in one backward region and finishes the gradients of the step.
 
@@ -47,9 +71,9 @@ def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[
     backward region.
     """
     parameters = bound.parameters(module)
-    with parameters.forward() as forward, forward.region(module):
+    with forward_pass(parameters) as forward, entered(forward.enter(module)):
         pass
-    with parameters.backward(BackwardKind.final).region():
+    with entered(parameters.backward(BackwardKind.final).enter()):
         closure()
     bound.wait()
 

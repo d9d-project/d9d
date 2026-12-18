@@ -5,7 +5,7 @@ from d9d.parallel.runtime import BackwardKind, ParameterRuntime
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
-from d9d_dev.parallel.runtime.helpers import make_runtime, run_one_region
+from d9d_dev.parallel.runtime.helpers import entered, forward_pass, make_runtime, run_one_region
 
 
 def _parameters():
@@ -95,21 +95,21 @@ def test_wait_preconditions_can_be_corrected():
     with runtime.bind() as bound:
         bound.zero_grad()
         module_parameters = bound.parameters(parameters)
-        # A backward pass inside the forward pass writes the gradients, but nothing reduces them.
-        with module_parameters.forward() as forward, forward.region(parameters):
+        # A backward pass inside the forward pass writes gradients outside the regions of a backward pass.
+        with forward_pass(module_parameters) as forward, entered(forward.enter(parameters)):
             _backward(parameters, use_optional=False)
-        with pytest.raises(ValueError, match="did not reduce the parameter groups"):
+        with pytest.raises(ValueError, match=r"wrote the gradients of the parameters \(\['used'\]\)"):
             bound.wait()
 
         # A pass that writes no weight gradients reduces nothing.
         bound.zero_grad()
-        with module_parameters.backward(BackwardKind.inputs).region():
+        with entered(module_parameters.backward(BackwardKind.inputs).enter()):
             pass
         with pytest.raises(ValueError, match="did not reduce the parameter groups"):
             bound.wait()
 
         bound.zero_grad()
-        with module_parameters.backward(BackwardKind.final).region():
+        with entered(module_parameters.backward(BackwardKind.final).enter()):
             _backward(parameters, use_optional=False)
         expected = parameters["used"].grad
         parameters["used"].grad = torch.empty_like(expected)
@@ -129,9 +129,9 @@ class _Groups(nn.Module):
 
 
 def _forward(bound, model, roots):
-    with bound.parameters(model).forward() as forward:
+    with forward_pass(bound.parameters(model)) as forward:
         for root in roots:
-            with forward.region(root):
+            with entered(forward.enter(root)):
                 pass
 
 
@@ -144,13 +144,71 @@ def _step(bound, model):
     _forward(bound, model, (model, model.first, model.second))
     backward = bound.parameters(model).backward(BackwardKind.final)
     for _ in range(3):
-        with backward.region():
+        with entered(backward.enter()):
             pass
     return backward
 
 
+def _enter_before_exit(runtime, bound, model):
+    forward = bound.parameters(model).forward()
+    forward.enter(model)
+    forward.enter(model.first)
+
+
+def _zero_grad_with_open_region(runtime, bound, model):
+    region = bound.parameters(model).forward().enter(model)
+    try:
+        bound.zero_grad()
+    finally:
+        region.exit()
+
+
+def _exit_twice(runtime, bound, model):
+    region = bound.parameters(model).forward().enter(model)
+    region.exit()
+    region.exit()
+
+
+def _wait_after_failed_backward(runtime, bound, model):
+    _forward(bound, model, (None, model, model.first, model.second))
+    backward = bound.parameters(model).backward(BackwardKind.final)
+    for _ in range(3):
+        with entered(backward.enter()):
+            pass
+    # The pass already reduced every bucket when its last region, which has no group, raises.
+    backward.enter().exit(RuntimeError("Injected failure."))
+    bound.wait()
+
+
+def _exit_after_close(runtime, bound, model):
+    region = bound.parameters(model).forward().enter(model)
+    bound.close()
+    region.exit()
+
+
+def _finish_after_failed_region(runtime, bound, model):
+    forward = bound.parameters(model).forward()
+    forward.enter(model).exit(RuntimeError("Injected failure."))
+    forward.finish()
+
+
+def _enter_after_finish(runtime, bound, model):
+    forward = bound.parameters(model).forward()
+    for root in (model, model.first, model.second):
+        forward.enter(root).exit()
+    forward.finish()
+    forward.enter(model)
+
+
+def _weights_in_inputs_pass(runtime, bound, model):
+    _forward(bound, model, (model, model.first, model.second))
+    # The first region of the backward pass is the last one of the forward pass.
+    with entered(bound.parameters(model).backward(BackwardKind.inputs).enter()):
+        model.second(torch.ones(1, 4, device="cuda")).sum().backward()
+
+
 def _region_after_the_last(runtime, bound, model):
-    with _step(bound, model).region():
+    with entered(_step(bound, model).enter()):
         pass
 
 
@@ -162,8 +220,8 @@ def _second_final_pass(runtime, bound, model):
 def _use_parameters_after_rebind(runtime, bound, model):
     parameters = bound.parameters(model)
     bound.close()
-    with runtime.bind(), parameters.forward():
-        pass
+    with runtime.bind():
+        parameters.forward()
 
 
 def _register_with_roots(runtime, bound, roots):
@@ -224,7 +282,7 @@ def _step_after_close(runtime, bound, model):
         pytest.param(
             _change_order,
             r"enters the group \(second\) at the region \(1\), but the recorded order is "
-            r"\(\['_Groups', 'first', 'second'\]\)",
+            r"\(\['_Groups #0', 'first', 'second'\]\)",
             id="changed_order",
         ),
         pytest.param(
@@ -233,6 +291,18 @@ def _step_after_close(runtime, bound, model):
             id="backward_before_forward",
         ),
         pytest.param(_region_after_the_last, r"already ran all its regions", id="region_after_the_last"),
+        pytest.param(_enter_before_exit, r"previous region of this pass .* is still open", id="enter_before_exit"),
+        pytest.param(_zero_grad_with_open_region, r"has open regions \(1\)", id="zero_grad_with_open_region"),
+        pytest.param(_exit_twice, r"region already exited", id="exit_twice"),
+        pytest.param(_wait_after_failed_backward, r"raised, so its gradients are partial", id="wait_after_failure"),
+        pytest.param(_exit_after_close, r"belong to a closed bind", id="exit_after_close"),
+        pytest.param(_finish_after_failed_region, r"Pass its error to finish\(\)", id="finish_after_failure"),
+        pytest.param(_enter_after_finish, r"This pass of the module \(_Groups #0\) ended", id="enter_after_finish"),
+        pytest.param(
+            _weights_in_inputs_pass,
+            r"wrote the gradients of the parameters \(\['second.weight', 'second.bias'\]\)",
+            id="weights_in_inputs_pass",
+        ),
         pytest.param(_second_final_pass, r"already reduced the gradients", id="second_final_pass"),
         pytest.param(
             lambda runtime, bound, model: runtime.register(nn.Linear(4, 4), []),

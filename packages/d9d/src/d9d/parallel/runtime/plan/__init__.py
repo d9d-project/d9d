@@ -1,21 +1,27 @@
 """The plans of the registered modules, made before any buffer exists."""
 
-from .bucket import AnyBucketPlan, GatheredBucketPlan, LocalBucketPlan, chunk_places, chunk_width, shard_sizes
+from .bucket import (
+    AnyBucketPlan,
+    BucketSlot,
+    GatheredBucketPlan,
+    LocalBucketPlan,
+    chunk_places,
+    local_places,
+    shard_places,
+)
 from .module import ModulePlan, plan_modules
-from .parameter import GroupName, ParameterName, ParameterPlan, local_tensor, module_path
+from .parameter import GroupName, ParameterPlan
 
 __all__ = [
     "AnyBucketPlan",
+    "BucketSlot",
     "GatheredBucketPlan",
     "GroupName",
     "LocalBucketPlan",
     "ModulePlan",
-    "ParameterName",
     "ParameterPlan",
     "chunk_places",
-    "chunk_width",
-    "local_tensor",
-    "module_path",
+    "local_places",
     "plan_modules",
-    "shard_sizes",
+    "shard_places",
 ]

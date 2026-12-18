@@ -10,6 +10,8 @@ from d9d_dev.nn.helper.tolerances import forward_tolerance_for
 from d9d_dev.parallel.runtime.helpers import (
     MESHES,
     distribute_parameters,
+    entered,
+    forward_pass,
     local_grad,
     local_part,
     make_runtime,
@@ -218,9 +220,32 @@ def test_backward_that_replaces_gradients_is_rejected():
 
 
 @pytest.mark.distributed
+@pytest.mark.filterwarnings("ignore:Using backward\\(\\) with create_graph=True")
+def test_failed_reduction_stops_the_backward_pass(dist_ctx_factory):
+    dist_ctx = dist_ctx_factory(MESHES[0])
+    model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 16, bias=False, device="cuda"))
+    place_hsdp(model, dist_ctx)
+    runtime = make_runtime()
+    runtime.register(model, [model[0], model[1]])
+    with runtime.bind() as bound:
+        bound.zero_grad()
+        parameters = bound.parameters(model)
+        with forward_pass(parameters) as forward:
+            for layer in model:
+                with entered(forward.enter(layer)):
+                    pass
+        backward = parameters.backward(BackwardKind.final)
+        # With create_graph=True, autograd replaces the gradient, so the reduction after the region raises.
+        with pytest.raises(ValueError, match=r"was replaced during the backward pass"), entered(backward.enter()):
+            model[1](_inputs(dist.get_rank())).square().sum().backward(create_graph=True)
+        with pytest.raises(ValueError, match=r"A region of this backward pass .* raised"), entered(backward.enter()):
+            pass
+
+
+@pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
-@pytest.mark.parametrize("after_reduction", [False, True])
-def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, after_reduction):
+@pytest.mark.parametrize("failure", ["inside_region", "after_reduction", "weights_in_inputs_pass"])
+def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failure):
     dist_ctx = dist_ctx_factory(mesh)
     model = nn.Linear(16, 17, bias=False, device="cuda")
     with torch.no_grad():
@@ -233,20 +258,23 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, after
     with runtime.bind() as bound:
         bound.zero_grad()
         parameters = bound.parameters(model)
-        with parameters.forward() as forward, forward.region(model):
+        with forward_pass(parameters) as forward, entered(forward.enter(model)):
             pass
-        backward = parameters.backward(BackwardKind.final)
-        with pytest.raises(RuntimeError, match="Injected"):
-            with backward.region():
+        # A pass of the kind inputs must not write weight gradients, so the full backward() in it fails.
+        backward = parameters.backward(
+            BackwardKind.inputs if failure == "weights_in_inputs_pass" else BackwardKind.final
+        )
+        with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients"):
+            with entered(backward.enter()):
                 model(_inputs(dist.get_rank())).square().sum().backward()
-                if not after_reduction:
+                if failure == "inside_region":
                     raise RuntimeError("Injected failure inside the region.")
             raise RuntimeError("Injected failure before wait().")
 
-        # Without zero_grad(), a retry would add to the partial or already summed gradients.
-        retries = [lambda: parameters.backward(BackwardKind.final).region()]
-        if not after_reduction:
-            retries.append(backward.region)
+        # Without zero_grad(), a retry would add to the partial, stray or already summed gradients.
+        retries = [lambda: entered(parameters.backward(BackwardKind.final).enter())]
+        if failure != "after_reduction":
+            retries.append(lambda: entered(backward.enter()))
         for retry in retries:
             with pytest.raises(ValueError, match=r"zero_grad\(\)"), retry():
                 pass

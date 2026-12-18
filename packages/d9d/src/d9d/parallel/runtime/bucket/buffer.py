@@ -1,3 +1,4 @@
+import dataclasses
 from collections import deque
 
 import torch
@@ -84,27 +85,44 @@ class ManagedBuffer:
         self._allocated = False
 
 
-# A wait for the reads right after the reduction would stall the backward pass behind the reductions. The reduce stream
-# copies a gradient buffer behind the reduce-scatter of the previous bucket, so the copy ends about one bucket later.
-# So the compute stream waits for it only two buckets later.
+# A wait for the reads right after the reduction would stall the backward pass behind the reductions. The
+# reduce-scatter stream copies a gradient buffer behind the reduce-scatter of the previous bucket, so the copy ends
+# about one bucket later. So the compute stream waits for it only two buckets later.
 _PENDING_GRADIENT_BUFFERS = 2
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PendingBuffer:
+    """A gradient buffer that the reduce-scatter stream may still read.
+
+    Attributes:
+        buffer: The buffer.
+        read: The event after the last read of the reduce-scatter stream.
+    """
+
+    buffer: ManagedBuffer
+    read: torch.cuda.Event
+
+    def release(self):
+        """Frees the buffer after the read."""
+        self.buffer.release(after=self.read)
+
+
 class PendingGradientBuffers:
-    """The gradient buffers that the reduce stream may still read, oldest first."""
+    """The gradient buffers that the reduce-scatter stream may still read, oldest first."""
 
     def __init__(self):
         """Constructs the ``PendingGradientBuffers`` object."""
-        self._pending: deque[tuple[ManagedBuffer, torch.cuda.Event]] = deque()
+        self._pending: deque[_PendingBuffer] = deque()
 
     def push(self, buffer: ManagedBuffer, read: torch.cuda.Event):
-        """Adds a buffer that the reduce stream reads.
+        """Adds a buffer that the reduce-scatter stream reads.
 
         Args:
             buffer: The buffer.
-            read: The event after the last read of the reduce stream.
+            read: The event after the last read of the reduce-scatter stream.
         """
-        self._pending.append((buffer, read))
+        self._pending.append(_PendingBuffer(buffer=buffer, read=read))
 
     def take_back(self, buffer: ManagedBuffer) -> bool:
         """Removes a pending buffer with its memory, after its reads.
@@ -115,21 +133,19 @@ class PendingGradientBuffers:
         Returns:
             Whether the buffer was pending.
         """
-        for index, (pending, read) in enumerate(self._pending):
-            if pending is buffer:
+        for index, pending in enumerate(self._pending):
+            if pending.buffer is buffer:
                 del self._pending[index]
-                buffer.wait(read)
+                buffer.wait(pending.read)
                 return True
         return False
 
     def make_room(self):
         """Frees the oldest buffers after their reads, until another buffer stays within the limit."""
         while len(self._pending) >= _PENDING_GRADIENT_BUFFERS:
-            buffer, read = self._pending.popleft()
-            buffer.release(after=read)
+            self._pending.popleft().release()
 
     def free_all(self):
         """Frees every pending buffer after its reads."""
         while self._pending:
-            buffer, read = self._pending.popleft()
-            buffer.release(after=read)
+            self._pending.popleft().release()

@@ -4,8 +4,8 @@ from torch import nn
 
 from .bound import BoundParameters
 from .bucket import SideStreams
-from .module import BoundModule, bind_module
-from .plan import module_path, plan_modules
+from .module import BoundModule, bind_module, module_path
+from .plan import plan_modules
 
 
 class ParameterRuntime:
@@ -61,8 +61,7 @@ class ParameterRuntime:
             if root in seen:
                 raise ValueError(
                     f"The group root ({module_path(module, root)}) of the module ({type(module).__name__}) is "
-                    "repeated. "
-                    "Pass each root once."
+                    "repeated. Pass each root once."
                 )
             if root not in submodules:
                 raise ValueError(

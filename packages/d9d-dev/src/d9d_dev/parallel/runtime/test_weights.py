@@ -1,15 +1,16 @@
 import pytest
 import torch
+from d9d.offload import offload_tensor, onload_tensor
 from d9d.parallel.runtime import BackwardKind
 from torch import nn
 
-from d9d_dev.parallel.runtime.helpers import MESHES, make_runtime, place_hsdp, run_one_region
+from d9d_dev.parallel.runtime.helpers import MESHES, entered, forward_pass, make_runtime, place_hsdp, run_one_region
 
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
 @pytest.mark.parametrize("training", [False, True])
-@pytest.mark.parametrize("trigger", ["rebind", "invalidate_weights", "zero_grad", "wait"])
+@pytest.mark.parametrize("trigger", ["rebind", "pass", "offload", "zero_grad", "wait"])
 def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigger):
     dist_ctx = dist_ctx_factory(mesh)
     model = nn.Linear(16, 17, bias=False, device="cuda")
@@ -19,21 +20,25 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
     inputs = torch.ones((1, 16), device="cuda")
 
     def _forward():
-        with torch.no_grad(), bound.parameters(model).forward() as forward, forward.region(model):
+        with torch.no_grad(), forward_pass(bound.parameters(model)) as forward, entered(forward.enter(model)):
             return model(inputs)
 
     bound = runtime.bind()
     try:
         _forward()
-        # A checkpoint load writes the weights after bind() or invalidate_weights(). The optimizer writes them after
-        # wait(), and an evaluation can run before zero_grad().
+        # A checkpoint load writes the weights after bind() or after a pass. The optimizer writes them after wait(), and
+        # an evaluation can run before zero_grad().
         match trigger:
             case "rebind":
                 bound.close()
                 bound = runtime.bind()
                 model.weight.data.fill_(2)
-            case "invalidate_weights":
-                bound.invalidate_weights()
+            case "pass":
+                model.weight.data.fill_(2)
+            case "offload":
+                # The offload swaps the local data of the sharded parameter.
+                offloaded = offload_tensor(model.weight, pin_memory=False)
+                onload_tensor(model.weight, offloaded, device=torch.device("cuda"))
                 model.weight.data.fill_(2)
             case "zero_grad":
                 model.weight.data.fill_(2)
@@ -45,6 +50,38 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
         torch.testing.assert_close(actual, torch.full_like(actual, 32))
     finally:
         bound.close()
+
+
+@pytest.mark.distributed
+def test_failed_forward_pass_drops_prefetched_weights(dist_ctx_factory):
+    dist_ctx = dist_ctx_factory(MESHES[0])
+    model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 17, bias=False, device="cuda"))
+    place_hsdp(model, dist_ctx)
+    runtime = make_runtime(training=False)
+    runtime.register(model, [model[0], model[1]])
+    inputs = torch.ones((1, 16), device="cuda")
+
+    def _forward():
+        with forward_pass(bound.parameters(model)) as forward:
+            hidden = inputs
+            for layer in model:
+                with entered(forward.enter(layer)):
+                    hidden = layer(hidden)
+            return hidden
+
+    with torch.no_grad(), runtime.bind() as bound:
+        _forward()
+        # The first region prefetches the weights of the second one before it raises.
+        with (
+            pytest.raises(RuntimeError, match="stop"),
+            forward_pass(bound.parameters(model)) as forward,
+            entered(forward.enter(model[0])),
+        ):
+            raise RuntimeError("stop")
+        for layer in model:
+            layer.weight.data.fill_(2)
+        actual = _forward()
+    torch.testing.assert_close(actual, torch.full_like(actual, 1024))
 
 
 class _TiedGroups(nn.Module):
@@ -101,9 +138,9 @@ def test_one_parameter_has_one_unsharded_parameter(build):
         # The optimizer writes the sharded parameter, and every group that uses it must see the write.
         for param in originals.values():
             param.data.fill_(2)
-        with bound.parameters(model).forward() as forward:
+        with forward_pass(bound.parameters(model)) as forward:
             for root, owners in uses:
-                with forward.region(root):
+                with entered(forward.enter(root)):
                     param, *others = owners()
                     # The region computes with the unsharded parameter, which every owner holds.
                     assert id(param) not in originals
@@ -137,10 +174,10 @@ def test_backward_pass_frees_its_gradient_buffers(dist_ctx_factory, mesh):
     with runtime.bind() as bound:
         bound.zero_grad()
         parameters = bound.parameters(model)
-        with parameters.forward() as forward, forward.region(model):
+        with forward_pass(parameters) as forward, entered(forward.enter(model)):
             pass
         allocated = torch.cuda.memory_allocated()
         # The forward passes that follow an intermediate pass, e.g. in 1F1B, must not keep its gradient buffers.
-        with parameters.backward(BackwardKind.intermediate).region():
+        with entered(parameters.backward(BackwardKind.intermediate).enter()):
             model(torch.ones(2, 1024, device="cuda")).sum().backward()
         assert torch.cuda.memory_allocated() == allocated

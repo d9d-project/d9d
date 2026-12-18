@@ -10,7 +10,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor
 from torch.utils.hooks import RemovableHandle
 
-from ..placement import dist_grad_from_local
+from ..placement import dist_grad_from_local, local_tensor
 
 
 class AbstractGradientBucket(abc.ABC):
@@ -89,11 +89,7 @@ class LocalGradientBucket(AbstractGradientBucket):
         """Does nothing."""
 
     def grad_local_tensors(self) -> list[Tensor]:
-        return [
-            param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
-            for param in self._params
-            if param.grad is not None
-        ]
+        return [local_tensor(param.grad) for param in self._params if param.grad is not None]
 
     def set_required_accumulations(self, require_accumulations: int):
         """Does nothing: local buckets never reduce."""

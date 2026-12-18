@@ -2,25 +2,17 @@
 
 from .buffer import PendingGradientBuffers
 from .gather import WeightGather
-from .gradient import AnyReduction, BucketGradients, GatheredReduction, LocalReduction
-from .parameter import (
-    ParameterHandle,
-    bind_parameters,
-    make_local_handle,
-    release_parameter,
-)
+from .gradient import BucketGradients, GatheredReduction, LocalReduction, Reduction
+from .parameter import ParameterHandle
 from .streams import SideStreams
 
 __all__ = [
-    "AnyReduction",
     "BucketGradients",
     "GatheredReduction",
     "LocalReduction",
     "ParameterHandle",
     "PendingGradientBuffers",
+    "Reduction",
     "SideStreams",
     "WeightGather",
-    "bind_parameters",
-    "make_local_handle",
-    "release_parameter",
 ]
