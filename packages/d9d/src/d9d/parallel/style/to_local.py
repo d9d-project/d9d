@@ -1,8 +1,10 @@
+import functools
 from typing import Any
 
+import torch
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Placement, distribute_module, distribute_tensor
+from torch.distributed.tensor import Placement, Replicate, distribute_module, distribute_tensor
 from torch.distributed.tensor.parallel import ParallelStyle
 
 
@@ -48,24 +50,40 @@ class ToLocalParallel(ParallelStyle):
         self._grad_placement = grad_placement
         self._param_placement = param_placement
 
-    def _distribute_params(self, name: str, module: nn.Module, device_mesh: DeviceMesh):
-        for param_name, param in module.named_parameters(recurse=False):
-            new_param = nn.Parameter(
-                distribute_tensor(param.data, device_mesh, self._param_placement), requires_grad=param.requires_grad
-            )
-
-            module.register_parameter(param_name, new_param)
+    def _distribute_tensors(
+        self,
+        parameters: dict[nn.Parameter, nn.Parameter],
+        buffers: dict[torch.Tensor, torch.Tensor],
+        name: str,
+        module: nn.Module,
+        device_mesh: DeviceMesh,
+    ):
+        # One distributed tensor per tensor, so that a tensor that several submodules hold stays tied.
+        for param_name, param in module.named_parameters(recurse=False, remove_duplicate=False):
+            if param not in parameters:
+                parameters[param] = nn.Parameter(
+                    distribute_tensor(param.data, device_mesh, self._param_placement),
+                    requires_grad=param.requires_grad,
+                )
+            module.register_parameter(param_name, parameters[param])
+        # distribute_module() replicates the buffers that this function leaves, but one module at a time.
+        for buffer_name, buffer in module.named_buffers(recurse=False, remove_duplicate=False):
+            if buffer not in buffers:
+                buffers[buffer] = distribute_tensor(buffer, device_mesh, [Replicate()] * device_mesh.ndim)
+            # nn.Module.__setattr__() replaces a registered buffer and keeps its persistence.
+            setattr(module, buffer_name, buffers[buffer])
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh):
         patched_classes = {}
         original_classes = {}
 
         for submod_name, submod in module.named_modules():
-            param_names = [name for name, p in submod.named_parameters(recurse=False)]
+            param_names = [name for name, p in submod.named_parameters(recurse=False, remove_duplicate=False)]
             patched_classes[submod_name] = _build_to_local_patched_class(submod, self._grad_placement, param_names)
             original_classes[submod_name] = submod.__class__
 
-            distribute_module(submod, device_mesh, self._distribute_params)
+        # One call for all submodules, which walks them itself, so that each tensor is distributed once.
+        distribute_module(module, device_mesh, functools.partial(self._distribute_tensors, {}, {}))
 
         # Swap each submodule to a subclass whose parameter attributes return local tensors for the
         # forward pass. Restore the original classes afterwards, so parameter access returns DTensors again.
