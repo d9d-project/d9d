@@ -65,7 +65,7 @@ class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput
         forward = binding.start_forward()
         graph = RegionGraph(inputs)
         try:
-            output = graph.forward(forward, self._module, inputs, shared)
+            output = graph.forward(forward, self._module, shared)
         except Exception as e:
             forward.finish(e)
             raise RuntimeError(

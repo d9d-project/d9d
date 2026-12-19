@@ -91,6 +91,14 @@ class ActionBase(abc.ABC):
         ...
 
     @property
+    def weight_gradient_stage(self) -> int | None:
+        """The stage whose weight gradients the backward pass of the action writes, or ``None``.
+
+        The last such action of each stage runs the final backward pass of the stage.
+        """
+        return None
+
+    @property
     @abc.abstractmethod
     def has_backward_work(self) -> bool:
         """Whether this action is part of the backward pass."""
@@ -300,6 +308,10 @@ class BackwardFullInputComputeAction(ActionBase):
         return ActionWorkType.compute
 
     @property
+    def weight_gradient_stage(self) -> int | None:
+        return self.stage_idx if self.full_backward else None
+
+    @property
     def has_backward_work(self) -> bool:
         return True
 
@@ -333,6 +345,10 @@ class BackwardWeightComputeAction(ActionBase):
     @property
     def work_type(self) -> ActionWorkType:
         return ActionWorkType.compute
+
+    @property
+    def weight_gradient_stage(self) -> int | None:
+        return self.stage_idx
 
     @property
     def has_backward_work(self) -> bool:

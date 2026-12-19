@@ -1,9 +1,12 @@
+import copy
+
 import pytest
 import torch
-from d9d.pipelining.api import ForwardSteps, mark_parameter_group, parameter_group_roots
+from d9d.pipelining.api import ForwardSteps, mark_parameter_group, parameter_group_roots, run_steps
 from d9d.pipelining.runtime import OfflinePipelineExecutor
 from torch import nn
 
+from d9d_dev.parallel.runtime.helpers import assert_grads_match
 from d9d_dev.pipelining.binding import bind_stages
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
@@ -40,11 +43,6 @@ class _Resumable(nn.Module):
         return await self._forward_steps(self, steps, inputs)
 
 
-async def _before_the_first_region(model, steps, inputs):
-    hidden = model.layer(inputs)
-    return await steps.call(model.layer, hidden)
-
-
 class _NotABoundary:
     def __await__(self):
         return (yield self)
@@ -58,11 +56,8 @@ async def _foreign_event(model, steps, inputs):
 @pytest.mark.local
 @pytest.mark.parametrize(
     ("forward_steps", "error", "match"),
-    [
-        (_before_the_first_region, ValueError, r"crosses a boundary before the first region"),
-        (_foreign_event, TypeError, r"must yield only ForwardBoundary events"),
-    ],
-    ids=["before_the_first_region", "foreign_event"],
+    [(_foreign_event, TypeError, r"must yield only ForwardBoundary events")],
+    ids=["foreign_event"],
 )
 def test_stage_rejects_a_forward_outside_its_regions(forward_steps, error, match):
     model = _Resumable(forward_steps)
@@ -74,3 +69,45 @@ def test_stage_rejects_a_forward_outside_its_regions(forward_steps, error, match
             handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.sum()),
             bindings=bindings,
         )
+
+
+class _Glue(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.first = mark_parameter_group(nn.Linear(4, 4, device="cuda"))
+        self.second = mark_parameter_group(nn.Linear(4, 4, device="cuda"))
+
+    async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared: None) -> torch.Tensor:
+        # Code that reads no parameters can run before the first region, between regions and after the last one.
+        hidden = inputs * 2
+        first = await steps.call(self.first, hidden)
+        hidden = first * 2 + inputs
+        second = await steps.call(self.second, hidden)
+        return second + first
+
+    def forward(self, inputs: torch.Tensor, shared: None) -> torch.Tensor:
+        return run_steps(self, inputs, shared)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("leaf_inputs", [True, False], ids=["leaf_inputs", "computed_inputs"])
+def test_stage_runs_code_outside_regions(leaf_inputs):
+    model = _Glue()
+    reference = copy.deepcopy(model)
+    raw = torch.randn(2, 4, device="cuda", requires_grad=True)
+    reference_raw = raw.detach().clone().requires_grad_()
+    # Inputs that another graph computed, which several segments of the stage read.
+    reference(reference_raw if leaf_inputs else reference_raw * 3, None).sum().backward()
+
+    schedule = OfflinePipelineExecutor(model=model, do_backward=True)
+    with bind_stages({0: model}) as (bound, bindings):
+        schedule.step(
+            inputs_microbatches=(raw if leaf_inputs else raw * 3,),
+            shared_microbatches=(None,),
+            handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.sum()),
+            bindings=bindings,
+        )
+        bound.wait()
+        assert_grads_match(model, reference)
+    # Without pipeline parallelism, the inputs get their gradients as in an ordinary backward pass.
+    torch.testing.assert_close(raw.grad, reference_raw.grad)

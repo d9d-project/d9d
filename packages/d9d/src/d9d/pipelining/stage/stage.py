@@ -389,7 +389,8 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
                 graph=forward.graph,
                 inputs=inputs,
                 seed=seed,
-                backward=binding.start_backward(kind),
+                binding=binding,
+                kind=kind,
             )
         elif self._info.is_current_stage_first:
             # The first stage sends no input gradients, so its weight action runs the whole backward pass.
@@ -400,7 +401,7 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
                 graph=forward.graph,
                 inputs=inputs,
                 seed=seed,
-                backward=binding.start_backward(kind),
+                binding=binding,
             )
 
         # The last stage no longer needs its outputs for the backward pass. Detaching them frees the
@@ -426,11 +427,13 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         self._require_configured()
         backward_comp = self._require_backward()
 
-        backward_comp.backward_weight(microbatch_index=microbatch_index, backward=binding.start_backward(kind))
+        backward_comp.backward_weight(microbatch_index=microbatch_index, binding=binding, kind=kind)
 
     def reset(self):
-        """Releases the forward cache and live receive buffers of this stage."""
+        """Releases the forward and backward caches and live receive buffers of this stage."""
         self._forward_comp.reset()
+        if self._backward_comp is not None:
+            self._backward_comp.reset()
         if self._forward_receiver is not None:
             self._forward_receiver.reset()
         if self._backward_receiver is not None:

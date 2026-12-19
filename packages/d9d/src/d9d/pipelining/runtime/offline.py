@@ -54,7 +54,7 @@ class OfflinePipelineExecutor(PipelineSchedule[Any, Any, Any]):
             with handler.compute_context(PipelineComputeKind.forward, 0, microbatch_idx):
                 forward = binding.start_forward()
                 try:
-                    result = graph.forward(forward, self._model, inputs, shared)
+                    result = graph.forward(forward, self._model, shared)
                 except BaseException as error:
                     forward.finish(error)
                     raise
@@ -71,4 +71,6 @@ class OfflinePipelineExecutor(PipelineSchedule[Any, Any, Any]):
                 # The backward pass of the last microbatch is the last one of the step.
                 kind = BackwardKind.final if microbatch_idx == num_microbatches - 1 else BackwardKind.intermediate
                 with handler.compute_context(PipelineComputeKind.backward, 0, microbatch_idx):
-                    graph.backward_full(binding.start_backward(kind), [processing_result], None)
+                    input_grads = graph.backward_full(binding.start_backward(kind), [processing_result], None)
+                    # Without pipeline parallelism, the inputs get their gradients as in an ordinary backward pass.
+                    graph.backward_into_inputs(input_grads)

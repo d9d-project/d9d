@@ -18,17 +18,20 @@ from d9d.pipelining.api.steps import ForwardBoundary
 
 
 @dataclasses.dataclass(slots=True)
-class _RegionCut:
-    """One region of a forward pass and the tensors that leave it.
+class _Segment:
+    """A part of a forward pass between two boundaries and the tensors that leave it.
 
     Attributes:
-        start: The number of leaves that existed when the region began. The region can read only these.
-        outputs: The tensors that the region computed and that crossed a boundary.
+        start: The number of leaves that existed when the segment began. The segment can read only these.
+        in_region: Whether the segment is a region of the parameter runtime. Code between a finished region and the
+            next one forms a segment outside every region, which reads no parameters.
+        outputs: The tensors that the segment computed and that crossed a boundary.
         leaves: The leaves that replace ``outputs`` after the boundary, in the same order.
         pending: The weight backward that an input pass deferred, or ``None``.
     """
 
     start: int
+    in_region: bool
     outputs: list[torch.Tensor] = dataclasses.field(default_factory=list)
     leaves: list[torch.Tensor] = dataclasses.field(default_factory=list)
     pending: PendingWeightBackward | None = None
@@ -45,8 +48,9 @@ def _accumulate(grads: dict[torch.Tensor, torch.Tensor], tensors: list[torch.Ten
 class RegionGraph:
     """The autograd graph of one forward pass of a stage, cut at the boundaries of its regions.
 
-    Each region gets a graph of its own: every differentiable tensor that crosses a boundary becomes a new leaf. So a
-    backward pass runs region by region, each inside the matching region of a ``BackwardPass``.
+    Each region gets a graph of its own: every differentiable tensor that crosses a boundary becomes a new leaf, and so
+    does every differentiable input of the stage. So a backward pass runs region by region, each inside the matching
+    region of a ``BackwardPass``.
     """
 
     def __init__(self, inputs: Any):
@@ -55,19 +59,29 @@ class RegionGraph:
         Args:
             inputs: The inputs of the stage as a PyTree.
         """
-        self._inputs = [leaf for leaf in pytree.tree_leaves(inputs) if isinstance(leaf, torch.Tensor)]
-        # The leaves that start the graph of a region: the inputs of the stage and the cut outputs of the regions.
-        self._leaves = [tensor for tensor in self._inputs if tensor.requires_grad]
+        leaves, spec = pytree.tree_flatten(inputs)
+        self._inputs = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
+        # The regions read leaves of their own, so that their backward passes neither stop at nor run through the graph
+        # that produced the inputs.
+        self._input_leaves = {
+            tensor: tensor.detach().requires_grad_() for tensor in self._inputs if tensor.requires_grad
+        }
+        self.inputs = pytree.tree_unflatten(spec, [self._input_leaves.get(leaf, leaf) for leaf in leaves])
+        # The leaves that start the graph of a segment: the inputs of the stage and the cut outputs of the segments.
+        self._leaves = list(self._input_leaves.values())
         self._is_leaf = set(self._leaves)
         # The leaf of each tensor that crossed a boundary, so that it crosses once.
         self._cuts: dict[torch.Tensor, torch.Tensor] = {}
-        self._regions: list[_RegionCut] = []
+        self._segments: list[_Segment] = []
         # The region that a resumable forward has open.
         self._open_region: Region | None = None
 
+    def _begin(self, in_region: bool):
+        self._segments.append(_Segment(start=len(self._leaves), in_region=in_region))
+
     def _enter(self, forward: ForwardPass, root: nn.Module) -> Region:
         region = forward.enter(root)
-        self._regions.append(_RegionCut(start=len(self._leaves)))
+        self._begin(in_region=True)
         return region
 
     def _cut_tensor(self, value: Any) -> Any:
@@ -76,15 +90,10 @@ class RegionGraph:
         leaf = self._cuts.get(value)
         if leaf is not None:
             return leaf
-        if not self._regions:
-            raise ValueError(
-                "A differentiable tensor crosses a boundary before the first region. Compute it inside a region."
-            )
         leaf = value.detach().requires_grad_()
-        # A tensor computed between two regions belongs to the region before it, whose backward pass reaches it.
-        region = self._regions[-1]
-        region.outputs.append(value)
-        region.leaves.append(leaf)
+        segment = self._segments[-1]
+        segment.outputs.append(value)
+        segment.leaves.append(leaf)
         self._cuts[value] = leaf
         self._leaves.append(leaf)
         self._is_leaf.add(leaf)
@@ -94,16 +103,16 @@ class RegionGraph:
         leaves, spec = pytree.tree_flatten(state)
         return pytree.tree_unflatten(spec, [self._cut_tensor(leaf) for leaf in leaves])
 
-    def forward(self, forward: ForwardPass, module: nn.Module, inputs: Any, shared: Any) -> Any:
-        """Runs the forward pass of a stage region by region.
+    def forward(self, forward: ForwardPass, module: nn.Module, shared: Any) -> Any:
+        """Runs the forward pass of a stage on ``inputs`` region by region.
 
-        A module with ``forward_steps()`` runs one region per boundary that enters a module. Another module runs
+        A module with ``forward_steps()`` runs one region per boundary that enters a module. Its code before the first
+        region and between a finished region and the next one runs outside every region. Another module runs
         ``forward()`` in one region.
 
         Args:
             forward: The forward pass of the module.
             module: The module of the stage.
-            inputs: The inputs of the stage.
             shared: The shared inputs of the microbatch.
 
         Returns:
@@ -111,30 +120,35 @@ class RegionGraph:
 
         Raises:
             TypeError: If ``forward_steps()`` yields an object other than a ``ForwardBoundary``.
-            ValueError: If a differentiable tensor crosses a boundary before the first region.
         """
-        if not isinstance(module, ModuleSupportsResumableForward):
-            region = self._enter(forward, module)
-            try:
-                outputs = self._cut(module(inputs, shared))
-            except BaseException as error:
-                region.exit(error)
-                raise
-            region.exit()
-            return outputs
-
-        coroutine = module.forward_steps(ForwardSteps(), inputs, shared)
         try:
-            return self._run_boundaries(forward, coroutine)
-        except BaseException as error:
-            if self._open_region is not None:
-                region, self._open_region = self._open_region, None
-                region.exit(error)
-            raise
+            if not isinstance(module, ModuleSupportsResumableForward):
+                region = self._enter(forward, module)
+                try:
+                    outputs = self._cut(module(self.inputs, shared))
+                except BaseException as error:
+                    region.exit(error)
+                    raise
+                region.exit()
+                return outputs
+
+            coroutine = module.forward_steps(ForwardSteps(), self.inputs, shared)
+            try:
+                return self._run_boundaries(forward, coroutine)
+            except BaseException as error:
+                if self._open_region is not None:
+                    region, self._open_region = self._open_region, None
+                    region.exit(error)
+                raise
+            finally:
+                coroutine.close()
         finally:
-            coroutine.close()
+            # Only the forward pass cuts tensors.
+            self._cuts.clear()
+            self._is_leaf.clear()
 
     def _run_boundaries(self, forward: ForwardPass, coroutine: Coroutine[Any, Any, Any]) -> Any:
+        self._begin(in_region=False)
         state: Any = None
         while True:
             try:
@@ -150,6 +164,8 @@ class RegionGraph:
             self._exit_open_region()
             if boundary.module is not None:
                 self._open_region = self._enter(forward, boundary.module)
+            else:
+                self._begin(in_region=False)
 
     def _exit_open_region(self):
         if self._open_region is not None:
@@ -168,16 +184,51 @@ class RegionGraph:
             _accumulate(grads, [output for output, _ in seeded], [grad for _, grad in seeded])
         return grads
 
-    def _region_seed(
-        self, cut: _RegionCut, grads: dict[torch.Tensor, Any]
+    def _segment_seed(
+        self, segment: _Segment, grads: dict[torch.Tensor, Any]
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         seeded = [
-            (output, grads.pop(leaf)) for output, leaf in zip(cut.outputs, cut.leaves, strict=True) if leaf in grads
+            (output, grads.pop(leaf))
+            for output, leaf in zip(segment.outputs, segment.leaves, strict=True)
+            if leaf in grads
         ]
         return [output for output, _ in seeded], [grad for _, grad in seeded]
 
+    def _release(self, segment: _Segment):
+        # The segments before this one do not read its leaves, so they go with its outputs.
+        segment.outputs, segment.leaves = [], []
+        del self._leaves[segment.start :]
+
     def _input_grads(self, grads: dict[torch.Tensor, Any]) -> list[torch.Tensor | None]:
-        return [grads.get(tensor) if tensor.requires_grad else None for tensor in self._inputs]
+        return [grads.get(self._input_leaves[tensor]) if tensor.requires_grad else None for tensor in self._inputs]
+
+    def _backward_segment(self, segment: _Segment, grads: dict[torch.Tensor, Any], split: bool, region: Region | None):
+        outputs, output_grads = self._segment_seed(segment, grads)
+        if not outputs:
+            return
+        inputs = self._leaves[: segment.start]
+        if split and region is not None:
+            # The modules hold the unsharded weights of the region only inside it.
+            input_grads, segment.pending = stage_backward_input(outputs, output_grads, inputs, region.parameters)
+        else:
+            # A segment outside every region reads no weights, so the input part is the whole backward pass.
+            input_grads = stage_backward_full(outputs, output_grads, inputs)
+        _accumulate(grads, inputs, input_grads)
+
+    def _backward(self, backward: BackwardPass, grads: dict[torch.Tensor, Any], split: bool):
+        for segment in reversed(self._segments):
+            if not segment.in_region:
+                self._backward_segment(segment, grads, split, None)
+                self._release(segment)
+                continue
+            region = backward.enter()
+            try:
+                self._backward_segment(segment, grads, split, region)
+            except BaseException as error:
+                region.exit(error)
+                raise
+            region.exit()
+            self._release(segment)
 
     def backward_full(
         self, backward: BackwardPass, outputs: list[torch.Tensor], output_grads: list[torch.Tensor] | None
@@ -194,17 +245,7 @@ class RegionGraph:
             a gradient.
         """
         grads = self._seed(outputs, output_grads)
-        for cut in reversed(self._regions):
-            region = backward.enter()
-            try:
-                region_outputs, region_grads = self._region_seed(cut, grads)
-                if region_outputs:
-                    inputs = self._leaves[: cut.start]
-                    _accumulate(grads, inputs, stage_backward_full(region_outputs, region_grads, inputs))
-            except BaseException as error:
-                region.exit(error)
-                raise
-            region.exit()
+        self._backward(backward, grads, split=False)
         return self._input_grads(grads)
 
     def backward_input(
@@ -222,21 +263,7 @@ class RegionGraph:
             a gradient.
         """
         grads = self._seed(outputs, output_grads)
-        for cut in reversed(self._regions):
-            region = backward.enter()
-            try:
-                region_outputs, region_grads = self._region_seed(cut, grads)
-                if region_outputs:
-                    inputs = self._leaves[: cut.start]
-                    # The modules hold the unsharded weights of the region only inside it.
-                    input_grads, cut.pending = stage_backward_input(
-                        region_outputs, region_grads, inputs, region.parameters
-                    )
-                    _accumulate(grads, inputs, input_grads)
-            except BaseException as error:
-                region.exit(error)
-                raise
-            region.exit()
+        self._backward(backward, grads, split=True)
         return self._input_grads(grads)
 
     def backward_weight(self, backward: BackwardPass):
@@ -245,9 +272,11 @@ class RegionGraph:
         Args:
             backward: The backward pass of the module, of the kind ``intermediate`` or ``final``.
         """
-        for cut in reversed(self._regions):
+        for segment in reversed(self._segments):
+            if not segment.in_region:
+                continue
             region = backward.enter()
-            pending, cut.pending = cut.pending, None
+            pending, segment.pending = segment.pending, None
             try:
                 if pending is not None:
                     stage_backward_weight(pending)
@@ -255,3 +284,15 @@ class RegionGraph:
                 region.exit(error)
                 raise
             region.exit()
+
+    def backward_into_inputs(self, input_grads: list[torch.Tensor | None]):
+        """Passes the gradients of the inputs on to the inputs themselves, as an ordinary backward pass does.
+
+        A leaf input accumulates its gradient, and an input that another graph computed continues its backward pass.
+
+        Args:
+            input_grads: The gradients that a backward pass of this graph returned.
+        """
+        seeded = [(tensor, grad) for tensor, grad in zip(self._inputs, input_grads, strict=True) if grad is not None]
+        if seeded:
+            torch.autograd.backward([tensor for tensor, _ in seeded], [grad for _, grad in seeded])

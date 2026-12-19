@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 from torch.distributed import ProcessGroup
 
-from .action import ActionBase, BackwardFullInputComputeAction, BackwardWeightComputeAction, ComposeAction
+from .action import ActionBase, ComposeAction
 
 if TYPE_CHECKING:
     from d9d.pipelining.program.builder import PipelineProgramBuilder
@@ -39,11 +39,9 @@ def _final_actions(program: list[ActionBase]) -> frozenset[ActionBase]:
     # its last backward pass.
     last: dict[int, ActionBase] = {}
     for action in _leaves(program):
-        match action:
-            case BackwardFullInputComputeAction(full_backward=True) | BackwardWeightComputeAction():
-                last[action.stage_idx] = action
-            case _:
-                pass
+        stage = action.weight_gradient_stage
+        if stage is not None:
+            last[stage] = action
     return frozenset(last.values())
 
 

@@ -77,7 +77,7 @@ class ResumableMLP(nn.Module):
 
 `steps.call(module, ...)` runs a module in a region of its group. If the module is resumable too, `call()` runs its `forward_steps()` with the same `steps`, so its regions become regions of the caller. Under `run_steps()`, `call()` runs a resumable module through its `forward()` instead, so its module hooks run. A nested resumable module can take any arguments after `steps`. Only the stage root follows the `(inputs, shared)` contract of pipelining.
 
-Every differentiable operation must run inside a region. For code between module calls, open a region with `enter()`:
+Code that reads parameters must run inside a region of their group. Code between module calls that reads no parameters can run outside every region. For code that reads parameters, open a region with `enter()`:
 
 ```python
 async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared: None) -> torch.Tensor:
@@ -96,7 +96,7 @@ A resumable forward follows these rules:
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread. Open and close their contexts between two boundaries.
 *   **Marks**: A stage without `forward_steps()` runs as one region, so it must have no marked modules.
 
-The schedule runs each stage region by region with the [parameter runtime](../parallel/runtime_internals.md). At each boundary, every differentiable tensor of the state becomes a new leaf of the autograd graph, so each region gets its own graph. The backward pass then runs region by region, and a split backward pass keeps the weight part of each region for its weight action. The loss runs outside every region, so it must not read parameters. The `prefetch` hint of a boundary is not used yet: the runtime prefetches along the order of the first forward pass.
+The schedule runs each stage region by region with the [parameter runtime](../parallel/runtime_internals.md). At each boundary, every differentiable tensor of the state becomes a new leaf of the autograd graph, so each region gets its own graph. The differentiable inputs of the stage become leaves too. A leaf must not change in place, so do not change a tensor that crossed a boundary in place. The backward pass then runs region by region, and a split backward pass keeps the weight part of each region for its weight action. The loss runs outside every region, so it must not read parameters. The `prefetch` hint of a boundary is not used yet: the runtime prefetches along the order of the first forward pass.
 
 ### Example
 

@@ -4,7 +4,7 @@ from typing import Generic, cast
 import d9d_pytree as pytree
 import torch
 
-from d9d.parallel.runtime import BackwardPass
+from d9d.parallel.runtime import BackwardKind, ModuleBinding
 from d9d.pipelining.api import TPipelineInput, TStageTransfer
 
 from .regions import RegionGraph
@@ -146,7 +146,8 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
         graph: RegionGraph,
         inputs: TPipelineInput | TStageTransfer,
         seed: "BackwardSeed[TStageTransfer]",
-        backward: BackwardPass,
+        binding: ModuleBinding,
+        kind: BackwardKind,
     ):
         """Performs a full backward pass (both inputs and weights) region by region.
 
@@ -156,14 +157,15 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
             inputs: The input transfer used in the forward pass.
             seed: The downstream backward seed: the loss on the last stage, the transfer and its
                 gradients otherwise.
-            backward: The backward pass of the module, of the kind ``intermediate`` or ``final``.
+            binding: The binding of the module, which starts the backward pass.
+            kind: The kind of the pass, ``BackwardKind.intermediate`` or ``BackwardKind.final``.
 
         Raises:
             ValueError: If a backward pass already ran for this microbatch.
         """
         self._require_new(microbatch_index)
         outputs, output_grads = self._seed_leaves(seed)
-        input_grads = graph.backward_full(backward, outputs, output_grads)
+        input_grads = graph.backward_full(binding.start_backward(kind), outputs, output_grads)
         self._cache[microbatch_index] = _BackwardState(
             sendable_grads=self._sendable(inputs, input_grads), pending_weight=None
         )
@@ -175,7 +177,7 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
         graph: RegionGraph,
         inputs: TPipelineInput | TStageTransfer,
         seed: "BackwardSeed[TStageTransfer]",
-        backward: BackwardPass,
+        binding: ModuleBinding,
     ):
         """Performs a partial backward pass to compute gradients with respect to inputs only.
 
@@ -187,14 +189,14 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
             inputs: The input transfer used in the forward pass.
             seed: The downstream backward seed: the loss on the last stage, the transfer and its
                 gradients otherwise.
-            backward: The backward pass of the module, of the kind ``inputs``.
+            binding: The binding of the module, which starts the backward pass of the kind ``inputs``.
 
         Raises:
             ValueError: If a backward pass already ran for this microbatch.
         """
         self._require_new(microbatch_index)
         outputs, output_grads = self._seed_leaves(seed)
-        input_grads = graph.backward_input(backward, outputs, output_grads)
+        input_grads = graph.backward_input(binding.start_backward(BackwardKind.inputs), outputs, output_grads)
         self._cache[microbatch_index] = _BackwardState(
             sendable_grads=self._sendable(inputs, input_grads), pending_weight=graph
         )
@@ -217,14 +219,15 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
             pending_weight=_DeferredFullBackward(graph=graph, outputs=outputs, output_grads=output_grads),
         )
 
-    def backward_weight(self, microbatch_index: int, backward: BackwardPass):
+    def backward_weight(self, microbatch_index: int, binding: ModuleBinding, kind: BackwardKind):
         """Performs a partial backward pass to accumulate gradients into weights.
 
         ``backward_input`` or ``defer_full`` must run first for the same microbatch.
 
         Args:
             microbatch_index: Identifier for the microbatch.
-            backward: The backward pass of the module, of the kind ``intermediate`` or ``final``.
+            binding: The binding of the module, which starts the backward pass.
+            kind: The kind of the pass, ``BackwardKind.intermediate`` or ``BackwardKind.final``.
 
         Raises:
             ValueError: If no backward pass ran for this microbatch, or if the weight
@@ -241,9 +244,9 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
 
         match pending:
             case _DeferredFullBackward():
-                pending.graph.backward_full(backward, pending.outputs, pending.output_grads)
+                pending.graph.backward_full(binding.start_backward(kind), pending.outputs, pending.output_grads)
             case RegionGraph():
-                pending.backward_weight(backward)
+                pending.backward_weight(binding.start_backward(kind))
             case None:
                 raise ValueError(
                     f"No weight backward is pending on stage ({self._stage_idx}) for microbatch_index "
@@ -255,6 +258,10 @@ class BackwardComputeHandler(Generic[TPipelineInput, TStageTransfer]):
 
         state.pending_weight = None
         self._release_if_complete(microbatch_index)
+
+    def reset(self):
+        """Drops the backward state of the microbatches, e.g. after a step that failed between its phases."""
+        self._cache.clear()
 
     def pop_for_sending(self, microbatch_index: int) -> TStageTransfer:
         """Retrieves the calculated input gradients for a microbatch as a transfer PyTree.
