@@ -207,38 +207,46 @@ def _tied_slots(model: nn.Module) -> list[list[_TensorSlot]]:
     return [tensor_slots for tensor_slots in slots.values() if len(tensor_slots) > 1]
 
 
-def _require_ties(model: nn.Module, ties: list[list[_TensorSlot]]):
-    """Checks that every slot of each tie still holds one tensor.
+def _tied_names(model: nn.Module) -> list[tuple[list[str], bool]]:
+    """Returns the paths of each parameter or buffer held in several places, and whether it is a buffer."""
+    # Paths, not modules: the parallelization can replace a module by another one that holds the same tensor.
+    names: dict[int, tuple[list[str], bool]] = {}
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        names.setdefault(id(parameter), ([], False))[0].append(name)
+    for name, buffer in model.named_buffers(remove_duplicate=False):
+        names.setdefault(id(buffer), ([], True))[0].append(name)
+    return [(paths, is_buffer) for paths, is_buffer in names.values() if len(paths) > 1]
+
+
+def _require_ties(model: nn.Module, ties: list[tuple[list[str], bool]]):
+    """Checks that every path of each tie still leads to one tensor.
 
     Args:
         model: The model.
-        ties: The slots of each tied tensor.
+        ties: The paths of each tied tensor, and whether it is a buffer.
 
     Raises:
-        ValueError: If the slots of a tie hold different tensors.
+        ValueError: If the paths of a tie lead to different tensors.
     """
-    paths: dict[nn.Module, str] = {}
-    for path, module in model.named_modules(remove_duplicate=False):
-        paths.setdefault(module, path)
-    for first, *others in ties:
-        if any(slot.get() is not first.get() for slot in others):
-            names = [f"{paths[slot.module]}.{slot.name}".lstrip(".") for slot in (first, *others)]
+    for paths, is_buffer in ties:
+        tensors = [model.get_buffer(path) if is_buffer else model.get_parameter(path) for path in paths]
+        if any(tensor is not tensors[0] for tensor in tensors):
             raise ValueError(
-                f"parallelize_model_stage() split the tied tensor ({names[0]}) into separate tensors in ({names}). "
+                f"parallelize_model_stage() split the tied tensor ({paths[0]}) into separate tensors in ({paths}). "
                 "Parallelize the modules that hold it in one call on a module that contains all of them, e.g. "
-                "parallelize_hsdp() or parallelize_replicate()."
+                "parallelize_fsdp(), parallelize_hsdp() or parallelize_replicate()."
             )
 
 
-def _to_empty_keeping_ties(model: nn.Module, device: torch.device, ties: list[list[_TensorSlot]]):
+def _to_empty_keeping_ties(model: nn.Module, device: torch.device):
     """Moves the model to a device with uninitialized storage, like ``nn.Module.to_empty()``, and keeps its ties.
 
     Args:
         model: The model to move.
         device: The device to allocate the parameters and buffers on.
-        ties: The slots of each tied tensor.
     """
     # to_empty() replaces the tensors of each module on its own, so it unties a tensor that several modules hold.
+    ties = _tied_slots(model)
     model.to_empty(device=device)
     for first, *others in ties:
         shared = first.get()
@@ -298,7 +306,7 @@ class ModelStageFactory:
             )
 
         # Before the parallelization, which replaces the tensors and can untie them.
-        ties = _tied_slots(model)
+        ties = _tied_names(model)
         if self._dist_context.is_distributed:
             with fork_rng_child("parallelize_model_stage", stage_index):
                 self._model_provider.parallelize_model_stage(
@@ -306,7 +314,7 @@ class ModelStageFactory:
                 )
             _require_ties(model, ties)
 
-        _to_empty_keeping_ties(model, self._dist_context.current_device, ties)
+        _to_empty_keeping_ties(model, self._dist_context.current_device)
 
         # to_empty allocates uninitialized storage, so initialize the parameters.
         with torch.no_grad(), fork_rng_child("reset_parameters", stage_index):

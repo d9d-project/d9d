@@ -4,7 +4,7 @@ from typing import Any
 import torch
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Placement, Replicate, distribute_module, distribute_tensor
+from torch.distributed.tensor import DTensor, Placement, Replicate, distribute_module, distribute_tensor
 from torch.distributed.tensor.parallel import ParallelStyle
 
 
@@ -60,6 +60,12 @@ class ToLocalParallel(ParallelStyle):
     ):
         # One distributed tensor per tensor, so that a tensor that several submodules hold stays tied.
         for param_name, param in module.named_parameters(recurse=False, remove_duplicate=False):
+            if isinstance(param, DTensor):
+                # A second call would wrap the DTensor again and add a second pair of class patches.
+                raise ValueError(
+                    f"The parameter ({f'{name}.{param_name}'.lstrip('.')}) is already a DTensor. Apply "
+                    "ToLocalParallel once, to a module that contains all the modules to parallelize."
+                )
             if param not in parameters:
                 parameters[param] = nn.Parameter(
                     distribute_tensor(param.data, device_mesh, self._param_placement),

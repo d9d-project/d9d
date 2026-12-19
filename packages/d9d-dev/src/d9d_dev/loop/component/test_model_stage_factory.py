@@ -87,13 +87,28 @@ def _hsdp(model, dist_context):
     parallelize_hsdp(model, _dense_mesh(dist_context), shard_dim=DenseDim.DP_CP_SHARD)
 
 
+def _fsdp(model, dist_context):
+    parallelize_fsdp(model, _dense_mesh(dist_context)[DenseDim.DP_CP_SHARD])
+
+
+def _swap_module(model, dist_context):
+    # A provider can replace a module by another one that holds the same tensors, e.g. a float8 linear layer.
+    second = nn.Linear(4, 4, bias=False)
+    second.weight = model.second.weight
+    second.register_buffer("scale", model.second.scale, persistent=False)
+    model.second = second
+    _hsdp(model, dist_context)
+
+
 def _fsdp_each_module(model, dist_context):
     for module in (model.first, model.second):
         parallelize_fsdp(module, _dense_mesh(dist_context)[DenseDim.DP_CP_SHARD])
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("parallelize", [_replicate, _hsdp], ids=["replicate", "hsdp"])
+@pytest.mark.parametrize(
+    "parallelize", [_replicate, _hsdp, _fsdp, _swap_module], ids=["replicate", "hsdp", "fsdp", "swap_module"]
+)
 def test_parallelization_keeps_tied_parameters_and_buffers(dist_ctx_factory, parallelize):
     _assert_tied(_build(_TiedProvider(parallelize), dist_ctx_factory(_HSDP_MESH)))
 
