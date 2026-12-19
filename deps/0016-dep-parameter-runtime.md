@@ -162,7 +162,7 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
 `forward_steps()` is a native coroutine, and the executor advances it from one `ForwardBoundary` to the next. A model delegates `forward()` to `run_steps()`, so it defines its computation once. The `prefetch` hint names the group after the next one, and the runtime does not use it yet. A resumable forward follows these rules:
 
 *   **Modules**: `enter()` and `call()` take a marked module or the stage root. A region must read only the parameters of its group.
-*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must use the returned state in place of the passed one.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must use the returned state in place of the passed one. `call()` returns no state for its arguments, so code must not read such an argument after the call.
 *   **Finish**: A region that `enter()` opened must finish before `call()`. The open region finishes when the outer `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread, so their contexts must not span a boundary.
 

@@ -2,8 +2,10 @@ import copy
 
 import pytest
 import torch
+from d9d.parallel.runtime import BackwardKind
 from d9d.pipelining.api import ForwardSteps, mark_parameter_group, parameter_group_roots, run_steps
 from d9d.pipelining.runtime import OfflinePipelineExecutor
+from d9d.pipelining.stage.computations import RegionGraph
 from torch import nn
 
 from d9d_dev.parallel.runtime.helpers import assert_grads_match
@@ -152,24 +154,34 @@ class _FailingBackward(torch.autograd.Function):
         raise RuntimeError("Injected backward failure.")
 
 
-async def _failing_glue(model, steps, inputs):
-    inputs = await steps.enter(model, inputs)
-    hidden = await steps.finish(model.layer(inputs))
-    return _FailingBackward.apply(hidden)
+def _failing_forward_steps(failure):
+    async def forward_steps(model, steps, inputs):
+        if failure == "before_the_first_region":
+            inputs = _FailingBackward.apply(inputs * 2)
+        inputs = await steps.enter(model, inputs)
+        hidden = await steps.finish(model.layer(inputs))
+        return _FailingBackward.apply(hidden) if failure == "after_the_last_region" else hidden
+
+    return forward_steps
 
 
 @pytest.mark.local
-def test_failure_outside_regions_fails_the_backward_pass():
-    model = _Resumable(_failing_glue)
-    schedule = OfflinePipelineExecutor(model=model, do_backward=True)
-    with bind_stages({0: model}) as (bound, bindings):
+@pytest.mark.parametrize("failure", ["before_the_first_region", "after_the_last_region", "loss"])
+@pytest.mark.parametrize("split", [False, True], ids=["full", "split"])
+def test_failure_outside_regions_fails_the_backward_pass(failure, split):
+    model = _Resumable(_failing_forward_steps(failure))
+    inputs = torch.ones(2, 4, device="cuda", requires_grad=True)
+    with bind_stages({0: model}) as (_, bindings):
+        graph = RegionGraph(inputs)
+        forward = bindings[0].start_forward()
+        outputs = graph.forward(forward, model, None)
+        forward.finish()
+        loss = (_FailingBackward.apply(outputs) if failure == "loss" else outputs).sum()
+
+        backward = bindings[0].start_backward(BackwardKind.inputs if split else BackwardKind.final)
+        run = graph.backward_input if split else graph.backward_full
         with pytest.raises(RuntimeError, match="Injected backward failure"):
-            schedule.step(
-                inputs_microbatches=(torch.ones(2, 4, device="cuda"),),
-                shared_microbatches=(None,),
-                handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.sum()),
-                bindings=bindings,
-            )
-        # The code outside regions runs inside the region next to it, so its failure ends the backward pass.
-        with pytest.raises(ValueError, match="raised, so its gradients are partial"):
-            bound.wait()
+            run(backward, [loss], None)
+        # The code outside regions and the loss run inside the regions next to them, so a failure ends the pass.
+        with pytest.raises(ValueError, match=r"A region of this backward pass .* raised"):
+            backward.enter()

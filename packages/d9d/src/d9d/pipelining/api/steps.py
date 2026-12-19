@@ -103,7 +103,8 @@ class ForwardSteps:
         An ordinary module forms one region with its parameter group. A resumable module runs its own
         ``forward_steps()`` with these boundaries, so each of its regions requests its own group. With ``eager=True``,
         a resumable module runs through its ``forward()`` instead, so its module hooks run. Code outside module calls
-        that reads parameters needs a region opened with ``enter()``.
+        that reads parameters needs a region opened with ``enter()``. An argument computed since the previous boundary
+        must not be read after the call, because the call returns no state for it.
 
         Args:
             module: The module to run.
