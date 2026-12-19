@@ -27,8 +27,9 @@ Wraps a user `nn.Module`. It does not decide *when* to run. It gives the actions
 It consists of:
 
 *   **Computation handlers**:
-    *   `ForwardComputeHandler`: Runs the forward pass and caches inputs and outputs for the backward pass.
-    *   `BackwardComputeHandler`: Runs the backward pass. It can split the backward pass into `backward_input` (dI) and `backward_weight` (dW) for Zero Bubble schedules.
+    *   `ForwardComputeHandler`: Runs the forward pass region by region on the binding of the stage and caches inputs, outputs and the cut autograd graph for the backward pass.
+    *   `BackwardComputeHandler`: Runs the backward pass region by region. It can split the backward pass into `backward_input` (dI) and `backward_weight` (dW) for Zero Bubble schedules. The weight part of each region runs inside the same region of the weight pass.
+    *   `RegionGraph`: Drives `forward_steps()` from boundary to boundary, opens a region of the parameter runtime for each group, and turns every differentiable tensor that crosses a boundary into a new leaf.
 *   **Communication handlers**: Own the P2P buffers for the forward and backward passes. Buffer sizes are inferred per microbatch, so the microbatches in a pack can differ in shape.
 
 #### Actions (`runtime/action.py`)
@@ -49,7 +50,7 @@ A program is a `dict[int, list[ActionBase]]`: it maps each rank to its sequentia
 
 The `d9d.pipelining.program.builder` package holds the `PipelineProgramBuilder` base class and the passes that help to build programs. The `d9d.pipelining.program.catalogue` package holds the ready programs: looped BFS (also used for GPipe and inference), interleaved 1F1B, Zero Bubble V and DualPipeV.
 
-A program depends only on the microbatch count and the fixed pipeline topology. The `PipelineProgramCache` composes a program once per microbatch count and reuses it across steps. For each program, it keeps the action list of this rank and whether the program contains backward work.
+A program depends only on the microbatch count and the fixed pipeline topology. The `PipelineProgramCache` composes a program once per microbatch count and reuses it across steps. For each program, it keeps the action list of this rank, whether the program contains backward work, and the last action of each stage that writes weight gradients. The backward pass of that action is `BackwardKind.final`, so it also sums the gradients across replicas.
 
 #### Executor (`runtime/executor.py`)
 

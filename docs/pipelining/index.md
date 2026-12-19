@@ -89,11 +89,14 @@ async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared:
 
 A resumable forward follows these rules:
 
-*   **Modules**: `enter()` takes a marked module or the stage root, and the region must read only the parameters of its group. `call()` takes the same modules, unless the module is resumable.
+*   **Modules**: `enter()` takes a marked module or the stage root, and the region must read only the parameters of its group. `call()` takes the same modules, unless the module is resumable. `call()` raises for an ordinary module with marked descendants, because one region holds one group.
 *   **State**: The state of a boundary must hold every differentiable value that the open region computed and a later region reads. Use the returned state in place of the passed one. A value that crossed an earlier boundary, such as `inputs` above, can stay in a local variable.
 *   **Finish**: If a region opened with `enter()` is still open, call `state = await steps.finish(state)` before `call()`. When a `forward_steps()` that the executor or `call()` started returns, its open region finishes. A helper coroutine that you await directly does not finish it.
 *   **Steps**: Do not keep `steps` after `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread. Open and close their contexts between two boundaries.
+*   **Marks**: A stage without `forward_steps()` runs as one region, so it must have no marked modules.
+
+The schedule runs each stage region by region with the [parameter runtime](../parallel/runtime_internals.md). At each boundary, every differentiable tensor of the state becomes a new leaf of the autograd graph, so each region gets its own graph. The backward pass then runs region by region, and a split backward pass keeps the weight part of each region for its weight action. The loss runs outside every region, so it must not read parameters. The `prefetch` hint of a boundary is not used yet: the runtime prefetches along the order of the first forward pass.
 
 ### Example
 
@@ -232,7 +235,7 @@ The `Trainer` builds the schedule and distributes the layers.
 
 ### Manual Usage
 
-To use pipelining outside the `Trainer`, for example in a custom loop, call the `build_schedule` factory.
+To use pipelining outside the `Trainer`, for example in a custom loop, call the `build_schedule` factory. Each step runs on the bindings of a [parameter runtime](../parallel/runtime_internals.md), so register the stages with it and bind it first.
 
 `build_schedule` takes a model provider instead of a built model. The model provider is a function that accepts a `PipelineStageInfo` and returns the `nn.Module` for that stage. This keeps construction consistent.
 
@@ -243,7 +246,9 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.distributed import DeviceMesh
 
-from d9d.pipelining.api import PipelineStepHandler
+from d9d.dist_context import DATA_SHARD_DIMS
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
+from d9d.pipelining.api import PipelineStepHandler, parameter_group_roots
 from d9d.pipelining.factory import PipelineSchedule1F1BConfig, build_program_builder, build_schedule
 
 
@@ -283,13 +288,22 @@ schedule_info, modules = build_schedule(
     model_provider=lambda stage: MyModelChunk(stage, model_config),  # Factory function
 )
 
-# 4. Run the step.
+# 4. Register the stages with the parameter runtime. The marked modules are the roots of their parameter groups.
+runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32))
+for module in modules.values():
+    runtime.register(module, parameter_group_roots(module))
+
+# 5. Run the step on the bindings of the stages, and finish its gradients.
 # The handler is passed to each step, so it can use per-step data (here, the targets).
-schedule_info.schedule.step(
-    inputs_microbatches=inputs_microbatches,
-    shared_microbatches=shared_microbatches,
-    handler=step_handler,
-)
+with runtime.bind() as bound:
+    bound.zero_grad()
+    schedule_info.schedule.step(
+        inputs_microbatches=inputs_microbatches,
+        shared_microbatches=shared_microbatches,
+        handler=step_handler,
+        bindings={index: bound.module(module) for index, module in modules.items()},
+    )
+    bound.wait()
 ```
 
 ## API Reference

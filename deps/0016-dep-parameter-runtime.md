@@ -66,6 +66,8 @@ class BackwardPass:
 
 
 class Region:
+    @property
+    def parameters(self) -> tuple[nn.Parameter, ...]: ...
     def exit(self, error: BaseException | None = None): ...
 
 
@@ -170,13 +172,13 @@ The loop registers the modules from `parameter_group_roots()` as the group roots
 
 The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
 
-`compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action.
+`compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action. `Region.parameters` gives the input part the unsharded weights of its region.
 
 ### The Pipeline Program
 
 The forward compute action runs a `ForwardPass`. A full backward or weight action runs a `BackwardPass`. Its kind is `final` if no later action of the stage writes weight gradients, else `intermediate`. An input backward action runs one of the kind `inputs`. `PipelineProgramCache` decides the kinds, and the runtime raises if a bucket gets no final reduction or a write after it.
 
-`PipelineSchedule.step()` gets one more argument, the bindings of the stages: `parameters: Mapping[int, ModuleBinding]`. They are an argument of the step, because the loop binds again after each wake.
+`PipelineSchedule.step()` gets one more argument, the bindings of the stages: `bindings: Mapping[int, ModuleBinding]`. They are an argument of the step, because the loop binds again after each wake.
 
 ### The Loop
 
