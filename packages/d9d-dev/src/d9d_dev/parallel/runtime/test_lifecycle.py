@@ -1,7 +1,7 @@
 import pytest
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters
-from d9d.parallel.runtime import BackwardKind, ParameterRuntime
+from d9d.parallel.runtime import BackwardKind, GradientBuckets, ParameterRuntime
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
@@ -260,8 +260,8 @@ def _step_after_close(runtime, bound, model):
     ("call", "match"),
     [
         pytest.param(
-            lambda runtime, bound, model: ParameterRuntime(gather_dims=(), bucket_size_mib=0, training=True),
-            r"bucket_size_mib \(0\) must be positive",
+            lambda runtime, bound, model: ParameterRuntime(gather_dims=(), gradients=GradientBuckets(local_size_mib=0)),
+            r"local_size_mib \(0\) must be positive",
             id="bucket_size",
         ),
         pytest.param(

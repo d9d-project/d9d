@@ -13,6 +13,17 @@ from .parameter import GroupName, ParameterPlan
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class GradientBuckets:
+    """How the runtime keeps the gradients of a training job.
+
+    Attributes:
+        local_size_mib: The size limit of a local bucket, in MiB.
+    """
+
+    local_size_mib: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class _Collectives:
     """The process groups of the collectives of a parameter.
 
@@ -217,18 +228,21 @@ class _BucketDraft:
 
 
 def plan_buckets(
-    parameters: Sequence[ParameterPlan], groups: Sequence[GroupName], bucket_size_mib: int, gather_dims: frozenset[str]
+    parameters: Sequence[ParameterPlan],
+    groups: Sequence[GroupName],
+    gradients: GradientBuckets | None,
+    gather_dims: frozenset[str],
 ) -> tuple[AnyBucketPlan, ...]:
     """Puts the parameters of a module into buckets.
 
     Parameters share a gathered bucket when they share the groups that hold them, the process groups and the dtypes.
     Parameters share a local bucket when they share the process groups and the gradient dtype, up to
-    ``bucket_size_mib``. A parameter without a gather and without a gradient gets no bucket.
+    ``gradients.local_size_mib``. A parameter without a gather and without a gradient gets no bucket.
 
     Args:
         parameters: The parameters, in the order of ``plan_parameters()``.
         groups: The names of the groups, in the order of their roots.
-        bucket_size_mib: The size limit of local buckets, in MiB.
+        gradients: How to keep the gradients, or ``None`` for a job without gradients.
         gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:
@@ -242,7 +256,8 @@ def plan_buckets(
     gathered: dict[_GatheredKey, _BucketDraft] = {}
     # The open local bucket of each key.
     local: dict[_LocalKey, _BucketDraft] = {}
-    max_bytes = bucket_size_mib * 1024 * 1024
+    # Without gradients, no parameter is trainable, so none gets a local bucket.
+    max_bytes = 0 if gradients is None else gradients.local_size_mib * 1024 * 1024
     for parameter in _reduction_order(parameters, groups):
         collectives = _collectives(parameter, gather_dims)
         grad_dtype = parameter.sharded.grad_dtype if parameter.trainable else None

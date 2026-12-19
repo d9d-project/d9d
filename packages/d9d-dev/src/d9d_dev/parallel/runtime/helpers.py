@@ -3,7 +3,15 @@ from contextlib import contextmanager
 
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
-from d9d.parallel.runtime import BackwardKind, BoundParameters, ForwardPass, ModuleBinding, ParameterRuntime, Region
+from d9d.parallel.runtime import (
+    BackwardKind,
+    BoundParameters,
+    ForwardPass,
+    GradientBuckets,
+    ModuleBinding,
+    ParameterRuntime,
+    Region,
+)
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
@@ -38,7 +46,8 @@ def place_hsdp(module: nn.Module, dist_ctx: DistributedContext):
 
 def make_runtime(training: bool = True) -> ParameterRuntime:
     """Builds a runtime that gathers along the data shard dimension of the dense mesh."""
-    return ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, bucket_size_mib=32, training=training)
+    gradients = GradientBuckets(local_size_mib=32) if training else None
+    return ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=gradients)
 
 
 @contextmanager

@@ -28,7 +28,7 @@ The unsharded parameter has the dtype of the sharded one, and its gradient has `
 The runtime puts the parameters into buckets, so that one collective serves many parameters:
 
 *   **Gathered bucket**: Parameters with `Shard(0)` along one mesh dimension of `gather_dims`. Each region all-gathers the bucket, and each backward pass reduce-scatters its gradients. A bucket holds the parameters of the same groups, so it usually covers one layer.
-*   **Local bucket**: Trainable parameters without a gather. Regions compute with their local tensors. Autograd accumulates their gradients over the whole step, and the bucket fills up to `bucket_size_mib`.
+*   **Local bucket**: Trainable parameters without a gather. Regions compute with their local tensors. Autograd accumulates their gradients over the whole step, and the bucket fills up to `GradientBuckets.local_size_mib`.
 
 The parameters of a bucket also share their process groups and dtypes. After the final backward pass of a step, every trainable bucket sums its gradients over the `Replicate` dimensions of its mesh. A `Shard` along a dimension outside `gather_dims` belongs to the layer, e.g. the experts of expert parallelism, and the runtime leaves it alone.
 
@@ -115,7 +115,7 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 The parameters must already be `DTensor`s with their placements, e.g. from `distribute_tensor()`. Here, `model.region()` stands for the code of one region:
 
 ```python
-runtime = ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, bucket_size_mib=32, training=True)
+runtime = ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=GradientBuckets(local_size_mib=32))
 runtime.register(model, [model.layer])
 roots = (model, model.layer, model)
 

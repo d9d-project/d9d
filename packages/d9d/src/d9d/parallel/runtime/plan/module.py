@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 
 from torch import nn
 
-from .bucket import AnyBucketPlan, plan_buckets
+from .bucket import AnyBucketPlan, GradientBuckets, plan_buckets
 from .parameter import GroupName, ParameterPlan, group_names, plan_parameters
 
 
@@ -26,16 +26,14 @@ class ModulePlan:
 
 def plan_modules(
     modules: Mapping[nn.Module, Sequence[nn.Module]],
-    training: bool,
-    bucket_size_mib: int,
+    gradients: GradientBuckets | None,
     gather_dims: frozenset[str],
 ) -> dict[nn.Module, ModulePlan]:
     """Plans the parameters and buckets of every registered module.
 
     Args:
         modules: The roots of the other groups of each registered module, by module.
-        training: Whether the job computes gradients.
-        bucket_size_mib: The size limit of local buckets, in MiB.
+        gradients: How to keep the gradients, or ``None`` for a job without gradients.
         gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:
@@ -53,7 +51,7 @@ def plan_modules(
         # Pipeline stages often share a class, so the class name alone is ambiguous.
         name = f"{type(module).__name__} #{index}"
         roots = group_names(module, group_roots)
-        parameters = plan_parameters(module, roots, training)
+        parameters = plan_parameters(module, roots, training=gradients is not None)
         for parameter in parameters:
             owner = first_module.setdefault(parameter.sharded, module)
             if owner is not module:
@@ -63,7 +61,7 @@ def plan_modules(
                     f"The parameter ({parameter.name}) of the module ({name}) is the parameter ({other_name}) of the "
                     f"module ({other.name}) too. Place tied parameters in one registered module."
                 )
-        buckets = plan_buckets(parameters, list(roots), bucket_size_mib, gather_dims)
+        buckets = plan_buckets(parameters, list(roots), gradients, gather_dims)
         plans[module] = ModulePlan(name=name, roots=roots, parameters=parameters, buckets=buckets)
 
     return plans
