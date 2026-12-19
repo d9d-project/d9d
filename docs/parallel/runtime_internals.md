@@ -59,7 +59,7 @@ The gathers of a region wait for an event that it records on the compute stream.
 
 ## Backward Pass
 
-`ModuleParameters.backward(kind)` starts a pass over the regions in reverse order. `BackwardPass.enter()` opens the next one. Each region gathers its weights again and prefetches the group of the region before it. A gathered bucket allocates its gradients before the first region of the pass that writes them. After the last such region, it reduce-scatters them and adds the result to the gradient shard.
+`ModuleBinding.start_backward(kind)` starts a pass over the regions in reverse order. `BackwardPass.enter()` opens the next one. Each region gathers its weights again and prefetches the group of the region before it. A gathered bucket allocates its gradients before the first region of the pass that writes them. After the last such region, it reduce-scatters them and adds the result to the gradient shard.
 
 The kind of the pass decides what it reduces:
 
@@ -120,10 +120,10 @@ runtime.register(model, [model.layer])
 roots = (model, model.layer, model)
 
 with runtime.bind() as bound:
-    parameters = bound.parameters(model)
+    binding = bound.module(model)
     bound.zero_grad()
 
-    forward, regions, hidden = parameters.forward(), [], inputs
+    forward, regions, hidden = binding.start_forward(), [], inputs
     for index, root in enumerate(roots):
         # A graph per region, so that the backward pass can run region by region.
         region_inputs = hidden.detach().requires_grad_(index > 0)
@@ -133,7 +133,7 @@ with runtime.bind() as bound:
         regions.append((region_inputs, hidden))
     forward.finish()
 
-    backward, grad = parameters.backward(BackwardKind.final), None
+    backward, grad = binding.start_backward(BackwardKind.final), None
     for region_inputs, outputs in reversed(regions):
         region = backward.enter()
         torch.autograd.backward(outputs, grad)

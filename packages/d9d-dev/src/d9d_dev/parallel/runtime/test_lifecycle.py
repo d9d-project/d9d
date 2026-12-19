@@ -94,22 +94,22 @@ def test_wait_preconditions_can_be_corrected():
 
     with runtime.bind() as bound:
         bound.zero_grad()
-        module_parameters = bound.parameters(parameters)
+        binding = bound.module(parameters)
         # A backward pass inside the forward pass writes gradients outside the regions of a backward pass.
-        with forward_pass(module_parameters) as forward, entered(forward.enter(parameters)):
+        with forward_pass(binding) as forward, entered(forward.enter(parameters)):
             _backward(parameters, use_optional=False)
         with pytest.raises(ValueError, match=r"wrote the gradients of the parameters \(\['used'\]\)"):
             bound.wait()
 
         # A pass that writes no weight gradients reduces nothing.
         bound.zero_grad()
-        with entered(module_parameters.backward(BackwardKind.inputs).enter()):
+        with entered(binding.start_backward(BackwardKind.inputs).enter()):
             pass
         with pytest.raises(ValueError, match="did not reduce the parameter groups"):
             bound.wait()
 
         bound.zero_grad()
-        with entered(module_parameters.backward(BackwardKind.final).enter()):
+        with entered(binding.start_backward(BackwardKind.final).enter()):
             _backward(parameters, use_optional=False)
         expected = parameters["used"].grad
         parameters["used"].grad = torch.empty_like(expected)
@@ -129,7 +129,7 @@ class _Groups(nn.Module):
 
 
 def _forward(bound, model, roots):
-    with forward_pass(bound.parameters(model)) as forward:
+    with forward_pass(bound.module(model)) as forward:
         for root in roots:
             with entered(forward.enter(root)):
                 pass
@@ -142,7 +142,7 @@ def _change_order(runtime, bound, model):
 
 def _step(bound, model):
     _forward(bound, model, (model, model.first, model.second))
-    backward = bound.parameters(model).backward(BackwardKind.final)
+    backward = bound.module(model).start_backward(BackwardKind.final)
     for _ in range(3):
         with entered(backward.enter()):
             pass
@@ -150,13 +150,13 @@ def _step(bound, model):
 
 
 def _enter_before_exit(runtime, bound, model):
-    forward = bound.parameters(model).forward()
+    forward = bound.module(model).start_forward()
     forward.enter(model)
     forward.enter(model.first)
 
 
 def _zero_grad_with_open_region(runtime, bound, model):
-    region = bound.parameters(model).forward().enter(model)
+    region = bound.module(model).start_forward().enter(model)
     try:
         bound.zero_grad()
     finally:
@@ -164,14 +164,14 @@ def _zero_grad_with_open_region(runtime, bound, model):
 
 
 def _exit_twice(runtime, bound, model):
-    region = bound.parameters(model).forward().enter(model)
+    region = bound.module(model).start_forward().enter(model)
     region.exit()
     region.exit()
 
 
 def _wait_after_failed_backward(runtime, bound, model):
     _forward(bound, model, (None, model, model.first, model.second))
-    backward = bound.parameters(model).backward(BackwardKind.final)
+    backward = bound.module(model).start_backward(BackwardKind.final)
     for _ in range(3):
         with entered(backward.enter()):
             pass
@@ -181,19 +181,19 @@ def _wait_after_failed_backward(runtime, bound, model):
 
 
 def _exit_after_close(runtime, bound, model):
-    region = bound.parameters(model).forward().enter(model)
+    region = bound.module(model).start_forward().enter(model)
     bound.close()
     region.exit()
 
 
 def _finish_after_failed_region(runtime, bound, model):
-    forward = bound.parameters(model).forward()
+    forward = bound.module(model).start_forward()
     forward.enter(model).exit(RuntimeError("Injected failure."))
     forward.finish()
 
 
 def _enter_after_finish(runtime, bound, model):
-    forward = bound.parameters(model).forward()
+    forward = bound.module(model).start_forward()
     for root in (model, model.first, model.second):
         forward.enter(root).exit()
     forward.finish()
@@ -203,7 +203,7 @@ def _enter_after_finish(runtime, bound, model):
 def _weights_in_inputs_pass(runtime, bound, model):
     _forward(bound, model, (model, model.first, model.second))
     # The first region of the backward pass is the last one of the forward pass.
-    with entered(bound.parameters(model).backward(BackwardKind.inputs).enter()):
+    with entered(bound.module(model).start_backward(BackwardKind.inputs).enter()):
         model.second(torch.ones(1, 4, device="cuda")).sum().backward()
 
 
@@ -218,10 +218,10 @@ def _second_final_pass(runtime, bound, model):
 
 
 def _use_parameters_after_rebind(runtime, bound, model):
-    parameters = bound.parameters(model)
+    binding = bound.module(model)
     bound.close()
     with runtime.bind():
-        parameters.forward()
+        binding.start_forward()
 
 
 def _register_with_roots(runtime, bound, roots):
@@ -265,7 +265,7 @@ def _step_after_close(runtime, bound, model):
             id="bucket_size",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.parameters(nn.Linear(4, 4)),
+            lambda runtime, bound, model: bound.module(nn.Linear(4, 4)),
             r"module \(Linear\) is not registered",
             id="unknown_module",
         ),
@@ -286,7 +286,7 @@ def _step_after_close(runtime, bound, model):
             id="changed_order",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.parameters(model).backward(BackwardKind.final),
+            lambda runtime, bound, model: bound.module(model).start_backward(BackwardKind.final),
             r"no recorded order",
             id="backward_before_forward",
         ),

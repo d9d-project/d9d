@@ -218,12 +218,12 @@ class BackwardPass:
         if self._failed:
             raise ValueError(
                 f"A region of this backward pass of the module ({self._bound.name}) raised. Call zero_grad() and "
-                "start a new pass with backward()."
+                "start a new pass with start_backward()."
             )
         if self._next_index < 0:
             raise ValueError(
                 f"The backward pass of the module ({self._bound.name}) already ran all its regions. Start the next "
-                "pass with backward()."
+                "pass with start_backward()."
             )
         self._bound.require_open()
         self._bound.weights.require_running(self._state)

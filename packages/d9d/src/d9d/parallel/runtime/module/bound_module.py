@@ -146,7 +146,7 @@ class BoundModule:
         """
         if self._closed:
             raise ValueError(
-                f"The parameters of the module ({self.name}) belong to a closed bind. Call parameters() on the "
+                f"The parameters of the module ({self.name}) belong to a closed bind. Call module() on the "
                 "BoundParameters of a new bind()."
             )
 

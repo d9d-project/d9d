@@ -3,7 +3,7 @@ from contextlib import contextmanager
 
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
-from d9d.parallel.runtime import BackwardKind, BoundParameters, ForwardPass, ModuleParameters, ParameterRuntime, Region
+from d9d.parallel.runtime import BackwardKind, BoundParameters, ForwardPass, ModuleBinding, ParameterRuntime, Region
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
@@ -53,9 +53,9 @@ def entered(region: Region) -> Generator[None, None, None]:
 
 
 @contextmanager
-def forward_pass(parameters: ModuleParameters) -> Generator[ForwardPass, None, None]:
+def forward_pass(binding: ModuleBinding) -> Generator[ForwardPass, None, None]:
     """Runs a forward pass for the block and finishes it, with the error of the block if it raises."""
-    forward = parameters.forward()
+    forward = binding.start_forward()
     try:
         yield forward
     except BaseException as error:
@@ -70,10 +70,10 @@ def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[
     An empty forward pass records the order. The closure runs the forward and the backward pass with the weights of the
     backward region.
     """
-    parameters = bound.parameters(module)
-    with forward_pass(parameters) as forward, entered(forward.enter(module)):
+    binding = bound.module(module)
+    with forward_pass(binding) as forward, entered(forward.enter(module)):
         pass
-    with entered(parameters.backward(BackwardKind.final).enter()):
+    with entered(binding.start_backward(BackwardKind.final).enter()):
         closure()
     bound.wait()
 

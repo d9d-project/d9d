@@ -20,7 +20,7 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
     inputs = torch.ones((1, 16), device="cuda")
 
     def _forward():
-        with torch.no_grad(), forward_pass(bound.parameters(model)) as forward, entered(forward.enter(model)):
+        with torch.no_grad(), forward_pass(bound.module(model)) as forward, entered(forward.enter(model)):
             return model(inputs)
 
     bound = runtime.bind()
@@ -62,7 +62,7 @@ def test_failed_forward_pass_drops_prefetched_weights(dist_ctx_factory):
     inputs = torch.ones((1, 16), device="cuda")
 
     def _forward():
-        with forward_pass(bound.parameters(model)) as forward:
+        with forward_pass(bound.module(model)) as forward:
             hidden = inputs
             for layer in model:
                 with entered(forward.enter(layer)):
@@ -74,7 +74,7 @@ def test_failed_forward_pass_drops_prefetched_weights(dist_ctx_factory):
         # The first region prefetches the weights of the second one before it raises.
         with (
             pytest.raises(RuntimeError, match="stop"),
-            forward_pass(bound.parameters(model)) as forward,
+            forward_pass(bound.module(model)) as forward,
             entered(forward.enter(model[0])),
         ):
             raise RuntimeError("stop")
@@ -138,7 +138,7 @@ def test_one_parameter_has_one_unsharded_parameter(build):
         # The optimizer writes the sharded parameter, and every group that uses it must see the write.
         for param in originals.values():
             param.data.fill_(2)
-        with forward_pass(bound.parameters(model)) as forward:
+        with forward_pass(bound.module(model)) as forward:
             for root, owners in uses:
                 with entered(forward.enter(root)):
                     param, *others = owners()
@@ -173,11 +173,11 @@ def test_backward_pass_frees_its_gradient_buffers(dist_ctx_factory, mesh):
     runtime.register(model, [])
     with runtime.bind() as bound:
         bound.zero_grad()
-        parameters = bound.parameters(model)
-        with forward_pass(parameters) as forward, entered(forward.enter(model)):
+        binding = bound.module(model)
+        with forward_pass(binding) as forward, entered(forward.enter(model)):
             pass
         allocated = torch.cuda.memory_allocated()
         # The forward passes that follow an intermediate pass, e.g. in 1F1B, must not keep its gradient buffers.
-        with entered(parameters.backward(BackwardKind.intermediate).enter()):
+        with entered(binding.start_backward(BackwardKind.intermediate).enter()):
             model(torch.ones(2, 1024, device="cuda")).sum().backward()
         assert torch.cuda.memory_allocated() == allocated

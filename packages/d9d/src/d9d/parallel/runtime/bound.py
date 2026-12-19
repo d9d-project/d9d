@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 from .bucket import BucketGradients, SideStreams
-from .module import BoundModule, ModuleParameters
+from .module import BoundModule, ModuleBinding
 
 
 class BoundParameters:
@@ -47,14 +47,14 @@ class BoundParameters:
     def _gradients(self) -> list[BucketGradients]:
         return [item for bound in self._modules.values() for item in bound.gradients.buckets]
 
-    def parameters(self, module: nn.Module) -> ModuleParameters:
-        """Returns the parameters of a registered module.
+    def module(self, module: nn.Module) -> ModuleBinding:
+        """Returns the binding of a registered module.
 
         Args:
             module: The module.
 
         Returns:
-            The parameters of the module.
+            The binding of the module.
 
         Raises:
             ValueError: If the bound parameters are closed, or if ``module`` is not registered.
@@ -62,7 +62,7 @@ class BoundParameters:
         self._require_open()
         if module not in self._modules:
             raise ValueError(f"The module ({type(module).__name__}) is not registered. Call register() before bind().")
-        return ModuleParameters(self._modules[module])
+        return ModuleBinding(self._modules[module])
 
     def wait(self):
         """Finishes the gradients of the step and runs the post-accumulate-grad hooks of the sharded parameters.
@@ -144,7 +144,7 @@ class BoundParameters:
         """Releases the buffers and the unsharded parameters.
 
         It sets the gradients of the sharded parameters to ``None``. Afterwards, the other methods of this object and
-        the methods of its ``ModuleParameters`` raise. A second call does nothing.
+        the methods of its ``ModuleBinding`` raise. A second call does nothing.
         """
         if self._closed:
             return

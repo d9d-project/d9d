@@ -58,10 +58,10 @@ def _inputs(rank, microbatch):
     return torch.sin(torch.arange(3 * _HIDDEN, device="cuda").view(3, _HIDDEN) * (rank + 1) + 7 * microbatch)
 
 
-def _microbatch(parameters, model, inputs, kind):
+def _microbatch(binding, model, inputs, kind):
     regions = []
     hidden = inputs
-    with forward_pass(parameters) as forward:
+    with forward_pass(binding) as forward:
         for index, root in enumerate(model.region_roots()):
             # Each region gets its own graph, as a pipeline stage does, so the backward pass can run region by region.
             region_inputs = hidden.detach().requires_grad_(index > 0)
@@ -69,7 +69,7 @@ def _microbatch(parameters, model, inputs, kind):
                 hidden = model.region(index, region_inputs)
             regions.append((region_inputs, hidden))
 
-    backward = parameters.backward(kind)
+    backward = binding.start_backward(kind)
     grad = None
     for region_inputs, outputs in reversed(regions):
         with entered(backward.enter()):
@@ -116,7 +116,7 @@ def test_regions_match_one_device(dist_ctx_factory, mesh):
     runtime = make_runtime()
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
-        parameters = bound.parameters(model)
+        binding = bound.module(model)
         regions = len(model.region_roots())
         tolerance = grad_tolerance_for(torch.float32)
         # Several steps check that the gathers read the weights that the previous optimizer step wrote. The first
@@ -125,7 +125,7 @@ def test_regions_match_one_device(dist_ctx_factory, mesh):
             bound.zero_grad()
             for microbatch in range(2):
                 kind = BackwardKind.final if microbatch == 1 else BackwardKind.intermediate
-                _microbatch(parameters, model, _inputs(dist.get_rank(), 10 * step + microbatch), kind)
+                _microbatch(binding, model, _inputs(dist.get_rank(), 10 * step + microbatch), kind)
             bound.wait()
             _reference_step(reference, step, regions)
             _assert_grads_match(model, reference, tolerance)
@@ -133,9 +133,9 @@ def test_regions_match_one_device(dist_ctx_factory, mesh):
             _sgd(reference)
 
 
-def _forward_lane(parameters, model, inputs, regions):
+def _forward_lane(binding, model, inputs, regions):
     # A generator that stops inside each region, so that the regions of several passes interleave without nesting.
-    forward = parameters.forward()
+    forward = binding.start_forward()
     hidden = inputs
     for index, root in enumerate(model.region_roots()):
         region_inputs = hidden.detach().requires_grad_(index > 0)
@@ -147,8 +147,8 @@ def _forward_lane(parameters, model, inputs, regions):
     forward.finish()
 
 
-def _backward_lane(parameters, regions, kind):
-    backward = parameters.backward(kind)
+def _backward_lane(binding, regions, kind):
+    backward = binding.start_backward(kind)
     grad = None
     for region_inputs, outputs in reversed(regions):
         region = backward.enter()
@@ -167,25 +167,25 @@ def _interleave(*lanes):
                 active.remove(lane)
 
 
-def _two_batches(parameters, model, inputs):
+def _two_batches(binding, model, inputs):
     regions = [[], []]
-    _interleave(*(_forward_lane(parameters, model, inputs[index], regions[index]) for index in range(2)))
+    _interleave(*(_forward_lane(binding, model, inputs[index], regions[index]) for index in range(2)))
     _interleave(
-        _backward_lane(parameters, regions[0], BackwardKind.intermediate),
-        _backward_lane(parameters, regions[1], BackwardKind.final),
+        _backward_lane(binding, regions[0], BackwardKind.intermediate),
+        _backward_lane(binding, regions[1], BackwardKind.final),
     )
 
 
-def _forward_with_backward(parameters, model, inputs):
+def _forward_with_backward(binding, model, inputs):
     # The forward pass of a microbatch runs with the backward pass of the previous one, as in the 1F1B schedule with
     # overlapped expert communication.
     regions = [[], []]
-    _interleave(_forward_lane(parameters, model, inputs[0], regions[0]))
+    _interleave(_forward_lane(binding, model, inputs[0], regions[0]))
     _interleave(
-        _forward_lane(parameters, model, inputs[1], regions[1]),
-        _backward_lane(parameters, regions[0], BackwardKind.intermediate),
+        _forward_lane(binding, model, inputs[1], regions[1]),
+        _backward_lane(binding, regions[0], BackwardKind.intermediate),
     )
-    _interleave(_backward_lane(parameters, regions[1], BackwardKind.final))
+    _interleave(_backward_lane(binding, regions[1], BackwardKind.final))
 
 
 @pytest.mark.distributed
@@ -201,11 +201,11 @@ def test_interleaved_passes_match_one_device(dist_ctx_factory, mesh, schedule):
     runtime = make_runtime()
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
-        parameters = bound.parameters(model)
+        binding = bound.module(model)
         tolerance = grad_tolerance_for(torch.float32)
         for step in range(3):
             bound.zero_grad()
-            schedule(parameters, model, [_inputs(dist.get_rank(), 10 * step + microbatch) for microbatch in range(2)])
+            schedule(binding, model, [_inputs(dist.get_rank(), 10 * step + microbatch) for microbatch in range(2)])
             bound.wait()
             _reference_step(reference, step, len(model.region_roots()))
             _assert_grads_match(model, reference, tolerance)
@@ -232,23 +232,23 @@ def test_two_batches_share_gathers_and_reductions(dist_ctx_factory):
     runtime = make_runtime()
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
-        parameters = bound.parameters(model)
+        binding = bound.module(model)
         inputs = [_inputs(dist.get_rank(), microbatch) for microbatch in range(2)]
         # The first step records the order, so the later ones prefetch along it.
         bound.zero_grad()
-        _two_batches(parameters, model, inputs)
+        _two_batches(binding, model, inputs)
         bound.wait()
 
         def _one_batch():
             regions = []
-            _interleave(_forward_lane(parameters, model, inputs[0], regions))
-            _interleave(_backward_lane(parameters, regions, BackwardKind.final))
+            _interleave(_forward_lane(binding, model, inputs[0], regions))
+            _interleave(_backward_lane(binding, regions, BackwardKind.final))
 
         bound.zero_grad()
         one = _count_collectives(_one_batch)
         bound.wait()
         bound.zero_grad()
-        two = _count_collectives(lambda: _two_batches(parameters, model, inputs))
+        two = _count_collectives(lambda: _two_batches(binding, model, inputs))
         bound.wait()
     # Without these events, e.g. after a rename in PyTorch, the comparisons below would check nothing.
     assert one[_ALL_GATHER] > 0

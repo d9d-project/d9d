@@ -229,12 +229,12 @@ def test_failed_reduction_stops_the_backward_pass(dist_ctx_factory):
     runtime.register(model, [model[0], model[1]])
     with runtime.bind() as bound:
         bound.zero_grad()
-        parameters = bound.parameters(model)
-        with forward_pass(parameters) as forward:
+        binding = bound.module(model)
+        with forward_pass(binding) as forward:
             for layer in model:
                 with entered(forward.enter(layer)):
                     pass
-        backward = parameters.backward(BackwardKind.final)
+        backward = binding.start_backward(BackwardKind.final)
         # With create_graph=True, autograd replaces the gradient, so the reduction after the region raises.
         with pytest.raises(ValueError, match=r"was replaced during the backward pass"), entered(backward.enter()):
             model[1](_inputs(dist.get_rank())).square().sum().backward(create_graph=True)
@@ -257,11 +257,11 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
     runtime.register(model, [])
     with runtime.bind() as bound:
         bound.zero_grad()
-        parameters = bound.parameters(model)
-        with forward_pass(parameters) as forward, entered(forward.enter(model)):
+        binding = bound.module(model)
+        with forward_pass(binding) as forward, entered(forward.enter(model)):
             pass
         # A pass of the kind inputs must not write weight gradients, so the full backward() in it fails.
-        backward = parameters.backward(
+        backward = binding.start_backward(
             BackwardKind.inputs if failure == "weights_in_inputs_pass" else BackwardKind.final
         )
         with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients"):
@@ -272,7 +272,7 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
             raise RuntimeError("Injected failure before wait().")
 
         # Without zero_grad(), a retry would add to the partial, stray or already summed gradients.
-        retries = [lambda: entered(parameters.backward(BackwardKind.final).enter())]
+        retries = [lambda: entered(binding.start_backward(BackwardKind.final).enter())]
         if failure != "after_reduction":
             retries.append(lambda: entered(backward.enter()))
         for retry in retries:

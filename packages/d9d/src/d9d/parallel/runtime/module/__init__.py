@@ -1,8 +1,8 @@
 """The parameters of each registered module: its groups, its regions and its forward and backward passes."""
 
+from .binding import ModuleBinding, bind_module
 from .bound_module import BoundModule
 from .group import module_path
-from .parameters import ModuleParameters, bind_module
 from .regions import BackwardKind, BackwardPass, ForwardPass, Region
 
 __all__ = [
@@ -10,7 +10,7 @@ __all__ = [
     "BackwardPass",
     "BoundModule",
     "ForwardPass",
-    "ModuleParameters",
+    "ModuleBinding",
     "Region",
     "bind_module",
     "module_path",

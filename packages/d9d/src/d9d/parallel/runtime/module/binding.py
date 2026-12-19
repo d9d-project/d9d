@@ -9,18 +9,18 @@ from .group import BoundGroup
 from .regions import BackwardKind, BackwardPass, ForwardPass
 
 
-class ModuleParameters:
-    """The parameters of one registered module: its forward and backward passes over the recorded region order."""
+class ModuleBinding:
+    """The binding of one registered module, which starts its forward and backward passes over the recorded order."""
 
     def __init__(self, bound: BoundModule):
-        """Constructs the ``ModuleParameters`` object.
+        """Constructs the ``ModuleBinding`` object.
 
         Args:
             bound: The bound module.
         """
         self._bound = bound
 
-    def forward(self) -> ForwardPass:
+    def start_forward(self) -> ForwardPass:
         """Starts a forward pass of the module.
 
         Returns:
@@ -31,7 +31,7 @@ class ModuleParameters:
         """
         return ForwardPass(self._bound)
 
-    def backward(self, kind: BackwardKind) -> BackwardPass:
+    def start_backward(self, kind: BackwardKind) -> BackwardPass:
         """Starts a backward pass over the recorded order.
 
         Args:
