@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import pytest
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DistributedContext
+from d9d.parallel import parallelize_hsdp
 from d9d.parallel.runtime import (
     BackwardKind,
     BoundParameters,
@@ -14,8 +15,7 @@ from d9d.parallel.runtime import (
     Region,
 )
 from torch import nn
-from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from d9d_dev.models.meshes import DENSE_MODEL_MESHES
 from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
@@ -25,24 +25,10 @@ from d9d_dev.nn.helper.tolerances import grad_tolerance_for
 MESHES = [pytest.param(DENSE_MODEL_MESHES[name], id=name) for name in ("ddp", "fsdp", "hsdp")]
 
 
-def distribute_parameters(module: nn.Module, mesh: DeviceMesh, placements: tuple[Placement, ...]):
-    """Turns the parameters of a module into ``DTensor`` objects without hooks. A tied parameter stays one."""
-    distributed: dict[nn.Parameter, nn.Parameter] = {}
-    for submodule in module.modules():
-        for name, param in list(submodule.named_parameters(recurse=False, remove_duplicate=False)):
-            if param not in distributed:
-                data = distribute_tensor(param.data, mesh, placements)
-                distributed[param] = nn.Parameter(data, requires_grad=param.requires_grad)
-            submodule.register_parameter(name, distributed[param])
-
-
 def place_hsdp(module: nn.Module, dist_ctx: DistributedContext):
-    """Places the parameters of a module for HSDP on the dense mesh, as a ``ParameterRuntime`` expects them."""
+    """Places the parameters of a module for HSDP on the dense mesh."""
     mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD, DenseDim.CP_REPLICATE]
-    dims = tuple(name for name in mesh.mesh_dim_names or () if mesh[name].size() > 1)
-    if dims:
-        placements = tuple(Shard(0) if name == DenseDim.DP_CP_SHARD else Replicate() for name in dims)
-        distribute_parameters(module, mesh[dims], placements)
+    parallelize_hsdp(module, mesh, shard_dim=DenseDim.DP_CP_SHARD)
 
 
 def make_runtime(training: bool = True, local_size_mib: int = 32) -> ParameterRuntime:

@@ -11,7 +11,8 @@ from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
 from d9d.model_state.io import load_model_state
 from d9d.nn import ModuleLateInit
 from d9d.offload import Offloadable, OffloadContext, OffloadedTensor, OnloadContext, offload_tensor, onload_tensor
-from d9d.pipelining.api import PipelineStageInfo
+from d9d.parallel.runtime import ParameterRuntime
+from d9d.pipelining.api import ModuleSupportsResumableForward, PipelineStageInfo, parameter_group_roots
 from d9d.pipelining.factory import PipelineScheduleInfo, build_program_builder, build_schedule
 from d9d.rng import fork_rng_child
 
@@ -255,15 +256,37 @@ def _to_empty_keeping_ties(model: nn.Module, device: torch.device):
             setattr(slot.module, slot.name, shared)
 
 
+def _group_roots(model: nn.Module) -> list[nn.Module]:
+    """Returns the roots of the other parameter groups of a model stage.
+
+    Args:
+        model: The model stage.
+
+    Returns:
+        The marked modules of a resumable stage. Another stage is one group.
+
+    Raises:
+        ValueError: If a stage without ``forward_steps()`` has marked modules.
+    """
+    roots = parameter_group_roots(model)
+    if roots and not isinstance(model, ModuleSupportsResumableForward):
+        raise ValueError(
+            f"The model stage ({type(model).__name__}) marks parameter groups, but has no forward_steps(), so it runs "
+            "as one region. Implement forward_steps(), or remove the marks."
+        )
+    return roots
+
+
 class ModelStageFactory:
     """Factory that creates, initializes and parallelizes model stages.
 
     It drives the ``ModelProvider`` to:
 
     1.  Initialize models on the meta device.
-    2.  Apply horizontal parallelism (TP, DP, FSDP, etc.).
+    2.  Place the parameters for horizontal parallelism (DP, FSDP, HSDP, etc.).
     3.  Materialize weights on the target device.
     4.  Load the initial model state from a checkpoint.
+    5.  Register the stage and its parameter groups with the parameter runtime.
     """
 
     def __init__(
@@ -272,6 +295,7 @@ class ModelStageFactory:
         dist_context: DistributedContext,
         config_model: ModelStageFactoryConfig,
         config_pipelining: PipeliningConfig,
+        parameter_runtime: ParameterRuntime,
     ):
         """Constructs the ``ModelStageFactory`` object.
 
@@ -280,11 +304,13 @@ class ModelStageFactory:
             dist_context: The distributed context.
             config_model: The model initialization configuration.
             config_pipelining: The pipeline parallelism configuration.
+            parameter_runtime: The runtime that the stages register with.
         """
         self._model_provider = model_provider
         self._dist_context = dist_context
         self._config_model = config_model
         self._config_pipelining = config_pipelining
+        self._parameter_runtime = parameter_runtime
 
     def _build_model_stage(self, stage: PipelineStageInfo) -> nn.Module:
         stage_index = stage.current_stage
@@ -330,6 +356,8 @@ class ModelStageFactory:
             )
 
         model.train()
+
+        self._parameter_runtime.register(model, _group_roots(model))
 
         return model
 

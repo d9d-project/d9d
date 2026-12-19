@@ -15,8 +15,8 @@ from d9d_dev.nn.helper import (
     check_grad_distance_all_local_dist,
     copy_params_local_to_dist,
     microbatch_slice,
-    sync_grads_manually,
 )
+from d9d_dev.pipelining.binding import bind_stages
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
 _N_MICROBATCHES = 2
@@ -111,18 +111,20 @@ def test_consistent_to_itself_dist(
         )
         for i in range(n_microbatches)
     )
-    schedule_info.schedule.step(
-        inputs_microbatches=inputs_microbatches,
-        shared_microbatches=shared_microbatches,
-        handler=FunctionStepHandler(_callback),
-    )
+    with bind_stages(models_dist) as (bound, bindings):
+        schedule_info.schedule.step(
+            inputs_microbatches=inputs_microbatches,
+            shared_microbatches=shared_microbatches,
+            handler=FunctionStepHandler(_callback),
+            bindings=bindings,
+        )
+        bound.wait()
 
-    # Compare Loss & Grads
-    if schedule_info.has_last_stage:
-        loss_dist = torch.stack(dist_loss_accum).sum()
-        all_reduce_over_mesh_groups(loss_dist, dist_ctx=dist_ctx)
-        torch.testing.assert_close(loss_dist, loss_global, atol=1e-3, rtol=0.005)
+        # Compare Loss & Grads
+        if schedule_info.has_last_stage:
+            loss_dist = torch.stack(dist_loss_accum).sum()
+            all_reduce_over_mesh_groups(loss_dist, dist_ctx=dist_ctx)
+            torch.testing.assert_close(loss_dist, loss_global, atol=1e-3, rtol=0.005)
 
-    for dist_model in models_dist.values():
-        sync_grads_manually(dist_model)
-        check_grad_distance_all_local_dist(model_global, dist_model)
+        for dist_model in models_dist.values():
+            check_grad_distance_all_local_dist(model_global, dist_model)

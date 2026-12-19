@@ -6,7 +6,8 @@ import torch
 from tqdm import tqdm
 
 from d9d.data import MicrobatchPack, build_device_pack_stream
-from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext, build_dist_logger
+from d9d.dist_context import BASE_DOMAIN, DATA_SHARD_DIMS, BaseDim, DistributedContext, build_dist_logger
+from d9d.parallel.runtime import ParameterRuntime
 from d9d.pipelining.factory import PipelineScheduleInferenceConfig
 from d9d.rng import SeedScope, fork_rng, fork_rng_child
 
@@ -17,6 +18,7 @@ from ..component import (
     JobSchedule,
     ManualGarbageCollector,
     ModelStageFactory,
+    ParameterBinding,
     PipelineStateHandler,
     StateCheckpointer,
     TimeoutManager,
@@ -136,19 +138,24 @@ class InferenceConfigurator:
 
         pipeline_state_handler = PipelineStateHandler()
 
+        # Inference computes no gradients, so the runtime only gathers the weights.
+        parameter_runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=None)
         pipeline_schedule, modules = ModelStageFactory(
             model_provider=self._model_provider,
             dist_context=dist_context,
             config_model=self._parameters.model_stage_factory,
             config_pipelining=pipelining_config,
+            parameter_runtime=parameter_runtime,
         ).build_pipeline_and_modules()
         event_bus.trigger(EVENT_INFERENCE_MODEL_STAGES_READY, EventModelStagesReadyContext(modules=modules.modules))
+        parameter_binding = ParameterBinding(runtime=parameter_runtime, tracked_modules=modules)
 
         task_operator = InferenceTaskOperator(
             dist_context=dist_context,
             task=task,
             pipeline=pipeline_schedule,
             pipeline_state=pipeline_state_handler,
+            parameter_binding=parameter_binding,
         )
 
         gc = ManualGarbageCollector(config=self._parameters.gc, schedule=schedule)
@@ -170,6 +177,7 @@ class InferenceConfigurator:
             microbatch_pack_stream=device_pack_stream,
             schedule=schedule,
             tracked_modules=modules,
+            parameter_binding=parameter_binding,
             garbage_collector=gc,
             checkpointer=checkpointer,
             task=task,
@@ -259,6 +267,7 @@ class Inference:
             ) as bar,
             self._state.garbage_collector,
             self._state.profiler.open() as profiler,
+            self._state.parameter_binding.install(),
             contextlib.closing(iter(self._state.microbatch_pack_stream)) as packs,
         ):
             self._state.event_bus.trigger(EVENT_INFERENCE_READY, EventInferenceReadyContext())

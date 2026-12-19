@@ -2,7 +2,14 @@ from collections.abc import Callable
 
 import pytest
 import torch
-from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
+from d9d.dist_context import (
+    DATA_SHARD_DIMS,
+    DENSE_DOMAIN,
+    DenseDim,
+    DenseDomainConfig,
+    DeviceMeshParameters,
+    DistributedContext,
+)
 from d9d.loop.component.model_stage_factory import ModelStageFactory
 from d9d.loop.config import ModelStageFactoryConfig, PipeliningConfig
 from d9d.loop.control import (
@@ -13,6 +20,8 @@ from d9d.loop.control import (
 )
 from d9d.model_state.mapper.adapters import identity_mapper_from_module
 from d9d.parallel import parallelize_fsdp, parallelize_hsdp, parallelize_replicate
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
+from d9d.pipelining.api import mark_parameter_group
 from d9d.rng import SeedScope, fork_rng
 from torch import nn
 
@@ -52,6 +61,7 @@ def _build(provider, dist_context):
         dist_context=dist_context,
         config_model=ModelStageFactoryConfig(),
         config_pipelining=PipeliningConfig(),
+        parameter_runtime=ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32)),
     )
     with fork_rng(SeedScope.root(0)):
         _, modules = factory.build_pipeline_and_modules()
@@ -118,3 +128,22 @@ def test_build_rejects_parallelization_that_splits_a_tie(dist_ctx_factory):
     # Each fully_shard() call makes its own parameter, so the tie of first.weight and second.weight breaks.
     with pytest.raises(ValueError, match=r"split the tied tensor \(first.weight\)"):
         _build(_TiedProvider(_fsdp_each_module), dist_ctx_factory(_HSDP_MESH))
+
+
+class _MarkedWithoutSteps(_Tied):
+    def __init__(self):
+        super().__init__()
+        mark_parameter_group(self.first)
+
+
+class _MarkedProvider(_TiedProvider):
+    def initialize_model_stage(self, context: InitializeModelStageContext) -> InitializeModelStageResult[_Tied]:
+        model = _MarkedWithoutSteps()
+        return InitializeModelStageResult(model=model, state_mapper=identity_mapper_from_module(model))
+
+
+@pytest.mark.local
+def test_build_rejects_marks_without_forward_steps(dist_ctx_factory):
+    # Without forward_steps(), the stage runs as one region, which cannot hold the marked group.
+    with pytest.raises(ValueError, match=r"marks parameter groups, but has no forward_steps\(\)"):
+        _build(_MarkedProvider(), dist_ctx_factory(DeviceMeshParameters()))

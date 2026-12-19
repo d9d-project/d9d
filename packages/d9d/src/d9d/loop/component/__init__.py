@@ -11,6 +11,7 @@ from .job_schedule import JobSchedule
 from .model_stage_exporter import ModelStageExporter
 from .model_stage_factory import ModelStageFactory, TrackedModules
 from .optimizer_factory import OptimizerFactory
+from .parameter_binding import ParameterBinding
 from .pipeline_state import PipelineStateHandler
 from .pipelined_lr_scheduler import PipelinedLRScheduler
 from .pipelined_optimizer import PipelinedOptimizer
@@ -30,6 +31,7 @@ __all__ = [
     "ModelStageExporter",
     "ModelStageFactory",
     "OptimizerFactory",
+    "ParameterBinding",
     "PipelineStateHandler",
     "PipelinedLRScheduler",
     "PipelinedOptimizer",

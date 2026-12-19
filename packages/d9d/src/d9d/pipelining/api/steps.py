@@ -6,6 +6,8 @@ from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, runtime_che
 
 from torch import nn
 
+from .groups import parameter_group_roots
+
 TState = TypeVar("TState")
 TParams = ParamSpec("TParams")
 TOutput = TypeVar("TOutput")
@@ -110,13 +112,19 @@ class ForwardSteps:
             The output of the module, as the executor supplies it at the finishing boundary.
 
         Raises:
-            ValueError: If a region opened with ``enter()`` is still open. Call ``finish()`` first.
+            ValueError: If a region opened with ``enter()`` is still open, or if an ordinary module has descendants that
+                ``mark_parameter_group()`` marked.
         """
         if self._active:
             raise ValueError("A region is still open. Call finish() before call().")
         if not self._eager and isinstance(module, ModuleSupportsResumableForward):
             result = await module.forward_steps(self, *args, **kwargs)
             return await self.finish(result) if self._active else result
+        if not self._eager and parameter_group_roots(module):
+            raise ValueError(
+                f"The module ({type(module).__name__}) has marked descendants, but one region holds one parameter "
+                "group. Implement forward_steps() for it, or call its descendants one by one."
+            )
         args, kwargs = await self.enter(module, (args, kwargs))
         result = module(*args, **kwargs)
         return await self.finish(result)

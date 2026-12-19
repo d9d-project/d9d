@@ -12,6 +12,7 @@ from d9d.pipelining.factory import (
 from d9d.pipelining.runtime import OfflinePipelineExecutor
 from d9d_autograd_dev.split_backward.definitions import Shared, Transfer, build_inputs, build_model
 
+from d9d_dev.pipelining.binding import bind_stages
 from d9d_dev.pipelining.definitions import PipelineModel
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
@@ -69,7 +70,7 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
         collected_results[microbatch_idx] = microbatch_outputs.x.detach().clone()
         output_refs.append(weakref.ref(microbatch_outputs.x))
 
-    schedule_info, _ = build_schedule(
+    schedule_info, modules = build_schedule(
         pp_mesh=dist_ctx.mesh_for(BASE_DOMAIN)[BaseDim.PP],
         program_builder=build_program_builder(PipelineScheduleInferenceConfig()),
         model_provider=_model_provider,
@@ -78,11 +79,13 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
     # The second pack can be smaller, so it does not overwrite every cached microbatch of the first one.
     for pack_size in (len(microbatch_sizes), 1):
         collected_results.clear()
-        schedule_info.schedule.step(
-            inputs_microbatches=tuple(Transfer(x=x) for x in microbatch_xs[:pack_size]),
-            shared_microbatches=tuple(Shared(y=y) for y in microbatch_ys[:pack_size]),
-            handler=FunctionStepHandler(_result_fn),
-        )
+        with bind_stages(modules, training=False) as (_, bindings):
+            schedule_info.schedule.step(
+                inputs_microbatches=tuple(Transfer(x=x) for x in microbatch_xs[:pack_size]),
+                shared_microbatches=tuple(Shared(y=y) for y in microbatch_ys[:pack_size]),
+                handler=FunctionStepHandler(_result_fn),
+                bindings=bindings,
+            )
 
         if pp_mesh.get_local_rank() == pp_mesh.size() - 1:
             assert len(collected_results) == pack_size
@@ -117,7 +120,7 @@ def test_inference_e2e_local():
         # Offline executor processes everything in one go, always index 0
         collected_results[microbatch_idx] = microbatch_outputs.x.detach().clone()
 
-    schedule_info, _ = build_schedule(
+    schedule_info, modules = build_schedule(
         pp_mesh=None,
         program_builder=build_program_builder(PipelineScheduleInferenceConfig()),
         model_provider=_model_provider,
@@ -125,11 +128,13 @@ def test_inference_e2e_local():
 
     assert isinstance(schedule_info.schedule, OfflinePipelineExecutor)
 
-    schedule_info.schedule.step(
-        inputs_microbatches=(Transfer(x=x),),
-        shared_microbatches=(Shared(y=y),),
-        handler=FunctionStepHandler(_result_fn),
-    )
+    with bind_stages(modules, training=False) as (_, bindings):
+        schedule_info.schedule.step(
+            inputs_microbatches=(Transfer(x=x),),
+            shared_microbatches=(Shared(y=y),),
+            handler=FunctionStepHandler(_result_fn),
+            bindings=bindings,
+        )
 
     # trace should have exactly one result at index 0 because OfflineExecutor does not shard
     assert len(collected_results) == 1

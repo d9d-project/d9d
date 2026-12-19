@@ -12,9 +12,6 @@ class OptimizerProtocol(Protocol):
     def step(self):
         """Performs a single optimization step."""
 
-    def zero_grad(self):
-        """Sets the gradients of all optimized tensors to zero."""
-
     def state_dict(self) -> dict[str, Any]:
         """Returns the optimizer's state as a serializable dict.
 
