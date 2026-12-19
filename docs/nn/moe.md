@@ -16,7 +16,7 @@ To set up expert parallelism, see [Horizontal Parallelism](../parallel/index.md)
 
 ### Token Dispatcher
 
-`ExpertCommunicationHandler` is the interface that moves tokens to their experts and back.
+`ExpertCommunicationHandler` is the interface that moves tokens to their experts and back. Both handlers below sort the tokens by expert with the kernels of [`d9d_kernel.moe_permute`](../kernel/moe_permute.md).
 
 *   `NoCommunicationHandler` is the default. It is used when all experts are local, such as on a single GPU or with tensor parallelism.
 *   With expert parallelism, `parallelize_expert_parallel` switches the layer to a DeepEP handler. It runs the all-to-all communication over NVLink and RDMA with [DeepEP](https://github.com/deepseek-ai/DeepEP).

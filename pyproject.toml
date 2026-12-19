@@ -78,7 +78,8 @@ include = [
     "conftest.py",
 ]
 exclude = [
-    "packages/d9d/src/d9d/kernel/moe/**.py",
+    # Vendored code that the benchmark of d9d_kernel.moe_permute compares with.
+    "packages/d9d-kernel-dev/src/d9d_kernel_dev/moe_permute/vendored/**.py",
 ]
 line-length = 120
 indent-width = 4
@@ -246,7 +247,6 @@ exclude = [
 
 [[tool.ty.overrides]]
 include = [
-    "packages/d9d/src/d9d/kernel/moe/*",
     "packages/d9d/src/d9d/nn/moe/communications/deepep.py"
 ]
 rules = { all = "ignore" }
