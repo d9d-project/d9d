@@ -25,14 +25,21 @@ class BackwardKind(StrEnum):
 class Region:
     """A region that a pass entered: its modules hold the unsharded weights of its group until ``exit()``."""
 
-    def __init__(self, on_exit: Callable[[BaseException | None], None]):
+    def __init__(self, on_exit: Callable[[BaseException | None], None], group: BoundGroup | None):
         """Constructs the ``Region`` object.
 
         Args:
             on_exit: The work of the pass after the region, which gets the error of the region or ``None``.
+            group: The group of the region, or ``None`` for a region without a group.
         """
         self._on_exit = on_exit
+        self._parameters = () if group is None else tuple(handle.unsharded for handle in group.handles)
         self._open = True
+
+    @property
+    def parameters(self) -> tuple[nn.Parameter, ...]:
+        """The unsharded parameters of the group of the region, which its modules hold until ``exit()``."""
+        return self._parameters
 
     def exit(self, error: BaseException | None = None):
         """Leaves the region. Call it also when the code of the region raises.
@@ -112,7 +119,7 @@ class ForwardPass:
             self._fail()
             raise
         self._order.append(group)
-        return Region(lambda error: self._exit(group, error))
+        return Region(lambda error: self._exit(group, error), group)
 
     def _exit(self, group: BoundGroup | None, error: BaseException | None):
         # After close(), the modules belong to the next bind.
@@ -233,7 +240,7 @@ class BackwardPass:
         except BaseException:
             self._fail()
             raise
-        return Region(lambda error: self._exit(index, error))
+        return Region(lambda error: self._exit(index, error), self._regions[index].group)
 
     def _enter(self, index: int):
         region = self._regions[index]

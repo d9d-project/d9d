@@ -165,10 +165,12 @@ def test_one_parameter_has_one_unsharded_parameter(build):
             param.data.fill_(2)
         with forward_pass(bound.module(model)) as forward:
             for root, owners in uses:
-                with entered(forward.enter(root)):
+                region = forward.enter(root)
+                with entered(region):
                     param, *others = owners()
                     # The region computes with the unsharded parameter, which every owner holds.
                     assert id(param) not in originals
+                    assert any(param is unsharded for unsharded in region.parameters)
                     assert all(other is param for other in others)
                     assert torch.equal(param, torch.full_like(param, 2))
         assert {id(param): param for param in model.parameters()} == originals
