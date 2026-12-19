@@ -1,14 +1,16 @@
 import pytest
 import torch
 import torch.distributed as dist
-from d9d.dist_context import DENSE_DOMAIN, DenseDim, DeviceMeshParameters
+from d9d.dist_context import DENSE_DOMAIN, DenseDim
 from d9d.parallel.runtime import BackwardKind
 from torch import nn
 from torch.distributed.tensor import Shard
 
-from d9d_dev.nn.helper.tolerances import forward_tolerance_for
+from d9d_dev.models.meshes import DENSE_MODEL_MESHES
+from d9d_dev.nn.helper.distributed import shard_batch_dim
 from d9d_dev.parallel.runtime.helpers import (
     MESHES,
+    assert_grads_match,
     distribute_parameters,
     entered,
     forward_pass,
@@ -20,8 +22,9 @@ from d9d_dev.parallel.runtime.helpers import (
 )
 
 
-def _inputs(rank):
-    return torch.arange(64, dtype=torch.float32, device="cuda").view(4, 16) * ((rank + 1) / 64)
+def _batch():
+    # The same on every rank, so the reference computes the whole batch and each rank its own part.
+    return torch.randn(8 * 4, 16, device="cuda")
 
 
 class _MixedWeights(nn.Module):
@@ -36,7 +39,10 @@ class _MixedWeights(nn.Module):
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
-@pytest.mark.parametrize("out_features", [3, 17], ids=["fewer_rows_than_ranks", "uneven_rows"])
+# With 16400 rows, a parameter outgrows a local bucket of 1 MiB, so the replicated layout splits it into two.
+@pytest.mark.parametrize(
+    "out_features", [3, 17, 16400], ids=["fewer_rows_than_ranks", "uneven_rows", "several_local_buckets"]
+)
 def test_gradients_match_one_device(dist_ctx_factory, mesh, out_features):
     dist_ctx = dist_ctx_factory(mesh)
     model = _MixedWeights(out_features)
@@ -44,22 +50,18 @@ def test_gradients_match_one_device(dist_ctx_factory, mesh, out_features):
     place_hsdp(model, dist_ctx)
     for param in (*model.parameters(), *reference.parameters()):
         param.grad_dtype = torch.float32
-    runtime = make_runtime()
+    runtime = make_runtime(local_size_mib=1)
     runtime.register(model, [])
+    batch = _batch()
     with runtime.bind() as bound:
         bound.zero_grad()
-        run_one_region(bound, model, lambda: model(_inputs(dist.get_rank())).square().sum().backward())
-        for rank in range(dist.get_world_size()):
-            reference(_inputs(rank)).square().sum().backward()
+        run_one_region(bound, model, lambda: model(shard_batch_dim(batch, dist_ctx)).square().sum().backward())
+        reference(batch).square().sum().backward()
         # The bf16 half of the model rounds its products, so the gradients match only to bf16 tolerances.
-        tolerance = forward_tolerance_for(torch.bfloat16)
-        for param, expected in zip(model.parameters(), reference.parameters(), strict=True):
-            torch.testing.assert_close(
-                local_grad(param), local_part(param, expected.grad), atol=tolerance.atol, rtol=tolerance.rtol
-            )
+        assert_grads_match(model, reference, torch.bfloat16)
 
 
-def _hooked_linear(dist_ctx):
+def _linear(dist_ctx):
     model = nn.Linear(16, 17, bias=False, device="cuda")
     with torch.no_grad():
         model.weight.fill_(0.01)
@@ -71,9 +73,9 @@ def _hooked_linear(dist_ctx):
     return model, reference, runtime
 
 
-def _step(bound, model):
+def _step(bound, model, inputs):
     bound.zero_grad()
-    run_one_region(bound, model, lambda: model(_inputs(dist.get_rank())).square().sum().backward())
+    run_one_region(bound, model, lambda: model(inputs).square().sum().backward())
 
 
 def _double(param):
@@ -88,36 +90,22 @@ def _replace_by_double(param):
 @pytest.mark.parametrize("mesh", MESHES)
 @pytest.mark.parametrize("hook", [_double, _replace_by_double], ids=["in_place", "replacing"])
 def test_post_accumulate_hooks_see_the_reduced_shard(dist_ctx_factory, mesh, hook):
-    model, reference, runtime = _hooked_linear(dist_ctx_factory(mesh))
+    dist_ctx = dist_ctx_factory(mesh)
+    model, reference, runtime = _linear(dist_ctx)
     seen = []
     model.weight.register_post_accumulate_grad_hook(lambda param: seen.append(local_grad(param).clone()))
     model.weight.register_post_accumulate_grad_hook(hook)
-    for rank in range(dist.get_world_size()):
-        reference(_inputs(rank)).square().sum().backward()
+    batch = _batch()
+    reference(batch).square().sum().backward()
     expected = local_part(model.weight, reference.weight.grad)
     with runtime.bind() as bound:
-        _step(bound, model)
+        _step(bound, model, shard_batch_dim(batch, dist_ctx))
         # The hooks run once on the sharded parameter, after the gradient is summed over all ranks.
         assert len(seen) == 1
         torch.testing.assert_close(seen[0], expected)
         # A replaced gradient lands in the bucket, so scale_grads() still reaches it.
         bound.scale_grads(torch.tensor(0.5, device="cuda"))
         torch.testing.assert_close(local_grad(model.weight), expected)
-
-
-def _drop(param):
-    param.grad = None
-
-
-@pytest.mark.local
-def test_hook_that_drops_the_gradient_is_rejected():
-    model = nn.Linear(4, 4, bias=False, device="cuda")
-    model.weight.register_post_accumulate_grad_hook(_drop)
-    runtime = make_runtime()
-    runtime.register(model, [])
-    with runtime.bind() as bound, pytest.raises(ValueError, match="to None"):
-        bound.zero_grad()
-        run_one_region(bound, model, lambda: model(torch.ones(2, 4, device="cuda")).sum().backward())
 
 
 class _ConditionalHead(nn.Module):
@@ -154,14 +142,12 @@ def test_unused_parameters_get_zero_gradients(dist_ctx_factory, mesh):
             for use_head in uses_head:
                 reference.use_head = use_head
                 reference(torch.ones(2, 4, device="cuda")).sum().backward()
-            for param, expected in zip(model.parameters(), reference.parameters(), strict=True):
-                full = torch.zeros_like(expected) if expected.grad is None else expected.grad
-                torch.testing.assert_close(local_grad(param), local_part(param, full))
+            assert_grads_match(model, reference)
 
 
 @pytest.mark.distributed
 def test_layer_sharded_parameter_keeps_the_rows_of_each_rank(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8))
+    dist_ctx = dist_ctx_factory(DENSE_MODEL_MESHES["ddp"])
     mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE]
     model = nn.Linear(4, 8 * 4, bias=False, device="cuda")
     # Shard(0) outside the data shard dimensions: each rank holds its own rows, as expert parallelism does.
@@ -202,59 +188,24 @@ def test_post_accumulate_hook_can_remove_itself():
         assert calls == ["first", "second", "second"]
 
 
-@pytest.mark.local
-@pytest.mark.filterwarnings("ignore:Using backward\\(\\) with create_graph=True")
-def test_backward_that_replaces_gradients_is_rejected():
-    model = nn.Linear(4, 4, bias=False, device="cuda")
-    runtime = make_runtime()
-    runtime.register(model, [])
-    with runtime.bind() as bound:
-        bound.zero_grad()
-        # With create_graph=True, autograd replaces the gradient instead of adding into the buffer of the runtime.
-        with pytest.raises(ValueError, match=r"\(weight\) was replaced during the backward pass"):
-            run_one_region(
-                bound,
-                model,
-                lambda: model(torch.ones(2, 4, device="cuda")).square().sum().backward(create_graph=True),
-            )
-
-
-@pytest.mark.distributed
-@pytest.mark.filterwarnings("ignore:Using backward\\(\\) with create_graph=True")
-def test_failed_reduction_stops_the_backward_pass(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(MESHES[0])
-    model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 16, bias=False, device="cuda"))
-    place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
-    runtime.register(model, [model[0], model[1]])
-    with runtime.bind() as bound:
-        bound.zero_grad()
-        binding = bound.module(model)
-        with forward_pass(binding) as forward:
-            for layer in model:
-                with entered(forward.enter(layer)):
-                    pass
-        backward = binding.start_backward(BackwardKind.final)
-        # With create_graph=True, autograd replaces the gradient, so the reduction after the region raises.
-        with pytest.raises(ValueError, match=r"was replaced during the backward pass"), entered(backward.enter()):
-            model[1](_inputs(dist.get_rank())).square().sum().backward(create_graph=True)
-        with pytest.raises(ValueError, match=r"A region of this backward pass .* raised"), entered(backward.enter()):
-            pass
-
-
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
-@pytest.mark.parametrize("failure", ["inside_region", "after_reduction", "weights_in_inputs_pass"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "inside_region",
+        "after_reduction",
+        "weights_in_inputs_pass",
+        pytest.param(
+            "replaced_gradient",
+            marks=pytest.mark.filterwarnings("ignore:Using backward\\(\\) with create_graph=True"),
+        ),
+    ],
+)
 def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failure):
     dist_ctx = dist_ctx_factory(mesh)
-    model = nn.Linear(16, 17, bias=False, device="cuda")
-    with torch.no_grad():
-        model.weight.fill_(0.01)
-    reference = nn.Linear(16, 17, bias=False, device="cuda")
-    reference.load_state_dict(model.state_dict())
-    place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
-    runtime.register(model, [])
+    model, reference, runtime = _linear(dist_ctx)
+    inputs = shard_batch_dim(_batch(), dist_ctx)
     with runtime.bind() as bound:
         bound.zero_grad()
         binding = bound.module(model)
@@ -264,9 +215,10 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
         backward = binding.start_backward(
             BackwardKind.inputs if failure == "weights_in_inputs_pass" else BackwardKind.final
         )
-        with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients"):
+        # With create_graph=True, autograd replaces the gradient instead of adding into the buffer of the runtime.
+        with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients|was replaced"):
             with entered(backward.enter()):
-                model(_inputs(dist.get_rank())).square().sum().backward()
+                model(inputs).square().sum().backward(create_graph=failure == "replaced_gradient")
                 if failure == "inside_region":
                     raise RuntimeError("Injected failure inside the region.")
             raise RuntimeError("Injected failure before wait().")
@@ -279,8 +231,7 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
             with pytest.raises(ValueError, match=r"zero_grad\(\)"), retry():
                 pass
 
-        bound.zero_grad()
-        run_one_region(bound, model, lambda: model(_inputs(dist.get_rank())).square().sum().backward())
-        for rank in range(dist.get_world_size()):
-            reference(_inputs(rank)).square().sum().backward()
-        torch.testing.assert_close(local_grad(model.weight), local_part(model.weight, reference.weight.grad))
+        batch = _batch()
+        _step(bound, model, shard_batch_dim(batch, dist_ctx))
+        reference(batch).square().sum().backward()
+        assert_grads_match(model, reference)

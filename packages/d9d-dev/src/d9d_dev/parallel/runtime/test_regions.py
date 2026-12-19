@@ -3,15 +3,13 @@ import copy
 
 import pytest
 import torch
-import torch.distributed as dist
 from d9d.parallel.runtime import BackwardKind
 from torch import nn
-from torch.distributed.tensor import DTensor
 from torch.profiler import ProfilerActivity, profile
 
-from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
-from d9d_dev.nn.helper.tolerances import grad_tolerance_for
-from d9d_dev.parallel.runtime.helpers import MESHES, entered, forward_pass, local_grad, make_runtime, place_hsdp
+from d9d_dev.models.meshes import DENSE_MODEL_MESHES
+from d9d_dev.nn.helper.distributed import shard_batch_dim
+from d9d_dev.parallel.runtime.helpers import MESHES, assert_grads_match, entered, forward_pass, make_runtime, place_hsdp
 
 _HIDDEN = 17
 
@@ -54,8 +52,9 @@ class _Model(nn.Module):
                 return (hidden @ self.embed).square().sum() * self.scale.sum() * 1e-2
 
 
-def _inputs(rank, microbatch):
-    return torch.sin(torch.arange(3 * _HIDDEN, device="cuda").view(3, _HIDDEN) * (rank + 1) + 7 * microbatch)
+def _batches():
+    # Two microbatches, the same on every rank, so the reference computes them whole and each rank its own part.
+    return [torch.randn(8 * 3, _HIDDEN, device="cuda") for _ in range(2)]
 
 
 def _microbatch(binding, model, inputs, kind):
@@ -77,26 +76,13 @@ def _microbatch(binding, model, inputs, kind):
         grad = region_inputs.grad
 
 
-def _reference_step(reference, step, regions):
+def _reference_step(reference, batches):
     reference.zero_grad()
-    for rank in range(dist.get_world_size()):
-        for microbatch in range(2):
-            hidden = _inputs(rank, 10 * step + microbatch)
-            for index in range(regions):
-                hidden = reference.region(index, hidden)
-            hidden.backward()
-
-
-def _assert_grads_match(model, reference, tolerance):
-    for (name, param), expected in zip(model.named_parameters(), reference.parameters(), strict=True):
-        if not param.requires_grad:
-            assert param.grad is None
-        elif expected.grad is None:
-            assert torch.equal(local_grad(param), torch.zeros_like(local_grad(param)))
-        else:
-            # The full gradient, because the shard of a rank can be empty.
-            grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
-            assert_angle_and_norm_close(grad, expected.grad, tol=tolerance, name=name)
+    for batch in batches:
+        hidden = batch
+        for index in range(len(reference.region_roots())):
+            hidden = reference.region(index, hidden)
+        hidden.backward()
 
 
 @torch.no_grad()
@@ -104,33 +90,6 @@ def _sgd(model):
     for param in model.parameters():
         if param.grad is not None:
             param.sub_(1e-3 * param.grad)
-
-
-@pytest.mark.distributed
-@pytest.mark.parametrize("mesh", MESHES)
-def test_regions_match_one_device(dist_ctx_factory, mesh):
-    dist_ctx = dist_ctx_factory(mesh)
-    model = _Model()
-    reference = copy.deepcopy(model)
-    place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
-    runtime.register(model, model.group_roots())
-    with runtime.bind() as bound:
-        binding = bound.module(model)
-        regions = len(model.region_roots())
-        tolerance = grad_tolerance_for(torch.float32)
-        # Several steps check that the gathers read the weights that the previous optimizer step wrote. The first
-        # microbatch records the order, and the later ones prefetch along it.
-        for step in range(3):
-            bound.zero_grad()
-            for microbatch in range(2):
-                kind = BackwardKind.final if microbatch == 1 else BackwardKind.intermediate
-                _microbatch(binding, model, _inputs(dist.get_rank(), 10 * step + microbatch), kind)
-            bound.wait()
-            _reference_step(reference, step, regions)
-            _assert_grads_match(model, reference, tolerance)
-            _sgd(model)
-            _sgd(reference)
 
 
 def _forward_lane(binding, model, inputs, regions):
@@ -167,6 +126,12 @@ def _interleave(*lanes):
                 active.remove(lane)
 
 
+def _sequential(binding, model, inputs):
+    for microbatch, microbatch_inputs in enumerate(inputs):
+        kind = BackwardKind.final if microbatch == len(inputs) - 1 else BackwardKind.intermediate
+        _microbatch(binding, model, microbatch_inputs, kind)
+
+
 def _two_batches(binding, model, inputs):
     regions = [[], []]
     _interleave(*(_forward_lane(binding, model, inputs[index], regions[index]) for index in range(2)))
@@ -191,9 +156,11 @@ def _forward_with_backward(binding, model, inputs):
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
 @pytest.mark.parametrize(
-    "schedule", [_two_batches, _forward_with_backward], ids=["two_batches", "forward_with_backward"]
+    "schedule",
+    [_sequential, _two_batches, _forward_with_backward],
+    ids=["sequential", "two_batches", "forward_with_backward"],
 )
-def test_interleaved_passes_match_one_device(dist_ctx_factory, mesh, schedule):
+def test_passes_match_one_device(dist_ctx_factory, mesh, schedule):
     dist_ctx = dist_ctx_factory(mesh)
     model = _Model()
     reference = copy.deepcopy(model)
@@ -202,13 +169,49 @@ def test_interleaved_passes_match_one_device(dist_ctx_factory, mesh, schedule):
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
         binding = bound.module(model)
-        tolerance = grad_tolerance_for(torch.float32)
-        for step in range(3):
+        # Several steps check that the gathers read the weights that the previous optimizer step wrote. The first
+        # microbatch records the order, and the later ones prefetch along it.
+        for _ in range(3):
+            batches = _batches()
             bound.zero_grad()
-            schedule(binding, model, [_inputs(dist.get_rank(), 10 * step + microbatch) for microbatch in range(2)])
+            schedule(binding, model, [shard_batch_dim(batch, dist_ctx) for batch in batches])
             bound.wait()
-            _reference_step(reference, step, len(model.region_roots()))
-            _assert_grads_match(model, reference, tolerance)
+            _reference_step(reference, batches)
+            assert_grads_match(model, reference)
+            _sgd(model)
+            _sgd(reference)
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("mesh", MESHES)
+def test_modules_share_one_step(dist_ctx_factory, mesh):
+    dist_ctx = dist_ctx_factory(mesh)
+    # Two registered modules in one step, as two pipeline stages of one rank.
+    model = nn.Sequential(nn.Linear(_HIDDEN, _HIDDEN, device="cuda"), nn.Linear(_HIDDEN, _HIDDEN, device="cuda"))
+    reference = copy.deepcopy(model)
+    first, second = model
+    place_hsdp(model, dist_ctx)
+    runtime = make_runtime()
+    runtime.register(first, [])
+    runtime.register(second, [])
+    with runtime.bind() as bound:
+        for _ in range(2):
+            batch = torch.randn(8 * 3, _HIDDEN, device="cuda")
+            bound.zero_grad()
+            with forward_pass(bound.module(first)) as forward, entered(forward.enter(first)):
+                hidden = torch.tanh(first(shard_batch_dim(batch, dist_ctx)))
+            stage_inputs = hidden.detach().requires_grad_()
+            with forward_pass(bound.module(second)) as forward, entered(forward.enter(second)):
+                loss = second(stage_inputs).square().sum()
+            with entered(bound.module(second).start_backward(BackwardKind.final).enter()):
+                loss.backward()
+            with entered(bound.module(first).start_backward(BackwardKind.final).enter()):
+                hidden.backward(stage_inputs.grad)
+            bound.wait()
+
+            reference.zero_grad()
+            reference[1](torch.tanh(reference[0](batch))).square().sum().backward()
+            assert_grads_match(model, reference)
             _sgd(model)
             _sgd(reference)
 
@@ -226,14 +229,14 @@ def _count_collectives(run):
 
 @pytest.mark.distributed
 def test_two_batches_share_gathers_and_reductions(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(MESHES[0])
+    dist_ctx = dist_ctx_factory(DENSE_MODEL_MESHES["fsdp"])
     model = _Model()
     place_hsdp(model, dist_ctx)
     runtime = make_runtime()
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
         binding = bound.module(model)
-        inputs = [_inputs(dist.get_rank(), microbatch) for microbatch in range(2)]
+        inputs = [shard_batch_dim(batch, dist_ctx) for batch in _batches()]
         # The first step records the order, so the later ones prefetch along it.
         bound.zero_grad()
         _two_batches(binding, model, inputs)

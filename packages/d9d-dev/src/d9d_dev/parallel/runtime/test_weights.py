@@ -6,82 +6,107 @@ from torch import nn
 
 from d9d_dev.parallel.runtime.helpers import MESHES, entered, forward_pass, make_runtime, place_hsdp, run_one_region
 
+_INPUTS = (1, 16)
+
+
+def _forward(bound, model, training):
+    regions, hidden = [], torch.ones(_INPUTS, device="cuda")
+    with forward_pass(bound.module(model)) as forward:
+        for index, layer in enumerate(model):
+            # A graph per region, so that the backward pass can run region by region.
+            region_inputs = hidden.detach().requires_grad_(training and index > 0)
+            with entered(forward.enter(layer)):
+                hidden = layer(region_inputs)
+            regions.append((region_inputs, hidden))
+    return regions
+
+
+def _write_weights(model):
+    for layer in model:
+        layer.weight.data.fill_(2)
+
+
+# Each trigger writes the sharded weights at a point where a checkpoint load or an optimizer step can write them, and
+# returns the bound parameters that the next forward pass uses.
+def _after_rebind(runtime, bound, model, training):
+    bound.close()
+    bound = runtime.bind()
+    _write_weights(model)
+    return bound
+
+
+def _after_pass(runtime, bound, model, training):
+    _write_weights(model)
+    return bound
+
+
+def _after_failed_pass(runtime, bound, model, training):
+    # The first region prefetches the weights of the second one before it raises.
+    with (
+        pytest.raises(RuntimeError, match="Injected"),
+        forward_pass(bound.module(model)) as forward,
+        entered(forward.enter(model[0])),
+    ):
+        raise RuntimeError("Injected failure.")
+    _write_weights(model)
+    return bound
+
+
+def _after_offload(runtime, bound, model, training):
+    # The offload swaps the local data of the sharded parameters.
+    for layer in model:
+        offloaded = offload_tensor(layer.weight, pin_memory=False)
+        onload_tensor(layer.weight, offloaded, device=torch.device("cuda"))
+    _write_weights(model)
+    return bound
+
+
+def _before_zero_grad(runtime, bound, model, training):
+    # An evaluation can run before zero_grad().
+    _write_weights(model)
+    bound.zero_grad()
+    return bound
+
+
+def _after_wait(runtime, bound, model, training):
+    with torch.set_grad_enabled(training):
+        regions = _forward(bound, model, training)
+        backward = bound.module(model).start_backward(BackwardKind.final)
+        grad = torch.ones_like(regions[-1][1])
+        for region_inputs, outputs in reversed(regions):
+            with entered(backward.enter()):
+                if training:
+                    torch.autograd.backward(outputs, grad)
+            grad = region_inputs.grad
+    bound.wait()
+    _write_weights(model)
+    return bound
+
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("mesh", MESHES)
 @pytest.mark.parametrize("training", [False, True])
-@pytest.mark.parametrize("trigger", ["rebind", "pass", "offload", "zero_grad", "wait"])
+@pytest.mark.parametrize(
+    "trigger",
+    [_after_rebind, _after_pass, _after_failed_pass, _after_offload, _before_zero_grad, _after_wait],
+    ids=["rebind", "pass", "failed_pass", "offload", "zero_grad", "wait"],
+)
 def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigger):
-    dist_ctx = dist_ctx_factory(mesh)
-    model = nn.Linear(16, 17, bias=False, device="cuda")
-    place_hsdp(model, dist_ctx)
+    # Two groups, so that the first region prefetches the weights of the second one.
+    model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 17, bias=False, device="cuda"))
+    place_hsdp(model, dist_ctx_factory(mesh))
     runtime = make_runtime(training=training)
-    runtime.register(model, [])
-    inputs = torch.ones((1, 16), device="cuda")
-
-    def _forward():
-        with torch.no_grad(), forward_pass(bound.module(model)) as forward, entered(forward.enter(model)):
-            return model(inputs)
-
+    runtime.register(model, [model[0], model[1]])
     bound = runtime.bind()
     try:
-        _forward()
-        # A checkpoint load writes the weights after bind() or after a pass. The optimizer writes them after wait(), and
-        # an evaluation can run before zero_grad().
-        match trigger:
-            case "rebind":
-                bound.close()
-                bound = runtime.bind()
-                model.weight.data.fill_(2)
-            case "pass":
-                model.weight.data.fill_(2)
-            case "offload":
-                # The offload swaps the local data of the sharded parameter.
-                offloaded = offload_tensor(model.weight, pin_memory=False)
-                onload_tensor(model.weight, offloaded, device=torch.device("cuda"))
-                model.weight.data.fill_(2)
-            case "zero_grad":
-                model.weight.data.fill_(2)
-                bound.zero_grad()
-            case "wait":
-                run_one_region(bound, model, lambda: model(inputs).sum().backward() if training else None)
-                model.weight.data.fill_(2)
-        actual = _forward()
-        torch.testing.assert_close(actual, torch.full_like(actual, 32))
+        with torch.no_grad():
+            _forward(bound, model, training)
+        bound = trigger(runtime, bound, model, training)
+        with torch.no_grad():
+            actual = _forward(bound, model, training)[-1][1]
+        torch.testing.assert_close(actual, torch.full_like(actual, 1024))
     finally:
         bound.close()
-
-
-@pytest.mark.distributed
-def test_failed_forward_pass_drops_prefetched_weights(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(MESHES[0])
-    model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 17, bias=False, device="cuda"))
-    place_hsdp(model, dist_ctx)
-    runtime = make_runtime(training=False)
-    runtime.register(model, [model[0], model[1]])
-    inputs = torch.ones((1, 16), device="cuda")
-
-    def _forward():
-        with forward_pass(bound.module(model)) as forward:
-            hidden = inputs
-            for layer in model:
-                with entered(forward.enter(layer)):
-                    hidden = layer(hidden)
-            return hidden
-
-    with torch.no_grad(), runtime.bind() as bound:
-        _forward()
-        # The first region prefetches the weights of the second one before it raises.
-        with (
-            pytest.raises(RuntimeError, match="stop"),
-            forward_pass(bound.module(model)) as forward,
-            entered(forward.enter(model[0])),
-        ):
-            raise RuntimeError("stop")
-        for layer in model:
-            layer.weight.data.fill_(2)
-        actual = _forward()
-    torch.testing.assert_close(actual, torch.full_like(actual, 1024))
 
 
 class _TiedGroups(nn.Module):

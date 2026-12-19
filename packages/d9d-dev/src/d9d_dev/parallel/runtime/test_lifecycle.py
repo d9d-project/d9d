@@ -207,6 +207,15 @@ def _weights_in_inputs_pass(runtime, bound, model):
         model.second(torch.ones(1, 4, device="cuda")).sum().backward()
 
 
+def _hook_drops_the_gradient(runtime, bound, model):
+    def drop(param):
+        param.grad = None
+
+    model.first.weight.register_post_accumulate_grad_hook(drop)
+    _step(bound, model)
+    bound.wait()
+
+
 def _region_after_the_last(runtime, bound, model):
     with entered(_step(bound, model).enter()):
         pass
@@ -304,6 +313,11 @@ def _step_after_close(runtime, bound, model):
             id="weights_in_inputs_pass",
         ),
         pytest.param(_second_final_pass, r"already reduced the gradients", id="second_final_pass"),
+        pytest.param(
+            _hook_drops_the_gradient,
+            r"set the gradient of the parameter \(first.weight\) to None",
+            id="hook_drops_gradient",
+        ),
         pytest.param(
             lambda runtime, bound, model: runtime.register(nn.Linear(4, 4), []),
             r"Close the BoundParameters first",

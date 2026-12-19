@@ -1,8 +1,9 @@
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 
+import pytest
 import torch
-from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters, DistributedContext
+from d9d.dist_context import DENSE_DOMAIN, DenseDim, DistributedContext
 from d9d.parallel.runtime import (
     BackwardKind,
     BoundParameters,
@@ -16,12 +17,12 @@ from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Placement, Replicate, Shard, distribute_tensor
 
-# FSDP, DDP and HSDP.
-MESHES = [
-    DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=8)),
-    DeviceMeshParameters(data_parallel=8),
-    DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=4)),
-]
+from d9d_dev.models.meshes import DENSE_MODEL_MESHES
+from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
+from d9d_dev.nn.helper.tolerances import grad_tolerance_for
+
+# The layouts of data parallelism. The runtime binds one pipeline stage, so the pipeline layouts add nothing.
+MESHES = [pytest.param(DENSE_MODEL_MESHES[name], id=name) for name in ("ddp", "fsdp", "hsdp")]
 
 
 def distribute_parameters(module: nn.Module, mesh: DeviceMesh, placements: tuple[Placement, ...]):
@@ -44,9 +45,9 @@ def place_hsdp(module: nn.Module, dist_ctx: DistributedContext):
         distribute_parameters(module, mesh[dims], placements)
 
 
-def make_runtime(training: bool = True) -> ParameterRuntime:
+def make_runtime(training: bool = True, local_size_mib: int = 32) -> ParameterRuntime:
     """Builds a runtime that gathers along the data shard dimension of the dense mesh."""
-    gradients = GradientBuckets(local_size_mib=32) if training else None
+    gradients = GradientBuckets(local_size_mib=local_size_mib) if training else None
     return ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=gradients)
 
 
@@ -85,6 +86,25 @@ def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[
     with entered(binding.start_backward(BackwardKind.final).enter()):
         closure()
     bound.wait()
+
+
+def assert_grads_match(model: nn.Module, reference: nn.Module, dtype: torch.dtype = torch.float32):
+    """Compares the full gradients of a model with those of the same model on one device.
+
+    A parameter that the reference did not use must have a zero gradient, because the runtime zeroes it instead of
+    setting it to ``None``.
+    """
+    tolerance = grad_tolerance_for(dtype)
+    for (name, param), expected in zip(model.named_parameters(), reference.parameters(), strict=True):
+        if not param.requires_grad:
+            assert param.grad is None
+            continue
+        # The full gradient, because the shard of a rank can be empty.
+        grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
+        if expected.grad is None:
+            assert torch.equal(grad, torch.zeros_like(grad)), name
+        else:
+            assert_angle_and_norm_close(grad, expected.grad, tol=tolerance, name=name)
 
 
 def local_part(param: nn.Parameter, full: torch.Tensor) -> torch.Tensor:
