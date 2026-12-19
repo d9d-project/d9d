@@ -3,6 +3,7 @@ DEP: 0016
 Title: Parameter Runtime
 Author: Maxim Manushin @maloimushiy & Maksim Afanasev @mrapplexz
 Type: Feature
+Implemented: #151, #210
 ---
 
 # DEP-0016: Parameter Runtime
