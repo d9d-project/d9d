@@ -185,7 +185,7 @@ The forward compute action runs a `ForwardPass`. A full backward or weight actio
 *   **Runtime**: Both loops build a runtime with `DATA_SHARD_DIMS`, a new constant of `d9d.dist_context` with `DenseDim.DP_CP_SHARD`. Inference passes no `GradientBuckets`.
 *   **Binding**: A new component, `ParameterBinding`, binds the runtime at its install and after a wake, and closes it before a sleep.
 *   **Configuration**: `gradient_manager.bucket_size_mib` sets `local_size_mib`.
-*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters as `DTensor`s. They reject a shard dimension outside `DATA_SHARD_DIMS`, which the runtime would leave to the layer.
+*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters as `DTensor`s, through the new `distribute_parameters()` of `d9d.parallel`. They reject a shard dimension outside `DATA_SHARD_DIMS`, which the runtime would leave to the layer.
 
 ## Usage
 
@@ -219,9 +219,9 @@ with runtime.bind() as bound:
 ## Backward Compatibility
 
 *   **Configs**: `gradient_manager.bucket_size_mb` becomes `bucket_size_mib`.
-*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone, and the modules are no longer `FSDPModule`s.
+*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone, and the modules are no longer `FSDPModule`s. FSDP and HSDP reject a shard dimension outside `DATA_SHARD_DIMS`. A placed module computes with plain tensors only inside the regions of the runtime.
 *   **Hooks**: A post-accumulate-grad hook runs once per step. The forward hooks of resumable modules do not run.
-*   **Model code**: Layers compute with plain tensors, and `compute_loss()` must not read parameters.
+*   **Model code**: Layers compute with plain tensors, and `compute_loss()` must not read parameters. A stage without `forward_steps()` must have no marked modules.
 *   **Schedules**: `PipelineSchedule.step()` takes the bindings of the stages.
 *   **Optimizers**: `OptimizerProtocol` loses `zero_grad()`, because only the runtime zeroes the gradients.
 *   **Removed**: `d9d.parallel.grad_sync`, `ToLocalParallel` and `GradientManager.set_required_accumulations()`.

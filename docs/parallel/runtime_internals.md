@@ -114,10 +114,10 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 
 ## Usage
 
-The parameters must already be `DTensor`s with their placements, e.g. from `distribute_tensor()`. Here, `model.region()` stands for the code of one region:
+The parameters must already be `DTensor`s with their placements, e.g. from `parallelize_hsdp()` or `distribute_parameters()`. Here, `model.region()` stands for the code of one region:
 
 ```python
-runtime = ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=GradientBuckets(local_size_mib=32))
+runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32))
 runtime.register(model, [model.layer])
 roots = (model, model.layer, model)
 

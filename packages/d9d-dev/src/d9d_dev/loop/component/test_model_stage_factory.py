@@ -3,7 +3,6 @@ from collections.abc import Callable
 import pytest
 import torch
 from d9d.dist_context import (
-    DATA_SHARD_DIMS,
     DENSE_DOMAIN,
     DenseDim,
     DenseDomainConfig,
@@ -20,10 +19,11 @@ from d9d.loop.control import (
 )
 from d9d.model_state.mapper.adapters import identity_mapper_from_module
 from d9d.parallel import parallelize_fsdp, parallelize_hsdp, parallelize_replicate
-from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
 from d9d.pipelining.api import mark_parameter_group
 from d9d.rng import SeedScope, fork_rng
 from torch import nn
+
+from d9d_dev.parallel.runtime.helpers import make_runtime
 
 
 class _Tied(nn.Module):
@@ -61,7 +61,7 @@ def _build(provider, dist_context):
         dist_context=dist_context,
         config_model=ModelStageFactoryConfig(),
         config_pipelining=PipeliningConfig(),
-        parameter_runtime=ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32)),
+        parameter_runtime=make_runtime(),
     )
     with fork_rng(SeedScope.root(0)):
         _, modules = factory.build_pipeline_and_modules()
@@ -125,7 +125,7 @@ def test_parallelization_keeps_tied_parameters_and_buffers(dist_ctx_factory, par
 
 @pytest.mark.distributed
 def test_build_rejects_parallelization_that_splits_a_tie(dist_ctx_factory):
-    # Each fully_shard() call makes its own parameter, so the tie of first.weight and second.weight breaks.
+    # Each parallelize_fsdp() call makes its own parameters, so the tie of first.weight and second.weight breaks.
     with pytest.raises(ValueError, match=r"split the tied tensor \(first.weight\)"):
         _build(_TiedProvider(_fsdp_each_module), dist_ctx_factory(_HSDP_MESH))
 

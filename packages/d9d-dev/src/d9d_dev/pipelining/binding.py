@@ -1,10 +1,11 @@
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 
-from d9d.dist_context import DATA_SHARD_DIMS
-from d9d.parallel.runtime import BoundParameters, GradientBuckets, ModuleBinding, ParameterRuntime
+from d9d.parallel.runtime import BoundParameters, ModuleBinding
 from d9d.pipelining.api import parameter_group_roots
 from torch import nn
+
+from d9d_dev.parallel.runtime.helpers import make_runtime
 
 
 @contextmanager
@@ -16,9 +17,7 @@ def bind_stages(
     The block gets the bound parameters and the binding of each stage, keyed by the stage index. The gradients of the
     sharded parameters exist only until the block ends.
     """
-    runtime = ParameterRuntime(
-        gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32) if training else None
-    )
+    runtime = make_runtime(training=training)
     for module in modules.values():
         runtime.register(module, parameter_group_roots(module))
     with runtime.bind() as bound:

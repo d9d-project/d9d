@@ -71,7 +71,8 @@ Before the loop starts:
     *   **Logging**: Starts a new run in the experiment tracker and logs the run hyperparameters. [More info](../tracker/index.md).
     *   **Garbage Collector**: Disables automatic Python garbage collection.
     *   **Profiler**: Starts the `torch.profiler` hooks (see [Profiling](#profiling)).
-    *   **Gradient Manager**: Installs the backward hooks that all-reduce gradients.
+    *   **Gradient Manager**: Sets the gradient dtype of the parameters.
+    *   **Parameter Binding**: Binds the [parameter runtime](../parallel/runtime_internals.md), which gathers the weights and reduces the gradients of the steps. It binds after the gradient manager, because the runtime reads the gradient dtype.
     *   **Gradient Clipper**: Groups the parameters for global gradient norm computation.
     *   **Metric Collector**: Binds the async metric collector to the device.
 4.  **Ready Hook Trigger**: Triggers the `EVENT_TRAIN_READY` event. Its context holds the `TrackerWriter`, so event handlers can log their own values. [More info](../tracker/index.md#logging-your-own-values).

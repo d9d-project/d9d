@@ -8,14 +8,14 @@ The `d9d.parallel` package provides functions that distribute modules across dev
 
 ### Placements, Not Wrappers
 
-The strategies in this package only turn the parameters of a module into `DTensor`s with their placements. They add no hooks and no wrapper classes. The [parameter runtime](./runtime_internals.md) reads the placements and runs data parallelism around the regions of each module: it gathers sharded weights, puts local tensors into the modules and reduces the gradients. So one mechanism serves replicate parallelism, FSDP and HSDP.
+The strategies in this package only turn the parameters of a module into `DTensor`s with their placements. They add no hooks and no wrapper classes. The [parameter runtime](./runtime_internals.md) reads the placements and runs data parallelism around the regions of each module. It gathers sharded weights, puts local tensors into the modules and reduces the gradients. So one mechanism serves replicate parallelism, FSDP and HSDP.
 
 d9d requires every trainable parameter in a distributed run to be a `DTensor`. This keeps the rest of the system simple:
 
 *   **Checkpointing**: The checkpointing engine does not need to know the parallel strategy. It reads `DTensor.placements` to decide how to gather, deduplicate and save each tensor.
 *   **Gradients**: The parameter runtime reads the placements to find the dimensions along which it gathers a parameter or sums its gradients.
 
-Data parallelism shards parameters along the dimensions of `DATA_SHARD_DIMS`, today `dp_cp_shard`. A `Shard` along another dimension belongs to the layer, e.g. the experts of expert parallelism, and the runtime leaves it alone.
+Data parallelism shards parameters along the dimensions of `DATA_SHARD_DIMS`, e.g. `DenseDim.DP_CP_SHARD`. A `Shard` along another dimension belongs to the layer, e.g. the experts of expert parallelism, and the runtime leaves it alone.
 
 ### Composition over Monoliths
 
@@ -31,7 +31,7 @@ A tensor that several modules hold, e.g. a tied embedding and head, must be plac
 
 ### Replicate Parallelism
 
-`parallelize_replicate` replicates parameters across the mesh. Use it for data parallelism or context parallelism. The parameter runtime sums the gradients across the replicas after the last backward pass of a step.
+`parallelize_replicate` replicates parameters across the mesh. Use it for data parallelism or context parallelism. The parameter runtime sums the gradients across the replicas in the final backward pass of a step, bucket by bucket.
 
 ### Expert Parallelism (MoE)
 
@@ -48,6 +48,14 @@ A tensor that several modules hold, e.g. a tied embedding and head, must be plac
 ### Hybrid Sharded Data Parallel (HSDP)
 
 `parallelize_hsdp` combines full sharding with replicate parallelism. It takes a multi-dimensional mesh and a `shard_dim` from `DATA_SHARD_DIMS`. It shards along `shard_dim`, replicates along all other dimensions and skips dimensions of size 1.
+
+## Limits
+
+The modules compute with local tensors only inside the regions of the parameter runtime. Outside them, a placed module holds `DTensor`s, so a forward pass with plain tensors fails. The training and inference loops run every pass inside regions. A custom loop must do the same, see [Parameter Runtime Internals](./runtime_internals.md#requirements). Among its requirements:
+
+*   **Gradients**: Do not replace the gradients or set them to `None`, e.g. with `optimizer.zero_grad()`. The runtime zeroes them.
+*   **Loss**: The loss runs outside every region, so it must not read parameters.
+*   **Hooks**: Post-accumulate-grad hooks run once per step on the summed gradient. The forward hooks of resumable modules do not run.
 
 ## Usage
 

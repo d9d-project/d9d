@@ -37,8 +37,10 @@ class ParameterBinding(Offloadable):
 
     @contextmanager
     def install(self) -> Generator[None, None, None]:
-        """Binds the runtime while the context is open."""
-        self._bind()
+        """Binds the runtime while the context is open, except while offloaded."""
+        # A binding that sleeps binds at its wake.
+        if not self._offloaded:
+            self._bind()
         self._installed = True
         try:
             yield
@@ -83,7 +85,7 @@ class ParameterBinding(Offloadable):
         self._offloaded = True
 
     def onload(self, ctx: OnloadContext) -> None:
-        """Binds the runtime again.
+        """Binds the runtime again, if the binding is installed.
 
         Args:
             ctx: Context for this operation.
@@ -93,7 +95,8 @@ class ParameterBinding(Offloadable):
         """
         if not self._offloaded:
             raise RuntimeError("ParameterBinding is not offloaded.")
-        self._bind()
+        if self._installed:
+            self._bind()
         self._offloaded = False
 
     def is_offloaded(self) -> bool:

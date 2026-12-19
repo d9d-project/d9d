@@ -373,7 +373,7 @@ class Trainer:
         with self._state.event_bus.bounded(
             EVENT_TRAIN_FORWARD_BACKWARD_PRE, EVENT_TRAIN_FORWARD_BACKWARD_POST, step_ctx
         ):
-            # The installed GradientManager overlaps gradient sync with compute. The step handler
+            # The parameter runtime overlaps the gradient reductions with compute. The step handler
             # accumulates the loss and its weight per microbatch.
             self._state.task_operator.forward_backward(device_pack)
 
@@ -385,7 +385,7 @@ class Trainer:
         # The norm must cover the synced gradients, so clip only after the sync.
         grad_norm = self._state.gradient_clipper.clip()
 
-        # The optimizer does not sync gradients: they are already replicated.
+        # The optimizer does not reduce gradients: the parameter runtime already did.
         with self._state.event_bus.bounded(EVENT_TRAIN_OPTIMIZER_STEP_PRE, EVENT_TRAIN_OPTIMIZER_STEP_POST, step_ctx):
             self._state.optimizer.step()
 
