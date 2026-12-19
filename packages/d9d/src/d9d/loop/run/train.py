@@ -6,8 +6,9 @@ from pathlib import Path
 from tqdm import tqdm
 
 from d9d.data import MicrobatchPack, build_device_pack_stream
-from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext, build_dist_logger
+from d9d.dist_context import BASE_DOMAIN, DATA_SHARD_DIMS, BaseDim, DistributedContext, build_dist_logger
 from d9d.metric.catalogue.container import ComposeMetric
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
 from d9d.rng import SeedScope, fork_rng, fork_rng_child
 
 from ..component import (
@@ -21,6 +22,7 @@ from ..component import (
     ModelStageExporter,
     ModelStageFactory,
     OptimizerFactory,
+    ParameterBinding,
     PipelineStateHandler,
     StateCheckpointer,
     TimeoutManager,
@@ -156,13 +158,19 @@ class TrainingConfigurator:
 
         pipeline_state_handler = PipelineStateHandler()
 
+        parameter_runtime = ParameterRuntime(
+            gather_dims=DATA_SHARD_DIMS,
+            gradients=GradientBuckets(local_size_mib=self._parameters.gradient_manager.bucket_size_mib),
+        )
         pipeline_schedule, modules = ModelStageFactory(
             model_provider=self._model_provider,
             dist_context=dist_context,
             config_model=self._parameters.model_stage_factory,
             config_pipelining=self._parameters.pipelining,
+            parameter_runtime=parameter_runtime,
         ).build_pipeline_and_modules()
         event_bus.trigger(EVENT_TRAIN_MODEL_STAGES_READY, EventModelStagesReadyContext(modules=modules.modules))
+        parameter_binding = ParameterBinding(runtime=parameter_runtime, tracked_modules=modules)
 
         with fork_rng_child("create_metrics"):
             metrics = ComposeMetric(task.create_metrics(CreateMetricsContext()).metrics)
@@ -170,6 +178,7 @@ class TrainingConfigurator:
         gradient_manager = GradientManager(
             dist_context=dist_context,
             tracked_modules=modules,
+            binding=parameter_binding,
             config=self._parameters.gradient_manager,
         )
 
@@ -178,6 +187,7 @@ class TrainingConfigurator:
             task=task,
             pipeline=pipeline_schedule,
             pipeline_state=pipeline_state_handler,
+            parameter_binding=parameter_binding,
             gradient_manager=gradient_manager,
             job_schedule=schedule,
             metrics=metrics,
@@ -229,6 +239,7 @@ class TrainingConfigurator:
             microbatch_pack_stream=device_pack_stream,
             schedule=schedule,
             tracked_modules=modules,
+            parameter_binding=parameter_binding,
             garbage_collector=gc,
             checkpointer=checkpointer,
             optimizer=optimizer,
@@ -284,6 +295,7 @@ class Trainer:
             tracked_modules=state.tracked_modules,
             optimizer=state.optimizer,
             gradient_manager=state.gradient_manager,
+            parameter_binding=state.parameter_binding,
             event_bus=state.event_bus,
         )
 
@@ -319,7 +331,9 @@ class Trainer:
             self._state.logger.new_run(context={"stage": "train"}) as writer,
             self._state.garbage_collector,
             self._state.profiler.open() as profiler,
+            # The gradient manager sets the gradient dtype, which the runtime reads when it binds.
             self._state.gradient_manager.install(),
+            self._state.parameter_binding.install(),
             self._state.gradient_clipper.install(),
             self._state.logger.install(),
             contextlib.closing(iter(self._state.microbatch_pack_stream)) as packs,
@@ -359,7 +373,7 @@ class Trainer:
         with self._state.event_bus.bounded(
             EVENT_TRAIN_FORWARD_BACKWARD_PRE, EVENT_TRAIN_FORWARD_BACKWARD_POST, step_ctx
         ):
-            # The installed GradientManager overlaps gradient sync with compute. The step handler
+            # The parameter runtime overlaps the gradient reductions with compute. The step handler
             # accumulates the loss and its weight per microbatch.
             self._state.task_operator.forward_backward(device_pack)
 
@@ -371,7 +385,7 @@ class Trainer:
         # The norm must cover the synced gradients, so clip only after the sync.
         grad_norm = self._state.gradient_clipper.clip()
 
-        # The optimizer does not sync gradients: they are already replicated.
+        # The optimizer does not reduce gradients: the parameter runtime already did.
         with self._state.event_bus.bounded(EVENT_TRAIN_OPTIMIZER_STEP_PRE, EVENT_TRAIN_OPTIMIZER_STEP_POST, step_ctx):
             self._state.optimizer.step()
 

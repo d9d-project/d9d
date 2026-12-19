@@ -6,10 +6,11 @@ from d9d.nn.moe import MoELayer, SharedExpertParameters, parallelize_expert_para
 from d9d_dev.nn.helper import (
     check_grad_distance_all_local_dist,
     copy_params_local_to_dist,
-    sync_grads_manually,
     torch_seed,
 )
 from d9d_dev.nn.moe.batch import MOE_HIDDEN_SIZE, build_moe_inputs, materialize_moe_inputs
+from d9d_dev.parallel.runtime.helpers import run_one_region
+from d9d_dev.pipelining.binding import bind_stages
 
 _NUM_EXPERTS = 32
 _NUM_ACTIVATE_EXPERTS = 4
@@ -65,15 +66,20 @@ def test_consistent_to_itself_expert_parallel(dtype: torch.dtype, dist_ctx_facto
         expert_shard_dim=ExpertDim.EP_SHARD,
     )
     copy_params_local_to_dist(local, dist_model)
-    out_dist = dist_model(dist_inputs.hidden_states + dist_inputs.pre)
     dp_size = int(ctx.mesh_for(BASE_DOMAIN)[BaseDim.DP].size())
-    loss_dist = (out_dist.sum() / dist_inputs.hidden_states.shape[-1]) / dp_size
-    loss_dist.backward()
+    outputs = []
 
-    # Check
-    torch.testing.assert_close(out_dist, out_local, atol=2e-3, rtol=1e-2)
+    def _forward_backward():
+        out_dist = dist_model(dist_inputs.hidden_states + dist_inputs.pre)
+        outputs.append(out_dist.detach())
+        loss_dist = (out_dist.sum() / dist_inputs.hidden_states.shape[-1]) / dp_size
+        loss_dist.backward()
 
-    sync_grads_manually(dist_model)
-    check_grad_distance_all_local_dist(local, dist_model)
+    # The parameter runtime puts the local tensors into the layer and sums the gradients across the replicas.
+    with bind_stages({0: dist_model}) as (bound, _):
+        run_one_region(bound, dist_model, _forward_backward)
+
+        torch.testing.assert_close(outputs[0], out_local, atol=2e-3, rtol=1e-2)
+        check_grad_distance_all_local_dist(local, dist_model)
 
     torch.testing.assert_close(dist_inputs.pre.grad * dp_size, local_inputs.pre.grad, atol=1e-3, rtol=0.01)

@@ -3,6 +3,7 @@ DEP: 0016
 Title: Parameter Runtime
 Author: Maxim Manushin @maloimushiy & Maksim Afanasev @mrapplexz
 Type: Feature
+Implemented: #151, #210
 ---
 
 # DEP-0016: Parameter Runtime
@@ -66,6 +67,8 @@ class BackwardPass:
 
 
 class Region:
+    @property
+    def parameters(self) -> tuple[nn.Parameter, ...]: ...
     def exit(self, error: BaseException | None = None): ...
 
 
@@ -160,7 +163,7 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
 `forward_steps()` is a native coroutine, and the executor advances it from one `ForwardBoundary` to the next. A model delegates `forward()` to `run_steps()`, so it defines its computation once. The `prefetch` hint names the group after the next one, and the runtime does not use it yet. A resumable forward follows these rules:
 
 *   **Modules**: `enter()` and `call()` take a marked module or the stage root. A region must read only the parameters of its group.
-*   **State**: The state of a boundary must hold every differentiable value that the finished region computed and a later region reads. The code must use the returned state in place of the passed one.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must use the returned state in place of the passed one. `call()` returns no state for its arguments, so code must not read such an argument after the call.
 *   **Finish**: A region that `enter()` opened must finish before `call()`. The open region finishes when the outer `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread, so their contexts must not span a boundary.
 
@@ -168,22 +171,22 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
 
 The loop registers the modules from `parameter_group_roots()` as the group roots of a stage. A stage without `forward_steps()` is one group, so it must have no marked modules.
 
-The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
+The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. Code outside every region, e.g. between two regions, reads no parameters, so its part of the graph runs backward next to the regions around it. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
 
-`compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action.
+`compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action. `Region.parameters` gives the input part the unsharded weights of its region.
 
 ### The Pipeline Program
 
 The forward compute action runs a `ForwardPass`. A full backward or weight action runs a `BackwardPass`. Its kind is `final` if no later action of the stage writes weight gradients, else `intermediate`. An input backward action runs one of the kind `inputs`. `PipelineProgramCache` decides the kinds, and the runtime raises if a bucket gets no final reduction or a write after it.
 
-`PipelineSchedule.step()` gets one more argument, the bindings of the stages: `parameters: Mapping[int, ModuleBinding]`. They are an argument of the step, because the loop binds again after each wake.
+`PipelineSchedule.step()` gets one more argument, the bindings of the stages: `bindings: Mapping[int, ModuleBinding]`. They are an argument of the step, because the loop binds again after each wake.
 
 ### The Loop
 
 *   **Runtime**: Both loops build a runtime with `DATA_SHARD_DIMS`, a new constant of `d9d.dist_context` with `DenseDim.DP_CP_SHARD`. Inference passes no `GradientBuckets`.
 *   **Binding**: A new component, `ParameterBinding`, binds the runtime at its install and after a wake, and closes it before a sleep.
 *   **Configuration**: `gradient_manager.bucket_size_mib` sets `local_size_mib`.
-*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters as `DTensor`s. They reject a shard dimension outside `DATA_SHARD_DIMS`, which the runtime would leave to the layer.
+*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters as `DTensor`s, through the new `distribute_parameters()` of `d9d.parallel`. They reject a shard dimension outside `DATA_SHARD_DIMS`, which the runtime would leave to the layer.
 
 ## Usage
 
@@ -217,9 +220,9 @@ with runtime.bind() as bound:
 ## Backward Compatibility
 
 *   **Configs**: `gradient_manager.bucket_size_mb` becomes `bucket_size_mib`.
-*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone, and the modules are no longer `FSDPModule`s.
+*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone, and the modules are no longer `FSDPModule`s. FSDP and HSDP reject a shard dimension outside `DATA_SHARD_DIMS`. A placed module computes with plain tensors only inside the regions of the runtime.
 *   **Hooks**: A post-accumulate-grad hook runs once per step. The forward hooks of resumable modules do not run.
-*   **Model code**: Layers compute with plain tensors, and `compute_loss()` must not read parameters.
+*   **Model code**: Layers compute with plain tensors, and `compute_loss()` must not read parameters. A stage without `forward_steps()` must have no marked modules.
 *   **Schedules**: `PipelineSchedule.step()` takes the bindings of the stages.
 *   **Optimizers**: `OptimizerProtocol` loses `zero_grad()`, because only the runtime zeroes the gradients.
 *   **Removed**: `d9d.parallel.grad_sync`, `ToLocalParallel` and `GradientManager.set_required_accumulations()`.

@@ -1,8 +1,10 @@
 import abc
 import dataclasses
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Generic
 
+from d9d.parallel.runtime import BackwardKind, ModuleBinding
 from d9d.pipelining.api import (
     PipelineComputeKind,
     PipelineStepHandler,
@@ -28,6 +30,8 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         communications: The handler for P2P communications.
         handler: The step handler that gives the context of each model compute.
         callback: The handler for either loss computation or result processing.
+        bindings: The binding of the module of each stage on this rank, by stage index.
+        final_actions: The last action of each stage that writes weight gradients. Its backward pass is final.
     """
 
     pipeline_inputs_microbatches: tuple[TPipelineInput, ...]
@@ -37,6 +41,19 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
     communications: PipelineCommunicationHandler
     handler: PipelineStepHandler[TPipelineOutput]
     callback: PipelineLossHandler[TPipelineOutput] | PipelineResultHandler[TPipelineOutput]
+    bindings: Mapping[int, ModuleBinding]
+    final_actions: frozenset["ActionBase"]
+
+    def weight_kind(self, action: "ActionBase") -> BackwardKind:
+        """Returns the kind of a backward pass that writes weight gradients.
+
+        Args:
+            action: The action that runs the pass.
+
+        Returns:
+            ``BackwardKind.final`` for the last such action of its stage, ``BackwardKind.intermediate`` otherwise.
+        """
+        return BackwardKind.final if action in self.final_actions else BackwardKind.intermediate
 
 
 class ActionWorkType(StrEnum):
@@ -72,6 +89,14 @@ class ActionBase(abc.ABC):
     def work_type(self) -> ActionWorkType:
         """The type of work this action performs."""
         ...
+
+    @property
+    def weight_gradient_stage(self) -> int | None:
+        """The stage whose weight gradients the backward pass of the action writes, or ``None``.
+
+        The last such action of each stage runs the final backward pass of the stage.
+        """
+        return None
 
     @property
     @abc.abstractmethod
@@ -216,6 +241,7 @@ class ForwardComputeAction(ActionBase):
                 microbatch_index=self.microbatch_idx,
                 pipeline_inputs=ctx.pipeline_inputs_microbatches[self.microbatch_idx],
                 pipeline_shared=ctx.pipeline_shared_microbatches[self.microbatch_idx],
+                binding=ctx.bindings[self.stage_idx],
             )
 
         if stage.info.is_current_stage_last:
@@ -265,7 +291,12 @@ class BackwardFullInputComputeAction(ActionBase):
             loss = None
 
         with ctx.handler.compute_context(PipelineComputeKind.backward, self.stage_idx, self.microbatch_idx):
-            stage.backward_one_chunk(microbatch_index=self.microbatch_idx, full_backward=self.full_backward, loss=loss)
+            stage.backward_one_chunk(
+                microbatch_index=self.microbatch_idx,
+                kind=ctx.weight_kind(self) if self.full_backward else BackwardKind.inputs,
+                binding=ctx.bindings[self.stage_idx],
+                loss=loss,
+            )
 
         if not stage.info.is_current_stage_first and self.stage_idx - 1 in ctx.stages:
             ctx.stages[self.stage_idx - 1].set_local_bwd_input(
@@ -275,6 +306,10 @@ class BackwardFullInputComputeAction(ActionBase):
     @property
     def work_type(self) -> ActionWorkType:
         return ActionWorkType.compute
+
+    @property
+    def weight_gradient_stage(self) -> int | None:
+        return self.stage_idx if self.full_backward else None
 
     @property
     def has_backward_work(self) -> bool:
@@ -301,11 +336,19 @@ class BackwardWeightComputeAction(ActionBase):
         stage = ctx.stages[self.stage_idx]
 
         with ctx.handler.compute_context(PipelineComputeKind.backward_weight, self.stage_idx, self.microbatch_idx):
-            stage.backward_weight_one_chunk(microbatch_index=self.microbatch_idx)
+            stage.backward_weight_one_chunk(
+                microbatch_index=self.microbatch_idx,
+                kind=ctx.weight_kind(self),
+                binding=ctx.bindings[self.stage_idx],
+            )
 
     @property
     def work_type(self) -> ActionWorkType:
         return ActionWorkType.compute
+
+    @property
+    def weight_gradient_stage(self) -> int | None:
+        return self.stage_idx
 
     @property
     def has_backward_work(self) -> bool:

@@ -11,6 +11,7 @@ from d9d.pipelining.factory import PipelineScheduleInfo
 from d9d.rng import fork_rng_child
 
 from ...control import InferenceTask, ProcessOutputsContext
+from ..parameter_binding import ParameterBinding
 from ..pipeline_state import PipelineStateHandler
 from .common import build_pipeline_microbatch_inputs
 
@@ -75,6 +76,7 @@ class InferenceTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput,
         task: InferenceTask[TBatch, TPipelineInput, TSharedInput, TPipelineOutput, TState],
         pipeline: PipelineScheduleInfo[TPipelineInput, TSharedInput, TPipelineOutput],
         pipeline_state: PipelineStateHandler[TState],
+        parameter_binding: ParameterBinding,
     ):
         """Constructs the ``InferenceTaskOperator`` object.
 
@@ -83,11 +85,13 @@ class InferenceTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput,
             task: The user-defined inference task logic.
             pipeline: Information about the pipeline schedule.
             pipeline_state: Handler for transient per-microbatch state during the step.
+            parameter_binding: The bound parameters, whose bindings the schedule runs its passes on.
         """
         self._dp_rank = dist_context.coordinate(BASE_DOMAIN, BaseDim.DP)
         self._task = task
         self._pipeline = pipeline
         self._pipeline_state = pipeline_state
+        self._parameter_binding = parameter_binding
         self._step_handler = InferenceStepHandler(dist_context=dist_context, state=pipeline_state, task=task)
 
     def forward(self, pack: MicrobatchPack[TBatch]) -> None:
@@ -106,6 +110,7 @@ class InferenceTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput,
                     inputs_microbatches=inputs_microbatches,
                     shared_microbatches=shared_microbatches,
                     handler=self._step_handler,
+                    bindings=self._parameter_binding.stage_bindings(),
                 )
             finally:
                 self._pipeline_state.reset()

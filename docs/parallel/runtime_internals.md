@@ -8,7 +8,9 @@ The parameter runtime runs data parallelism with sharded parameters. The caller 
 
 `register()` takes a module and the roots of its parameter groups, e.g. the decoder layers. A group holds the parameters of its root and its descendants, except those of other roots. The module itself is the root of a group with the remaining parameters, e.g. the embeddings and the head.
 
-A region is a block of a pass between `enter()` of the pass and `exit()` of the returned `Region`. The caller decides where regions start and end. The first forward pass after `bind()` records the order of the groups, and every later pass must repeat it. The backward pass runs the regions in reverse order.
+A region is a block of a pass between `enter()` of the pass and `exit()` of the returned `Region`. The caller decides where regions start and end. The first forward pass after `bind()` records the order of the groups, and every later pass must repeat it. The backward pass runs the regions in reverse order. `Region.parameters` holds the unsharded parameters of the group, e.g. for the input part of a split backward pass.
+
+The training loop drives the runtime through the pipeline stages: each stage runs the regions of its `forward_steps()`, see [Pipeline Parallelism](../pipelining/index.md#resumable-forwards).
 
 A parameter that several groups hold is tied, e.g. a tied embedding and head. It must lie within one registered module.
 
@@ -112,10 +114,10 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 
 ## Usage
 
-The parameters must already be `DTensor`s with their placements, e.g. from `distribute_tensor()`. Here, `model.region()` stands for the code of one region:
+The parameters must already be `DTensor`s with their placements, e.g. from `parallelize_hsdp()` or `distribute_parameters()`. Here, `model.region()` stands for the code of one region:
 
 ```python
-runtime = ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=GradientBuckets(local_size_mib=32))
+runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32))
 runtime.register(model, [model.layer])
 roots = (model, model.layer, model)
 

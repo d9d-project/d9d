@@ -38,6 +38,14 @@ class DenseDim(StrEnum):
     TP = "tp"
 
 
+DATA_SHARD_DIMS: frozenset[str] = frozenset({DenseDim.DP_CP_SHARD})
+"""The mesh dimensions along which data parallelism shards parameters.
+
+The ``ParameterRuntime`` gathers a parameter along these dimensions for its regions. It leaves a parameter sharded along
+another dimension, such as ``ExpertDim.EP_SHARD``, to its layer.
+"""
+
+
 class ExpertDim(StrEnum):
     """The dimensions of the mesh of ``EXPERT_DOMAIN``.
 

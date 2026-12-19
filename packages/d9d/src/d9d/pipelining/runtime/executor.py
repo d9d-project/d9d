@@ -1,11 +1,13 @@
 import dataclasses
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import d9d_pytree as pytree
 from torch.autograd.profiler import record_function
 from torch.distributed import ProcessGroup
 
+from d9d.parallel.runtime import ModuleBinding
 from d9d.pipelining.api import PipelineSchedule, PipelineStepHandler
 from d9d.pipelining.api.tensor import TensorSpec
 from d9d.pipelining.stage import PipelineStage
@@ -108,7 +110,11 @@ class PipelineScheduleExecutor(PipelineSchedule[Any, Any, Any]):
         inputs_microbatches: tuple[Any, ...],
         shared_microbatches: tuple[Any, ...],
         handler: PipelineStepHandler[Any],
+        bindings: Mapping[int, ModuleBinding],
     ):
+        missing = sorted(set(self._stages) - set(bindings))
+        if missing:
+            raise ValueError(f"The bindings miss the stages ({missing}) of this rank. Pass the binding of every stage.")
         num_microbatches = len(inputs_microbatches)
         if num_microbatches == 0:
             raise ValueError("Cannot run a pipeline step over an empty pack.")
@@ -136,6 +142,8 @@ class PipelineScheduleExecutor(PipelineSchedule[Any, Any, Any]):
             pipeline_inputs_microbatches=inputs_microbatches,
             pipeline_shared_microbatches=shared_microbatches,
             handler=handler,
+            bindings=bindings,
+            final_actions=program.final_actions,
         )
 
         try:

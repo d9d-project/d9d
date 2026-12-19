@@ -18,6 +18,7 @@ from .component import (
     JobSchedule,
     ManualGarbageCollector,
     ModelStageExporter,
+    ParameterBinding,
     StateCheckpointer,
     TimeoutManager,
     TrackedModules,
@@ -42,6 +43,7 @@ class JobState(Stateful):
         checkpointer: Component responsible for saving and loading execution states.
         profiler: Component for performance profiling.
         tracked_modules: Container holding the model (or model parts) being executed.
+        parameter_binding: The bound parameters of the model stages, which the passes run on.
         microbatch_pack_stream: The microbatch pack stream feeding the loop.
         timeout_manager: Component for checking and refreshing distributed timeouts.
     """
@@ -55,6 +57,7 @@ class JobState(Stateful):
     profiler: JobProfiler
 
     tracked_modules: TrackedModules
+    parameter_binding: ParameterBinding
 
     microbatch_pack_stream: DevicePackStream
 
@@ -81,7 +84,7 @@ class TrainJobState(JobState):
 
     Attributes:
         task: The specific training task logic definition.
-        gradient_manager: Component handling gradient synchronization.
+        gradient_manager: Component that finishes and scales the gradients of a step.
         metrics: Container for aggregating training metrics.
         task_operator: Executor for running forward and backward passes.
         logger: Component for logging metrics and system status.

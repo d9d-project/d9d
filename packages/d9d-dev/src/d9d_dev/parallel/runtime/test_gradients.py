@@ -2,6 +2,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from d9d.dist_context import DENSE_DOMAIN, DenseDim
+from d9d.parallel import distribute_parameters
 from d9d.parallel.runtime import BackwardKind
 from torch import nn
 from torch.distributed.tensor import Shard
@@ -11,7 +12,6 @@ from d9d_dev.nn.helper.distributed import shard_batch_dim
 from d9d_dev.parallel.runtime.helpers import (
     MESHES,
     assert_grads_match,
-    distribute_parameters,
     entered,
     forward_pass,
     local_grad,

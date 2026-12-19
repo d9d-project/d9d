@@ -13,6 +13,8 @@ from d9d.pipelining.runtime.action import ActionContext
 from d9d.pipelining.runtime.callback import PipelineLossHandler
 from torch import nn
 
+from d9d_dev.pipelining.binding import bind_stages
+
 
 class _Recorder(PipelineStepHandler[torch.Tensor]):
     def __init__(self):
@@ -36,16 +38,16 @@ class _FakeStage:
         self.info = PipelineStageInfo(num_stages=1, current_stage=0)
         self._recorder = recorder
 
-    def forward_one_chunk(self, microbatch_index, pipeline_inputs, pipeline_shared):
+    def forward_one_chunk(self, microbatch_index, pipeline_inputs, pipeline_shared, binding):
         self._recorder.events.append(("forward", microbatch_index))
 
     def get_pipeline_output(self, microbatch_index):
         return torch.ones(2)
 
-    def backward_one_chunk(self, microbatch_index, loss, full_backward):
+    def backward_one_chunk(self, microbatch_index, kind, binding, loss):
         self._recorder.events.append(("backward", microbatch_index))
 
-    def backward_weight_one_chunk(self, microbatch_index):
+    def backward_weight_one_chunk(self, microbatch_index, kind, binding):
         self._recorder.events.append(("backward_weight", microbatch_index))
 
 
@@ -59,6 +61,8 @@ def test_compute_actions_open_the_compute_context_without_process_outputs():
         communications=None,
         handler=recorder,
         callback=PipelineLossHandler(recorder),
+        bindings={0: None},
+        final_actions=frozenset(),
     )
 
     ForwardComputeAction(stage_idx=0, microbatch_idx=0).apply(ctx)
@@ -79,22 +83,31 @@ def test_compute_actions_open_the_compute_context_without_process_outputs():
     ]
 
 
+class _Model(nn.Module):
+    def __init__(self, recorder: _Recorder):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(2, device="cuda"))
+        self._recorder = recorder
+
+    def forward(self, inputs: torch.Tensor, shared: None) -> torch.Tensor:
+        self._recorder.events.append(("forward",))
+        hidden = inputs * self.weight
+        hidden.register_hook(lambda grad: self._recorder.events.append(("backward",)))
+        return hidden * 2
+
+
 @pytest.mark.local
 def test_offline_executor_opens_the_compute_context_without_process_outputs():
     recorder = _Recorder()
-    weight = nn.Parameter(torch.ones(2))
-    weight.register_hook(lambda grad: recorder.events.append(("backward",)))
-
-    def _model(inputs: torch.Tensor, shared: None) -> torch.Tensor:
-        recorder.events.append(("forward",))
-        return inputs * weight
-
-    schedule = OfflinePipelineExecutor(model=_model, do_backward=True)
-    schedule.step(
-        inputs_microbatches=(torch.ones(2), torch.ones(2)),
-        shared_microbatches=(None, None),
-        handler=recorder,
-    )
+    model = _Model(recorder)
+    schedule = OfflinePipelineExecutor(model=model, do_backward=True)
+    with bind_stages({0: model}) as (_, bindings):
+        schedule.step(
+            inputs_microbatches=(torch.ones(2, device="cuda"), torch.ones(2, device="cuda")),
+            shared_microbatches=(None, None),
+            handler=recorder,
+            bindings=bindings,
+        )
 
     assert recorder.events == [
         event

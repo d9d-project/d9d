@@ -95,10 +95,6 @@ class PipelinedOptimizer(OptimizerProtocol, Offloadable):
                 with fork_rng_child("optimizer_step", stage_index):
                     optimizer.step()
 
-    def zero_grad(self) -> None:
-        for optimizer in self._optimizers.values():
-            optimizer.zero_grad()
-
     def offload(self, ctx: OffloadContext) -> None:
         """Releases the GPU memory of the optimizer state, moving its tensors to host memory.
 

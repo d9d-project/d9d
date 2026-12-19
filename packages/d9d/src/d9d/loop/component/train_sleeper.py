@@ -19,6 +19,7 @@ from ..event.catalogue.train import (
 from ..sleep import DEFAULT_SLEEP_TAGS, SleepTag
 from .gradient_manager import GradientManager
 from .model_stage_factory import TrackedModules
+from .parameter_binding import ParameterBinding
 
 
 class TrainSleeper:
@@ -35,6 +36,7 @@ class TrainSleeper:
         tracked_modules: TrackedModules,
         optimizer: OptimizerProtocol,
         gradient_manager: GradientManager,
+        parameter_binding: ParameterBinding,
         event_bus: EventBus,
     ):
         """Constructs the ``TrainSleeper`` object.
@@ -43,13 +45,15 @@ class TrainSleeper:
             dist_context: The distributed context.
             tracked_modules: Container of model parameters and buffers to offload.
             optimizer: The optimizer whose state is offloaded.
-            gradient_manager: The gradient manager whose GPU buffers are released.
+            gradient_manager: The gradient manager whose GPU state is released.
+            parameter_binding: The bound parameters, whose gradient and weight buffers are released.
             event_bus: The event bus used to emit the sleep/wake lifecycle events.
         """
         self._dist_context = dist_context
         self._tracked_modules = tracked_modules
         self._optimizer = optimizer
         self._gradient_manager = gradient_manager
+        self._parameter_binding = parameter_binding
         self._event_bus = event_bus
 
     def sleep(self, tags: Iterable[SleepTag] = DEFAULT_SLEEP_TAGS) -> None:
@@ -86,6 +90,8 @@ class TrainSleeper:
             self._dist_context.wait_world()
 
             offload_context = OffloadContext(device=self._dist_context.current_device, pin_memory=False)
+            # The runtime releases its buffers first and binds last, after the modules are back.
+            self._parameter_binding.offload(offload_context)
             self._gradient_manager.offload(offload_context)
             cast(Offloadable, self._optimizer).offload(offload_context)
             self._tracked_modules.offload(offload_context)
@@ -125,6 +131,7 @@ class TrainSleeper:
             self._tracked_modules.onload(onload_context)
             cast(Offloadable, self._optimizer).onload(onload_context)
             self._gradient_manager.onload(onload_context)
+            self._parameter_binding.onload(onload_context)
 
             self._dist_context.wait_world()
             self._event_bus.trigger(EVENT_TRAIN_WAKE_POST, event_context)

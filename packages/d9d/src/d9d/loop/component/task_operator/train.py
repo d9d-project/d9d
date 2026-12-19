@@ -15,6 +15,7 @@ from d9d.rng import fork_rng_child
 from ...control import ComputeLossContext, TrainTask, UpdateMetricsContext
 from ..gradient_manager import GradientManager
 from ..job_schedule import JobSchedule
+from ..parameter_binding import ParameterBinding
 from ..pipeline_state import PipelineStateHandler
 from .common import build_pipeline_microbatch_inputs
 
@@ -104,6 +105,7 @@ class TrainTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput, TPi
         task: TrainTask[TBatch, TPipelineInput, TSharedInput, TPipelineOutput, TState],
         pipeline: PipelineScheduleInfo[TPipelineInput, TSharedInput, TPipelineOutput],
         pipeline_state: PipelineStateHandler[TState],
+        parameter_binding: ParameterBinding,
         gradient_manager: GradientManager,
         job_schedule: JobSchedule,
         metrics: ComposeMetric,
@@ -115,7 +117,8 @@ class TrainTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput, TPi
             task: The user-defined training task logic.
             pipeline: Information about the pipeline schedule.
             pipeline_state: Handler for transient per-microbatch state during the step.
-            gradient_manager: Gradient accumulator; told how many backward passes this step performs.
+            parameter_binding: The bound parameters, whose bindings the schedule runs its passes on.
+            gradient_manager: Gradient accumulator that receives the loss of each microbatch.
             job_schedule: The job schedule that tracks the current step.
             metrics: Metric collection updated per microbatch.
         """
@@ -123,7 +126,7 @@ class TrainTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput, TPi
         self._task = task
         self._pipeline = pipeline
         self._pipeline_state = pipeline_state
-        self._gradient_manager = gradient_manager
+        self._parameter_binding = parameter_binding
         self._step_handler = TrainStepHandler(
             dist_context=dist_context,
             state=pipeline_state,
@@ -145,11 +148,11 @@ class TrainTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput, TPi
                 inputs_microbatches, shared_microbatches = build_pipeline_microbatch_inputs(
                     task=self._task, pipeline_state=self._pipeline_state, pack=pack
                 )
-                self._gradient_manager.set_required_accumulations(len(pack))
                 self._pipeline.schedule.step(
                     inputs_microbatches=inputs_microbatches,
                     shared_microbatches=shared_microbatches,
                     handler=self._step_handler,
+                    bindings=self._parameter_binding.stage_bindings(),
                 )
             finally:
                 self._pipeline_state.reset()

@@ -11,7 +11,8 @@ from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
 from d9d.model_state.io import load_model_state
 from d9d.nn import ModuleLateInit
 from d9d.offload import Offloadable, OffloadContext, OffloadedTensor, OnloadContext, offload_tensor, onload_tensor
-from d9d.pipelining.api import PipelineStageInfo
+from d9d.parallel.runtime import ParameterRuntime
+from d9d.pipelining.api import ModuleSupportsResumableForward, PipelineStageInfo, parameter_group_roots
 from d9d.pipelining.factory import PipelineScheduleInfo, build_program_builder, build_schedule
 from d9d.rng import fork_rng_child
 
@@ -207,6 +208,37 @@ def _tied_slots(model: nn.Module) -> list[list[_TensorSlot]]:
     return [tensor_slots for tensor_slots in slots.values() if len(tensor_slots) > 1]
 
 
+def _tied_names(model: nn.Module) -> list[tuple[list[str], bool]]:
+    """Returns the paths of each parameter or buffer held in several places, and whether it is a buffer."""
+    # Paths, not modules: the parallelization can replace a module by another one that holds the same tensor.
+    names: dict[int, tuple[list[str], bool]] = {}
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        names.setdefault(id(parameter), ([], False))[0].append(name)
+    for name, buffer in model.named_buffers(remove_duplicate=False):
+        names.setdefault(id(buffer), ([], True))[0].append(name)
+    return [(paths, is_buffer) for paths, is_buffer in names.values() if len(paths) > 1]
+
+
+def _require_ties(model: nn.Module, ties: list[tuple[list[str], bool]]):
+    """Checks that every path of each tie still leads to one tensor.
+
+    Args:
+        model: The model.
+        ties: The paths of each tied tensor, and whether it is a buffer.
+
+    Raises:
+        ValueError: If the paths of a tie lead to different tensors.
+    """
+    for paths, is_buffer in ties:
+        tensors = [model.get_buffer(path) if is_buffer else model.get_parameter(path) for path in paths]
+        if any(tensor is not tensors[0] for tensor in tensors):
+            raise ValueError(
+                f"parallelize_model_stage() split the tied tensor ({paths[0]}) into separate tensors in ({paths}). "
+                "Parallelize the modules that hold it in one call on a module that contains all of them, e.g. "
+                "parallelize_fsdp(), parallelize_hsdp() or parallelize_replicate()."
+            )
+
+
 def _to_empty_keeping_ties(model: nn.Module, device: torch.device):
     """Moves the model to a device with uninitialized storage, like ``nn.Module.to_empty()``, and keeps its ties.
 
@@ -224,15 +256,37 @@ def _to_empty_keeping_ties(model: nn.Module, device: torch.device):
             setattr(slot.module, slot.name, shared)
 
 
+def _group_roots(model: nn.Module) -> list[nn.Module]:
+    """Returns the roots of the other parameter groups of a model stage.
+
+    Args:
+        model: The model stage.
+
+    Returns:
+        The marked modules of a resumable stage. Another stage is one group.
+
+    Raises:
+        ValueError: If a stage without ``forward_steps()`` has marked modules.
+    """
+    roots = parameter_group_roots(model)
+    if roots and not isinstance(model, ModuleSupportsResumableForward):
+        raise ValueError(
+            f"The model stage ({type(model).__name__}) marks parameter groups, but has no forward_steps(), so it runs "
+            "as one region. Implement forward_steps(), or remove the marks."
+        )
+    return roots
+
+
 class ModelStageFactory:
     """Factory that creates, initializes and parallelizes model stages.
 
     It drives the ``ModelProvider`` to:
 
     1.  Initialize models on the meta device.
-    2.  Apply horizontal parallelism (TP, DP, FSDP, etc.).
+    2.  Place the parameters for horizontal parallelism (DP, FSDP, HSDP, etc.).
     3.  Materialize weights on the target device.
     4.  Load the initial model state from a checkpoint.
+    5.  Register the stage and its parameter groups with the parameter runtime.
     """
 
     def __init__(
@@ -241,6 +295,7 @@ class ModelStageFactory:
         dist_context: DistributedContext,
         config_model: ModelStageFactoryConfig,
         config_pipelining: PipeliningConfig,
+        parameter_runtime: ParameterRuntime,
     ):
         """Constructs the ``ModelStageFactory`` object.
 
@@ -249,11 +304,13 @@ class ModelStageFactory:
             dist_context: The distributed context.
             config_model: The model initialization configuration.
             config_pipelining: The pipeline parallelism configuration.
+            parameter_runtime: The runtime that the stages register with.
         """
         self._model_provider = model_provider
         self._dist_context = dist_context
         self._config_model = config_model
         self._config_pipelining = config_pipelining
+        self._parameter_runtime = parameter_runtime
 
     def _build_model_stage(self, stage: PipelineStageInfo) -> nn.Module:
         stage_index = stage.current_stage
@@ -274,11 +331,14 @@ class ModelStageFactory:
                 f"Model stage ({type(model).__name__}) must be an nn.Module that implements ModuleLateInit."
             )
 
+        # Before the parallelization, which replaces the tensors and can untie them.
+        ties = _tied_names(model)
         if self._dist_context.is_distributed:
             with fork_rng_child("parallelize_model_stage", stage_index):
                 self._model_provider.parallelize_model_stage(
                     ParallelizeModelStageContext(model=model, stage=stage, dist_context=self._dist_context)
                 )
+            _require_ties(model, ties)
 
         _to_empty_keeping_ties(model, self._dist_context.current_device)
 
@@ -296,6 +356,8 @@ class ModelStageFactory:
             )
 
         model.train()
+
+        self._parameter_runtime.register(model, _group_roots(model))
 
         return model
 

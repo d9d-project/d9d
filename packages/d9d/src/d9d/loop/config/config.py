@@ -174,13 +174,14 @@ class GradientManagerConfig(BaseModel):
 
     Attributes:
         grad_dtype: The dtype of the gradients. If ``None``, gradients use the parameter dtype.
-        bucket_size_mb: The maximum size of a gradient communication bucket, in MiB.
+        bucket_size_mib: The size limit of a bucket of trainable parameters that the parameter runtime does not
+            gather, in MiB. Such a bucket sums its gradients across replicas with one all-reduce per mesh dimension.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     grad_dtype: DtypeName | None = None
-    bucket_size_mb: int = 32
+    bucket_size_mib: int = Field(default=32, gt=0)
 
 
 class TimeoutConfig(BaseModel):
