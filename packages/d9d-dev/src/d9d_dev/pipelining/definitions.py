@@ -35,11 +35,13 @@ class ResumablePipelineModel(nn.Module, ModuleSupportsPipelining):
         self.scale = nn.Parameter(torch.randn(8))
 
     async def forward_steps(self, steps: ForwardSteps, inputs: Transfer, shared: Shared) -> Transfer:
-        first = await steps.call(self.first, inputs.x)
-        second = await steps.call(self.second, first)
+        # Code that reads no parameters runs before, between and after the regions.
+        first = await steps.call(self.first, inputs.x * 0.5)
+        second = await steps.call(self.second, torch.cos(first) + inputs.x)
         hidden = await steps.enter(self, second)
         # The output of the first region crossed an earlier boundary and comes from a local variable.
-        return Transfer(x=hidden * self.scale + first + shared.y)
+        hidden = await steps.finish(hidden * self.scale + first)
+        return Transfer(x=hidden + shared.y)
 
     def forward(self, inputs: Transfer, shared: Shared) -> Transfer:
         return run_steps(self, inputs, shared)

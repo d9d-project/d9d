@@ -1,6 +1,5 @@
 from typing import Generic, cast
 
-import d9d_pytree as pytree
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -403,13 +402,6 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
                 seed=seed,
                 binding=binding,
             )
-
-        # The last stage no longer needs its outputs for the backward pass. Detaching them frees the
-        # autograd graph early. Views cannot be detached in place. Mirrors torch/distributed/pipelining/stage.py.
-        if self._info.is_current_stage_last and not self._info.is_current_stage_first:
-            for t in pytree.tree_leaves(fwd_outputs):
-                if not t._is_view():  # ruff: ignore[private-member-access] - PyTorch has no public check for views
-                    t.detach_()
 
     def backward_weight_one_chunk(self, microbatch_index: int, kind: BackwardKind, binding: ModuleBinding):
         """Runs the deferred weight backward for one microbatch.

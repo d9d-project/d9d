@@ -90,7 +90,7 @@ async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared:
 A resumable forward follows these rules:
 
 *   **Modules**: `enter()` takes a marked module or the stage root, and the region must read only the parameters of its group. `call()` takes the same modules, unless the module is resumable. `call()` raises for an ordinary module with marked descendants, because one region holds one group.
-*   **State**: The state of a boundary must hold every differentiable value that the open region computed and a later region reads. Use the returned state in place of the passed one. A value that crossed an earlier boundary, such as `inputs` above, can stay in a local variable.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. Use the returned state in place of the passed one. A value that crossed an earlier boundary, such as `inputs` above, can stay in a local variable.
 *   **Finish**: If a region opened with `enter()` is still open, call `state = await steps.finish(state)` before `call()`. When a `forward_steps()` that the executor or `call()` started returns, its open region finishes. A helper coroutine that you await directly does not finish it.
 *   **Steps**: Do not keep `steps` after `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread. Open and close their contexts between two boundaries.

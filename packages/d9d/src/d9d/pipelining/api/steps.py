@@ -21,8 +21,9 @@ class ForwardBoundary(Generic[TState]):
     Attributes:
         module: The module whose parameter group the next region uses, or ``None`` if the boundary only finishes a
             region.
-        state: The values that cross the boundary. It holds every differentiable value that the finished region
-            computed and a later region reads. A value that crossed an earlier boundary can stay in a local variable.
+        state: The values that cross the boundary. It holds every differentiable value computed since the previous
+            boundary that later code reads or returns. A value that crossed an earlier boundary can stay in a local
+            variable.
         prefetch: The module whose parameter group the region after the next one uses, or ``None`` to leave the
             choice to the executor.
     """
@@ -65,8 +66,9 @@ class ForwardSteps:
         Args:
             module: The stage root or a module marked with ``mark_parameter_group()``. Its parameter group covers every
                 parameter that the code reads before the next boundary.
-            state: Every differentiable value that the open region computed and a later region reads, also if the
-                next region does not read it. A value that crossed an earlier boundary can stay in a local variable.
+            state: Every differentiable value computed since the previous boundary that later code reads or returns,
+                also if the next region does not read it. A value that crossed an earlier boundary can stay in a local
+                variable.
             prefetch: The module whose parameter group the region after this one uses, or ``None`` to leave the
                 choice to the executor. All microbatches and ranks must pass the same value.
 
@@ -81,7 +83,7 @@ class ForwardSteps:
         """Finishes the open region without entering another one.
 
         Args:
-            state: Every differentiable value that the region computed and a later region reads.
+            state: Every differentiable value computed since the previous boundary that later code reads or returns.
 
         Returns:
             The state that the executor supplies. Use it in place of ``state`` from here on.

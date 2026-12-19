@@ -111,3 +111,65 @@ def test_stage_runs_code_outside_regions(leaf_inputs):
         assert_grads_match(model, reference)
     # Without pipeline parallelism, the inputs get their gradients as in an ordinary backward pass.
     torch.testing.assert_close(raw.grad, reference_raw.grad)
+
+
+class _Pair(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer = nn.Linear(4, 4, device="cuda")
+
+    def forward(self, inputs: tuple[torch.Tensor, torch.Tensor], shared: None) -> torch.Tensor:
+        return self.layer(inputs[0]) * inputs[1]
+
+
+@pytest.mark.local
+def test_input_held_twice_gets_its_gradient_once():
+    model = _Pair()
+    reference = copy.deepcopy(model)
+    raw = torch.randn(2, 4, device="cuda", requires_grad=True)
+    reference_raw = raw.detach().clone().requires_grad_()
+    reference((reference_raw, reference_raw), None).sum().backward()
+
+    schedule = OfflinePipelineExecutor(model=model, do_backward=True)
+    with bind_stages({0: model}) as (bound, bindings):
+        schedule.step(
+            inputs_microbatches=((raw, raw),),
+            shared_microbatches=(None,),
+            handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.sum()),
+            bindings=bindings,
+        )
+        bound.wait()
+    torch.testing.assert_close(raw.grad, reference_raw.grad)
+
+
+class _FailingBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, tensor):
+        return tensor.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        raise RuntimeError("Injected backward failure.")
+
+
+async def _failing_glue(model, steps, inputs):
+    inputs = await steps.enter(model, inputs)
+    hidden = await steps.finish(model.layer(inputs))
+    return _FailingBackward.apply(hidden)
+
+
+@pytest.mark.local
+def test_failure_outside_regions_fails_the_backward_pass():
+    model = _Resumable(_failing_glue)
+    schedule = OfflinePipelineExecutor(model=model, do_backward=True)
+    with bind_stages({0: model}) as (bound, bindings):
+        with pytest.raises(RuntimeError, match="Injected backward failure"):
+            schedule.step(
+                inputs_microbatches=(torch.ones(2, 4, device="cuda"),),
+                shared_microbatches=(None,),
+                handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.sum()),
+                bindings=bindings,
+            )
+        # The code outside regions runs inside the region next to it, so its failure ends the backward pass.
+        with pytest.raises(ValueError, match="raised, so its gradients are partial"):
+            bound.wait()

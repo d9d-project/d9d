@@ -215,20 +215,50 @@ class RegionGraph:
             input_grads = stage_backward_full(outputs, output_grads, inputs)
         _accumulate(grads, inputs, input_grads)
 
-    def _backward(self, backward: BackwardPass, grads: dict[torch.Tensor, Any], split: bool):
-        for segment in reversed(self._segments):
-            if not segment.in_region:
+    def _visits(self) -> list[list[_Segment]]:
+        # Each region of a backward pass also runs the segments outside regions around it: the ones after it in
+        # forward order, and before the first region, the ones before it. So their errors fail the backward pass.
+        visits: list[list[_Segment]] = []
+        leading: list[_Segment] = []
+        for segment in self._segments:
+            if segment.in_region:
+                visits.append([*leading, segment])
+                leading = []
+            elif visits:
+                visits[-1].append(segment)
+            else:
+                leading.append(segment)
+        return visits
+
+    def _backward(
+        self,
+        backward: BackwardPass,
+        outputs: list[torch.Tensor],
+        output_grads: list[torch.Tensor] | None,
+        split: bool,
+    ) -> list[torch.Tensor | None]:
+        visits = self._visits()
+        if not visits:
+            # A stage without regions reads no parameters, so its backward pass needs no region.
+            grads = self._seed(outputs, output_grads)
+            for segment in reversed(self._segments):
                 self._backward_segment(segment, grads, split, None)
-                self._release(segment)
-                continue
+            return self._input_grads(grads)
+        grads: dict[torch.Tensor, Any] | None = None
+        for visit in reversed(visits):
             region = backward.enter()
             try:
-                self._backward_segment(segment, grads, split, region)
+                # The seed reads no weights either, so it runs inside the first region of the pass.
+                if grads is None:
+                    grads = self._seed(outputs, output_grads)
+                for segment in reversed(visit):
+                    self._backward_segment(segment, grads, split, region if segment.in_region else None)
+                    self._release(segment)
             except BaseException as error:
                 region.exit(error)
                 raise
             region.exit()
-            self._release(segment)
+        return self._input_grads({} if grads is None else grads)
 
     def backward_full(
         self, backward: BackwardPass, outputs: list[torch.Tensor], output_grads: list[torch.Tensor] | None
@@ -244,9 +274,7 @@ class RegionGraph:
             The gradients of the input tensors of the stage, in the order of its PyTree, ``None`` for an input without
             a gradient.
         """
-        grads = self._seed(outputs, output_grads)
-        self._backward(backward, grads, split=False)
-        return self._input_grads(grads)
+        return self._backward(backward, outputs, output_grads, split=False)
 
     def backward_input(
         self, backward: BackwardPass, outputs: list[torch.Tensor], output_grads: list[torch.Tensor] | None
@@ -262,9 +290,7 @@ class RegionGraph:
             The gradients of the input tensors of the stage, in the order of its PyTree, ``None`` for an input without
             a gradient.
         """
-        grads = self._seed(outputs, output_grads)
-        self._backward(backward, grads, split=True)
-        return self._input_grads(grads)
+        return self._backward(backward, outputs, output_grads, split=True)
 
     def backward_weight(self, backward: BackwardPass):
         """Runs the weight parts that ``backward_input()`` kept, region by region.
@@ -293,6 +319,7 @@ class RegionGraph:
         Args:
             input_grads: The gradients that a backward pass of this graph returned.
         """
-        seeded = [(tensor, grad) for tensor, grad in zip(self._inputs, input_grads, strict=True) if grad is not None]
+        # An input that the PyTree holds several times gets its gradient once.
+        seeded = {tensor: grad for tensor, grad in zip(self._inputs, input_grads, strict=True) if grad is not None}
         if seeded:
-            torch.autograd.backward([tensor for tensor, _ in seeded], [grad for _, grad in seeded])
+            torch.autograd.backward(list(seeded), list(seeded.values()))

@@ -162,7 +162,7 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
 `forward_steps()` is a native coroutine, and the executor advances it from one `ForwardBoundary` to the next. A model delegates `forward()` to `run_steps()`, so it defines its computation once. The `prefetch` hint names the group after the next one, and the runtime does not use it yet. A resumable forward follows these rules:
 
 *   **Modules**: `enter()` and `call()` take a marked module or the stage root. A region must read only the parameters of its group.
-*   **State**: The state of a boundary must hold every differentiable value that the finished region computed and a later region reads. The code must use the returned state in place of the passed one.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must use the returned state in place of the passed one.
 *   **Finish**: A region that `enter()` opened must finish before `call()`. The open region finishes when the outer `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread, so their contexts must not span a boundary.
 
@@ -170,7 +170,7 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
 
 The loop registers the modules from `parameter_group_roots()` as the group roots of a stage. A stage without `forward_steps()` is one group, so it must have no marked modules.
 
-The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. Code between two regions reads no parameters, so its part of the graph runs backward outside every region. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
+The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. Code outside every region, e.g. between two regions, reads no parameters, so its part of the graph runs backward next to the regions around it. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
 
 `compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action. `Region.parameters` gives the input part the unsharded weights of its region.
 
