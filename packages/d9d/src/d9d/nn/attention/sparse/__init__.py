@@ -1,6 +1,10 @@
 """Sparse attention layers, projections and indexers."""
 
-from .dsa import GroupedQuerySparseAttention, MultiHeadLatentSparseAttention
+from .dsa import (
+    GroupedQuerySparseAttention,
+    MultiHeadLatentSparseAttention,
+    SharedMultiHeadLatentSparseAttention,
+)
 from .lightning_indexer import LightningIndexer
 from .microblocks import Microblocks
 from .projections import GroupedQueryProjections, LatentAttentionProjections, LatentProjectionOutput
@@ -18,6 +22,7 @@ __all__ = [
     "MultiHeadLatentSparseAttention",
     "QwenBlockIndexer",
     "QwenSparseAttention",
+    "SharedMultiHeadLatentSparseAttention",
     "SparseAttentionOutput",
     "SparseIndexer",
 ]

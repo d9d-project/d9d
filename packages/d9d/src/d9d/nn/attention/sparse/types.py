@@ -1,35 +1,41 @@
-from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import torch
 
 from ..types import VarlenMetadata
 
 
-@dataclass(frozen=True)
-class IndexRouting:
+class IndexRouting(NamedTuple):
     """Routing decision produced by a sparse indexer for one forward pass.
+
+    Implemented as a ``NamedTuple`` so both ``d9d_pytree`` and ``torch.utils.checkpoint``
+    traverse all contained tensors automatically.
 
     Attributes:
         indices: Selected key positions per query (``int32``), or ``None`` when every query
             attends densely over its causal segment.
         state: Indexer-specific projected state retained when computing the auxiliary distillation loss.
         is_warmup: Whether the routing corresponds to a dense warm-up pass.
+        shape: ``(batch, seq_len)`` of the producing pass for consumer validation, or ``None``.
+        cu_seqlens: Packed segment boundaries of the producer, or None for unpacked inputs.
+        indexer: Producer indexer for shared distillation. Omitted when no loss was requested.
     """
 
     indices: torch.Tensor | None
     state: Any = None
     is_warmup: bool = False
+    shape: tuple[int, int] | None = None
+    cu_seqlens: torch.Tensor | None = None
+    indexer: "SparseIndexer | None" = None
 
 
-@dataclass(frozen=True)
-class SparseAttentionOutput:
+class SparseAttentionOutput(NamedTuple):
     """Output returned by sparse attention layers.
 
     Attributes:
         output: Projected attention output. Shape: ``(batch, seq_len, hidden_size)``.
         indexer_loss: Scalar fp32 KL distillation loss when requested, otherwise ``None``.
-        routing: Optional routing payload for cross-layer index sharing.
+        routing: Optional ``IndexRouting`` payload for cross-layer index sharing.
     """
 
     output: torch.Tensor
