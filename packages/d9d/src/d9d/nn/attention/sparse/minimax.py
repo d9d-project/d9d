@@ -27,38 +27,32 @@ def _select_doc_blocks(
     if batch == 0 or doc_len == 0 or count == 0:
         return torch.empty((batch, doc_len, kv_heads, 0), device=iq_doc.device, dtype=torch.int32)
 
-    local_block = (
-        (torch.arange(doc_len, device=iq_doc.device, dtype=torch.int32) // block_size)
-        .view(1, doc_len, 1, 1)
-        .expand(batch, -1, kv_heads, 1)
-    )
-    if count == 1:
-        return local_block.contiguous()
-
     out = torch.empty((batch, doc_len, kv_heads, count), device=iq_doc.device, dtype=torch.int32)
+    positions = torch.arange(doc_len, device=iq_doc.device, dtype=torch.int32)
+    out[..., -1] = (positions // block_size)[None, :, None]
+    if count == 1:
+        return out
+
     chunk = chunk_size_for(batch, kv_heads * total_blocks)
 
     for start in range(0, doc_len, chunk):
         end = min(doc_len, start + chunk)
-        width = max(count - 1, (end - 1) // block_size + 1)
+        width = max(count - 1, math.ceil(end / block_size))
         scores = block_max_scores(iq_doc, ik_doc, block_size, start=start, rows=end - start, width=width)
         values, ids = scores.topk(count - 1, dim=-1, sorted=False)
         out[:, start:end, :, :-1] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
-        out[:, start:end, :, -1:] = local_block[:, start:end]
     return out
 
 
 def _expand_doc_block_tokens(block_ids: torch.Tensor, block_size: int, doc_offset: int) -> torch.Tensor:
-    batch, doc_len, kv_heads, selected_blocks = block_ids.shape
-    if selected_blocks == 0:
-        return torch.empty((batch, doc_len, kv_heads, 0), device=block_ids.device, dtype=torch.int32)
+    positions = torch.arange(block_ids.shape[1], device=block_ids.device, dtype=torch.int32)
     offsets = torch.arange(block_size, device=block_ids.device, dtype=torch.int32)
-    abs_tokens = (block_ids.unsqueeze(-1) * block_size + doc_offset + offsets).masked_fill(
-        block_ids.unsqueeze(-1) < 0, -1
-    )
-    abs_pos = torch.arange(doc_offset, doc_offset + doc_len, device=block_ids.device, dtype=torch.int32)
-    flat = abs_tokens.reshape(batch, doc_len, kv_heads, selected_blocks * block_size)
-    return flat.masked_fill(flat > abs_pos[None, :, None, None], -1)
+    tokens = (block_ids[..., None] * block_size + offsets).flatten(-2)
+
+    # Check padding before adding the document offset, which can turn negative indices positive.
+    valid = (tokens >= 0) & (tokens <= positions[None, :, None, None])
+    tokens.add_(doc_offset)
+    return tokens.masked_fill_(~valid, -1)
 
 
 class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):

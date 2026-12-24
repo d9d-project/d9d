@@ -162,8 +162,10 @@ def test_minimax_routes_each_kv_group_within_its_document() -> None:
 
     routing = indexer.route(x, build_varlen([3, 7], device="cuda"), need_state=False)
     assert routing.indices is not None
-    expected = torch.tensor([[3, 4, 9, -1], [7, 8, 9, -1]], device="cuda", dtype=torch.int32)
-    assert torch.equal(routing.indices[0, -1], expected)
+    first = torch.tensor([[-1, -1, 3, -1], [-1, -1, 3, -1]], device="cuda", dtype=torch.int32)
+    last = torch.tensor([[3, 4, 9, -1], [7, 8, 9, -1]], device="cuda", dtype=torch.int32)
+    assert torch.equal(routing.indices[0, 3], first)
+    assert torch.equal(routing.indices[0, -1], last)
 
 
 @pytest.mark.local
