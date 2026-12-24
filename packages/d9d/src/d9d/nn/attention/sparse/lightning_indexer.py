@@ -38,12 +38,12 @@ def _select_causal_topk(
         scores = lightning_index_scores(q, k, weights, start=start, rows=end - start, width=end, scale=scale)
 
         if seg_starts is not None:
-            k_pos = torch.arange(end, device=q.device)[None, :]
-            scores = scores.masked_fill(k_pos < seg_starts[start:end, None], -torch.inf)
+            key_positions = torch.arange(end, device=q.device)
+            scores = scores.masked_fill(key_positions[None, :] < seg_starts[start:end, None], -torch.inf)
 
-        k_take = min(top_k, end)
-        values, ids = scores.topk(k_take, dim=-1, sorted=False)
-        out[:, start:end, :k_take] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
+        count = min(top_k, end)
+        values, ids = scores.topk(count, dim=-1, sorted=False)
+        out[:, start:end, :count] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
     return out
 
 
@@ -214,31 +214,28 @@ class LightningIndexer(nn.Module, ModuleLateInit):
         if batch == 0 or seq == 0:
             return torch.zeros((), device=iq.device, dtype=torch.float32)
 
-        kv_heads = teacher_k.shape[2]
-        groups = teacher_heads // kv_heads
         index_scale = self._head_dim**-0.5
-        seg_starts = None if varlen is None else varlen.segment_bounds(seq)[0]
-        positions = torch.arange(seq, device=iq.device)
-
         if indices is None:
+            kv_heads = teacher_k.shape[2]
+            groups = teacher_heads // kv_heads
+            seg_starts = None if varlen is None else varlen.segment_bounds(seq)[0]
+            positions = torch.arange(seq, device=iq.device)
             chunk = chunk_size_for(batch, max(teacher_heads, self._num_heads) * seq)
 
             def _dense_chunk(
                 start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor, w_all: torch.Tensor
             ) -> torch.Tensor:
                 with torch.autocast(device_type=q_all.device.type, enabled=False):
-                    q_c = q_all[:, start:end].float()
-                    w_c = w_all[:, start:end].float()
-                    k_f = k_all.float()
+                    queries = q_all[:, start:end].float()
+                    weights = w_all[:, start:end].float()
                     mask = positions[None, :] > positions[start:end, None]
                     if seg_starts is not None:
                         mask = mask | (positions[None, :] < seg_starts[start:end, None])
-                    dots = torch.einsum("brhd,bkd->brhk", q_c, k_f) * index_scale
-                    scores = (w_c.unsqueeze(-1) * F.relu(dots)).sum(dim=2).masked_fill(mask, -torch.inf)
+                    dots = torch.einsum("brhd,bkd->brhk", queries, k_all.float()) * index_scale
+                    scores = (weights.unsqueeze(-1) * F.relu(dots)).sum(dim=2).masked_fill(mask, -torch.inf)
                     with torch.no_grad():
-                        tq = teacher_q[:, start:end].float().unflatten(2, (kv_heads, groups))
-                        tk = teacher_k.float()
-                        logits = torch.einsum("brkgd,bskd->bkgrs", tq, tk).flatten(1, 2)
+                        teacher_queries = teacher_q[:, start:end].float().unflatten(2, (kv_heads, groups))
+                        logits = torch.einsum("brkgd,bskd->bkgrs", teacher_queries, teacher_k.float()).flatten(1, 2)
                         logits = (logits * attention_scale).masked_fill(mask[None, None], -torch.inf)
                     return kl_divergence_sum(scores, logits)
 
@@ -246,7 +243,6 @@ class LightningIndexer(nn.Module, ModuleLateInit):
             return total / (batch * seq)
 
         chunk = chunk_size_for(batch, max(teacher_heads, self._num_heads) * indices.shape[-1])
-        ik_4d = ik.unsqueeze(2)
 
         def _sparse_chunk(
             start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor, w_all: torch.Tensor
@@ -254,15 +250,15 @@ class LightningIndexer(nn.Module, ModuleLateInit):
             with torch.autocast(device_type=q_all.device.type, enabled=False):
                 ids = indices[:, start:end]
                 invalid = (ids < 0) | (ids >= seq)
-                s_dots = selected_dots(q_all[:, start:end], k_all, ids)
-                scores = ((s_dots * index_scale).relu() * w_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
+                student_dots = selected_dots(q_all[:, start:end], k_all, ids)
+                scores = ((student_dots * index_scale).relu() * w_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
                 scores = scores.masked_fill(invalid, -torch.inf)
                 with torch.no_grad():
-                    t_dots = selected_dots(teacher_q[:, start:end], teacher_k, ids)
-                    logits = (t_dots.transpose(1, 2) * attention_scale).masked_fill(invalid[:, None], -torch.inf)
+                    teacher_dots = selected_dots(teacher_q[:, start:end], teacher_k, ids)
+                    logits = (teacher_dots.transpose(1, 2) * attention_scale).masked_fill(invalid[:, None], -torch.inf)
                 return kl_divergence_sum(scores, logits)
 
-        total = run_chunked_loss(seq, chunk, _sparse_chunk, (iq, ik_4d, iw), iq.device)
+        total = run_chunked_loss(seq, chunk, _sparse_chunk, (iq, ik.unsqueeze(2), iw), iq.device)
         return total / (batch * seq)
 
     def reset_parameters(self) -> None:

@@ -2,8 +2,12 @@
 
 import torch
 import torch.nn.functional as F
-from d9d.nn.attention import GroupedQuerySparseAttention, MultiHeadLatentSparseAttention, VarlenMetadata
-from d9d.nn.attention.sparse.lightning_indexer import LightningIndexer
+from d9d.nn.attention import (
+    GroupedQuerySparseAttention,
+    LightningIndexer,
+    MultiHeadLatentSparseAttention,
+    VarlenMetadata,
+)
 
 
 def _segment_causal_mask(seq_len: int, varlen: VarlenMetadata | None, device: torch.device) -> torch.Tensor:
@@ -15,15 +19,15 @@ def _segment_causal_mask(seq_len: int, varlen: VarlenMetadata | None, device: to
     return allowed
 
 
-def _kl_reference(student_scores: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
-    with torch.no_grad():
-        empty_h = teacher_logits.isneginf().all(dim=-1, keepdim=True)
-        probs = teacher_logits.masked_fill(empty_h, 0.0).softmax(dim=-1).masked_fill(empty_h, 0.0)
-        target = probs.sum(dim=1) / (~empty_h).sum(dim=1).clamp_min(1)
-    empty_s = student_scores.isneginf().all(dim=-1, keepdim=True)
-    log_p = student_scores.masked_fill(empty_s, 0.0).log_softmax(dim=-1).masked_fill(target.eq(0), 0.0)
-    denom = student_scores.shape[0] * student_scores.shape[1]
-    return (torch.special.xlogy(target, target) - target * log_p).sum() / denom
+def _index_scores(
+    indexer: LightningIndexer,
+    hidden_states: torch.Tensor,
+    query_inputs: torch.Tensor,
+    rope: tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    queries, keys, weights = indexer(hidden_states.detach(), query_inputs.detach(), rope)
+    dots = torch.einsum("bshd,bkd->bshk", queries.float(), keys.float()) * keys.shape[-1] ** -0.5
+    return (weights.float().unsqueeze(-1) * dots.relu()).sum(dim=2)
 
 
 def reference_dsa_forward(
@@ -32,80 +36,52 @@ def reference_dsa_forward(
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     varlen: VarlenMetadata | None = None,
     *,
+    routing_layer: GroupedQuerySparseAttention | MultiHeadLatentSparseAttention | None = None,
     warmup: bool = False,
-    selected_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
-    """Computes fp32 reference output and indexer KL loss for DSA layers."""
+    """Computes attention and indexer KL in fp32 with an explicit dense selection mask."""
     batch, seq, _ = hidden_states.shape
-    allowed = _segment_causal_mask(seq, varlen, hidden_states.device)
-    x_det = hidden_states.detach()
-    rope_det = (position_embeddings[0].detach(), position_embeddings[1].detach())
-
+    allowed = _segment_causal_mask(seq, varlen, hidden_states.device).unsqueeze(0)
     if isinstance(layer, GroupedQuerySparseAttention):
         q, k, v = layer.projections(hidden_states, position_embeddings)
-        query_inputs = x_det
-        scale = q.shape[-1] ** -0.5
+        query_inputs = hidden_states
     else:
-        proj = layer.projections(hidden_states, position_embeddings, absorb=False)
-        q, k, v = proj.query, proj.key, proj.value
-        query_inputs = proj.query_latent.detach()
-        scale = q.shape[-1] ** -0.5
+        projections = layer.projections(hidden_states, position_embeddings, absorb=False)
+        q, k, v = projections.query, projections.key, projections.value
+        query_inputs = projections.query_latent
 
     assert isinstance(layer.indexer, LightningIndexer)
-    iq, ik, iw = layer.indexer(x_det, query_inputs, rope_det)
-    idx_scale = ik.shape[-1] ** -0.5
-    dots = torch.einsum("bshd,bkd->bshk", iq.float(), ik.float()) * idx_scale
-    full_scores = (iw.float().unsqueeze(-1) * F.relu(dots)).sum(dim=2).masked_fill(~allowed, -torch.inf)
-
-    kv_heads = k.shape[2]
-    groups = q.shape[2] // kv_heads
-    with torch.no_grad():
-        tq = q.detach().float().unflatten(2, (kv_heads, groups))
-        tk = k.detach().float()
-        full_teacher = (torch.einsum("bskgd,btkd->bkgst", tq, tk).flatten(1, 2) * scale).masked_fill(
-            ~allowed, -torch.inf
-        )
-
-    if warmup:
-        return None, _kl_reference(full_scores, full_teacher)
-
-    history = seq if varlen is None else varlen.max_seqlen
+    scores = _index_scores(layer.indexer, hidden_states, query_inputs, position_embeddings)
     top_k = layer.indexer.top_k
-    if top_k < history:
-        if selected_indices is None:
-            vals, ids = full_scores.detach().topk(top_k, dim=-1, sorted=False)
-            valid = ~vals.isneginf()
-        else:
-            ids = selected_indices.long()
-            valid = (ids >= 0) & (ids < seq)
-        safe = ids.clamp(0, seq - 1)
-        counts = torch.zeros((batch, seq, seq), device=q.device, dtype=torch.int32)
-        counts.scatter_add_(-1, safe, valid.to(torch.int32))
-        sel_mask = counts > 0
+    history = seq if varlen is None else varlen.max_seqlen
+    if not warmup and top_k < history:
+        # Preserve bf16 rounding before ranking. A small change near the cutoff can select a different token.
+        assert routing_layer is not None
+        assert isinstance(routing_layer.indexer, LightningIndexer)
+        with torch.no_grad():
+            dtype = routing_layer.indexer.q_proj.weight.dtype
+            x = hidden_states.to(dtype)
+            rope = (position_embeddings[0].to(dtype), position_embeddings[1].to(dtype))
+            queries = x
+            if isinstance(routing_layer, MultiHeadLatentSparseAttention):
+                queries = routing_layer.projections(x, rope, absorb=False).query_latent
+            ranking = _index_scores(routing_layer.indexer, x, queries, rope)
+            indices = ranking.masked_fill(~allowed, -torch.inf).topk(top_k, sorted=False).indices
+            selected = torch.zeros_like(ranking, dtype=torch.bool).scatter_(-1, indices, True)
+            allowed = allowed & selected
 
-        sel_scores = full_scores.gather(-1, safe).masked_fill(~valid, -torch.inf)
-        sel_teacher = full_teacher.gather(-1, safe[:, None].expand(-1, q.shape[2], -1, -1)).masked_fill(
-            ~valid[:, None], -torch.inf
-        )
-        kl = _kl_reference(sel_scores, sel_teacher)
-    else:
-        sel_mask = allowed.unsqueeze(0).expand(batch, -1, -1)
-        kl = _kl_reference(full_scores, full_teacher)
+    groups = q.shape[2] // k.shape[2]
+    keys = k.repeat_interleave(groups, dim=2)
+    logits = torch.einsum("bshd,bthd->bhst", q, keys) * q.shape[-1] ** -0.5
+    probs = logits.masked_fill(~allowed[:, None], -torch.inf).softmax(dim=-1)
+    target = probs.detach().mean(dim=1)
+    log_probs = scores.masked_fill(~allowed, -torch.inf).log_softmax(dim=-1)
+    kl = F.kl_div(log_probs.masked_fill(~allowed, 0.0), target, reduction="sum") / (batch * seq)
+    if warmup:
+        return None, kl
 
-    attn_logits = (
-        torch.einsum("bskgd,btkd->bkgst", q.float().unflatten(2, (kv_heads, groups)), k.float()).flatten(1, 2) * scale
-    )
-    attn_logits = attn_logits.masked_fill(~sel_mask[:, None], -torch.inf)
-    attn_probs = attn_logits.softmax(dim=-1)
-    attn_out = (
-        torch.einsum(
-            "bkgst,btkv->bskgv",
-            attn_probs.unflatten(1, (kv_heads, groups)),
-            v.float(),
-        )
-        .reshape(batch, seq, -1)
-        .to(q.dtype)
-    )
+    values = v.repeat_interleave(groups, dim=2)
+    attn_out = torch.einsum("bhst,bthd->bshd", probs, values).flatten(2)
     if isinstance(layer, GroupedQuerySparseAttention) and layer.gate_proj is not None:
         attn_out = attn_out * torch.sigmoid(layer.gate_proj(hidden_states))
     return layer.o_proj(attn_out), kl
