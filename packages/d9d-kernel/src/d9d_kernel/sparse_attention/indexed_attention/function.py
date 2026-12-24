@@ -1,6 +1,7 @@
 from typing import Any
 
 import torch
+from d9d_autograd.split_backward import GradDirection, needs_input_grad
 from torch.autograd import Function
 from torch.autograd.function import once_differentiable
 
@@ -21,9 +22,10 @@ class IndexedAttentionFunction(Function):
         v: torch.Tensor,
         indices: torch.Tensor,
         scale: float,
+        save_residual: bool,
     ) -> torch.Tensor:
-        out, lse = indexed_attention_forward(q, k, v, indices, scale)
-        ctx.save_for_backward(q, k, v, indices, out, lse)
+        out, lse, residual = indexed_attention_forward(q, k, v, indices, scale, save_residual=save_residual)
+        ctx.save_for_backward(q, k, v, indices, out, lse, residual)
         ctx.scale = scale
         return out
 
@@ -32,8 +34,8 @@ class IndexedAttentionFunction(Function):
     def backward(
         ctx: Any,
         grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
-        q, k, v, indices, out, lse = ctx.saved_tensors
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None, None]:
+        q, k, v, indices, out, lse, residual = ctx.saved_tensors
         grad_q, grad_k, grad_v = indexed_attention_backward(
             grad_output,
             q,
@@ -43,11 +45,12 @@ class IndexedAttentionFunction(Function):
             out,
             lse,
             ctx.scale,
-            compute_grad_q=ctx.needs_input_grad[0],
-            compute_grad_k=ctx.needs_input_grad[1],
-            compute_grad_v=ctx.needs_input_grad[2],
+            residual=residual,
+            compute_grad_q=needs_input_grad(ctx, 0, GradDirection.inputs),
+            compute_grad_k=needs_input_grad(ctx, 1, GradDirection.inputs),
+            compute_grad_v=needs_input_grad(ctx, 2, GradDirection.inputs),
         )
-        return grad_q, grad_k, grad_v, None, None
+        return grad_q, grad_k, grad_v, None, None, None
 
 
 def _validate_inputs(
@@ -123,4 +126,5 @@ def indexed_attention(
     """
     _validate_inputs(q, k, v, indices)
     actual_scale = q.shape[-1] ** -0.5 if scale is None else scale
-    return IndexedAttentionFunction.apply(q, k, v, indices, actual_scale)
+    save_residual = q.dtype == torch.bfloat16 and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
+    return IndexedAttentionFunction.apply(q, k, v, indices, actual_scale, save_residual)

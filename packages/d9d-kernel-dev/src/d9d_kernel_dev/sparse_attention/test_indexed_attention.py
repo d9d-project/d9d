@@ -1,5 +1,6 @@
 import pytest
 import torch
+from d9d_autograd.split_backward import GLOBAL_GRAD_CONTEXT, GradDirection
 from d9d_kernel.sparse_attention import indexed_attention
 from torch.testing import assert_close
 
@@ -112,6 +113,41 @@ def test_indexed_attention_empty_tensors(shape: tuple[int, int, int, int, int]) 
     assert torch.equal(q.grad, torch.zeros_like(q))
     assert torch.equal(k.grad, torch.zeros_like(k))
     assert torch.equal(v.grad, torch.zeros_like(v))
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("direction", [GradDirection.inputs, GradDirection.weight])
+def test_indexed_attention_split_backward(direction: GradDirection) -> None:
+    q = torch.randn(1, 9, 8, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 12, 2, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    idx = _random_indices(1, 9, 12, 6, None, "cuda")
+    out = indexed_attention(q, k, v, idx)
+    grad_out = torch.randn_like(out)
+    with GLOBAL_GRAD_CONTEXT.with_directions(direction):
+        out.backward(grad_out)
+
+    if direction == GradDirection.inputs:
+        expected = torch.autograd.grad(indexed_attention(q, k, v, idx), (q, k, v), grad_out)
+        assert_close((q.grad, k.grad, v.grad), expected)
+    else:
+        assert q.grad is None
+        assert k.grad is None
+        assert v.grad is None
+
+
+@pytest.mark.local
+def test_indexed_attention_bf16_dominant_key() -> None:
+    # Logits of 3 and 0 give the first key about 95% of the attention mass.
+    q = torch.full((1, 1, 1, 1), 3.0, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.tensor([1.0, 0.0], device="cuda", dtype=q.dtype).view(1, 2, 1, 1).requires_grad_()
+    v = torch.tensor([5.0, 0.0], device="cuda", dtype=q.dtype).view(1, 2, 1, 1)
+    idx = torch.tensor([[[0, 1]]], device="cuda", dtype=torch.int32)
+
+    actual = torch.autograd.grad(indexed_attention(q, k, v, idx).sum(), (q, k))
+    expected = torch.autograd.grad(indexed_attention_torch(q, k, v, idx).sum(), (q, k))
+    # Allow one bf16 rounding step while catching the 5% query gradient error from the rounded output.
+    assert_close(actual, expected, rtol=0.01, atol=0.0)
 
 
 @pytest.mark.local

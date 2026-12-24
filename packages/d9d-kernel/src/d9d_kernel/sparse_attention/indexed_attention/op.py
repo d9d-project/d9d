@@ -58,6 +58,7 @@ def _indexed_forward_kernel(
     v_ptr: tl.tensor,
     idx_ptr: tl.tensor,
     out_ptr: tl.tensor,
+    residual_ptr: tl.tensor,
     lse_ptr: tl.tensor,
     seq_q: int,
     seq_k: int,
@@ -89,6 +90,7 @@ def _indexed_forward_kernel(
     DV: tl.constexpr,
     BV: tl.constexpr,
     TILE: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     USE_IEEE: tl.constexpr,
 ):
     query = tl.program_id(0).to(tl.int64)
@@ -136,12 +138,14 @@ def _indexed_forward_kernel(
 
     row = batch * seq_q + query
     normalizer = tl.where(denominator > 0.0, denominator, 1.0)
-    out_val = (acc / normalizer[:, None]).to(out_ptr.dtype.element_ty)
-    tl.store(
-        out_ptr + (row * H + heads[:, None]) * DV + v_idx[None, :],
-        out_val,
-        mask=head_mask[:, None] & (v_idx[None, :] < DV),
-    )
+    out_fp32 = acc / normalizer[:, None]
+    out = out_fp32.to(out_ptr.dtype.element_ty)
+    offsets = (row * H + heads[:, None]) * DV + v_idx[None, :]
+    mask = head_mask[:, None] & (v_idx[None, :] < DV)
+    tl.store(out_ptr + offsets, out, mask=mask)
+    if HAS_RESIDUAL:
+        # A dominant key makes dP and delta nearly equal, so rounding delta can dominate their difference.
+        tl.store(residual_ptr + offsets, out_fp32 - out.to(tl.float32), mask=mask)
     tl.store(
         lse_ptr + row * H + heads,
         tl.where(denominator > 0.0, maximum + tl.log(normalizer), 0.0),
@@ -211,6 +215,7 @@ def _indexed_backward_kernel(
     v_ptr: tl.tensor,
     idx_ptr: tl.tensor,
     out_ptr: tl.tensor,
+    residual_ptr: tl.tensor,
     lse_ptr: tl.tensor,
     grad_ptr: tl.tensor,
     dq_ptr: tl.tensor,
@@ -252,6 +257,7 @@ def _indexed_backward_kernel(
     DV: tl.constexpr,
     BV: tl.constexpr,
     TILE: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     USE_IEEE: tl.constexpr,
     COMPUTE_DQ: tl.constexpr,
@@ -284,8 +290,11 @@ def _indexed_backward_kernel(
         q_hi = tl.load(q_base + (D_HEAD + d_hi[None, :]) * sq_d, mask=q_hi_mask, other=0.0)
 
     grad = tl.load(grad_ptr + batch * sg_b + query * sg_s + heads[:, None] * sg_h + v_idx[None, :] * sg_d, v_mask, 0.0)
-    out = tl.load(out_ptr + (row * H + heads[:, None]) * DV + v_idx[None, :], mask=v_mask, other=0.0)
-    delta = tl.sum(grad.to(tl.float32) * out.to(tl.float32), axis=1)
+    offsets = (row * H + heads[:, None]) * DV + v_idx[None, :]
+    out = tl.load(out_ptr + offsets, mask=v_mask, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        out += tl.load(residual_ptr + offsets, mask=v_mask, other=0.0).to(tl.float32)
+    delta = tl.sum(grad.to(tl.float32) * out, axis=1)
     lse = tl.load(lse_ptr + row * H + heads, mask=head_mask, other=0.0)
 
     idx_row = idx_ptr + batch * si_b + query * si_s + kv_head * si_h
@@ -358,7 +367,9 @@ def indexed_attention_forward(
     v: torch.Tensor,
     indices: torch.Tensor,
     scale: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    save_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Computes the forward pass of token-indexed sparse attention.
 
     Args:
@@ -368,10 +379,12 @@ def indexed_attention_forward(
         indices: Selected key positions per query. Values outside ``[0, seq_k)`` are masked out.
             Shape: ``(batch, seq_q, count)`` or ``(batch, seq_q, kv_heads, count)``.
         scale: Attention logit scale.
+        save_residual: Whether to save the output rounding residual for backward.
 
     Returns:
-        Tuple ``(out, lse)`` where ``out`` has shape ``(batch, seq_q, heads, v_head_dim)`` with
-        the dtype of ``q``, and ``lse`` has shape ``(batch, seq_q, heads)`` in fp32.
+        Tuple ``(out, lse, residual)``. ``out`` has the dtype of ``q`` and shape ``(batch, seq_q, heads, v_head_dim)``.
+        ``lse`` has shape ``(batch, seq_q, heads)`` in fp32. The residual has the shape and dtype of ``out``.
+        It is ``None`` if disabled or the forward pass skips the kernel.
     """
     batch, seq_q, heads, head_dim = q.shape
     _, seq_k, kv_heads, _ = k.shape
@@ -381,9 +394,10 @@ def indexed_attention_forward(
     if batch == 0 or seq_q == 0 or seq_k == 0 or count == 0:
         out = torch.zeros((batch, seq_q, heads, v_head_dim), device=q.device, dtype=q.dtype)
         lse = torch.zeros((batch, seq_q, heads), device=q.device, dtype=torch.float32)
-        return out, lse
+        return out, lse, None
 
     out = torch.empty((batch, seq_q, heads, v_head_dim), device=q.device, dtype=q.dtype)
+    residual = torch.empty_like(out) if save_residual else None
     lse = torch.empty((batch, seq_q, heads), device=q.device, dtype=torch.float32)
 
     group = heads // kv_heads
@@ -401,6 +415,7 @@ def indexed_attention_forward(
             v,
             indices,
             out,
+            ptr_or_fallback(residual, out),
             lse,
             seq_q,
             seq_k,
@@ -423,10 +438,11 @@ def indexed_attention_forward(
             DV=v_head_dim,
             BV=bv,
             TILE=_TILE_KEYS,
+            HAS_RESIDUAL=residual is not None,
             USE_IEEE=q.dtype == torch.float32,
             **launch_options(num_warps),
         )
-    return out, lse
+    return out, lse, residual
 
 
 def indexed_attention_backward(
@@ -439,6 +455,7 @@ def indexed_attention_backward(
     lse: torch.Tensor,
     scale: float,
     *,
+    residual: torch.Tensor | None,
     compute_grad_q: bool = True,
     compute_grad_k: bool = True,
     compute_grad_v: bool = True,
@@ -454,6 +471,7 @@ def indexed_attention_backward(
         out: Forward output tensor. Shape: ``(batch, seq_q, heads, v_head_dim)``.
         lse: Forward log-sum-exp tensor in fp32. Shape: ``(batch, seq_q, heads)``.
         scale: Attention logit scale.
+        residual: Output rounding residual from ``indexed_attention_forward()``, or ``None``.
         compute_grad_q: Whether to compute the gradient with respect to ``q``.
         compute_grad_k: Whether to compute the gradient with respect to ``k``.
         compute_grad_v: Whether to compute the gradient with respect to ``v``.
@@ -505,6 +523,7 @@ def indexed_attention_backward(
             v,
             indices,
             out,
+            ptr_or_fallback(residual, out),
             lse,
             grad_output,
             dq_arg,
@@ -534,6 +553,7 @@ def indexed_attention_backward(
             DV=v_head_dim,
             BV=bv,
             TILE=_TILE_KEYS,
+            HAS_RESIDUAL=residual is not None,
             INTERLEAVE=_BWD_INTERLEAVE,
             USE_IEEE=q.dtype == torch.float32,
             COMPUTE_DQ=compute_grad_q,

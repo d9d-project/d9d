@@ -13,7 +13,8 @@
 
 *   **Online softmax over gathered keys**: `indexed_attention` and `compressed_attention` stream over tiles of selected keys in fp32 without materializing `(seq_len, seq_len)` score matrices or concatenating local and compressed KV tensors.
 *   **Split head dimensions**: `indexed_attention` and `selected_dots` split non-power-of-two head dimensions above 256 (such as 576 in absorbed MLA) into two power-of-two tiles so register usage stays bounded without padding to 1024.
-*   **Autograd and split backward**: The backward passes of `indexed_attention`, `selected_dots` and `compressed_attention` scatter key/value gradients into fp32 buffers with relaxed atomic adds. `compressed_attention` checks [`d9d-autograd`](../autograd/split_backward.md) directions to separate activation gradients from the `sink` weight gradient.
+*   **Autograd and split backward**: The backward passes of `indexed_attention`, `selected_dots` and `compressed_attention` scatter key/value gradients into fp32 buffers with relaxed atomic adds. `indexed_attention` computes query, key and value gradients only in the input phase. `compressed_attention` checks [`d9d-autograd`](../autograd/split_backward.md) directions to separate activation gradients from the `sink` weight gradient.
+*   **bf16 precision**: When queries or keys need gradients, `indexed_attention` saves the rounding residual of the output. This costs two bytes per output element and reduces gradient error when one key dominates.
 
 ## Limits
 
