@@ -3,7 +3,6 @@ from contextlib import nullcontext
 from itertools import pairwise
 
 import torch
-import torch.nn.functional as F
 from d9d_kernel.sparse_attention import block_max_scores, selected_dots
 from torch import nn
 
@@ -11,7 +10,7 @@ from ...late_init import ModuleLateInit
 from ...positional import RotaryEmbeddingStyle
 from ..sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from ..types import VarlenMetadata
-from .attend import chunk_size_for, detached_projections, run_chunked_loss, sparse_attend
+from .attend import chunk_size_for, detached_projections, kl_divergence_from_target, run_chunked_loss, sparse_attend
 from .projections import GroupedQueryProjections
 from .types import IndexRouting, SparseAttentionOutput
 
@@ -23,7 +22,7 @@ def _select_doc_blocks(
     num_blocks: int,
 ) -> torch.Tensor:
     batch, doc_len, kv_heads, _ = iq_doc.shape
-    total_blocks = math.ceil(doc_len / block_size) if doc_len > 0 else 0
+    total_blocks = math.ceil(doc_len / block_size)
     count = min(num_blocks, total_blocks)
     if batch == 0 or doc_len == 0 or count == 0:
         return torch.empty((batch, doc_len, kv_heads, 0), device=iq_doc.device, dtype=torch.int32)
@@ -50,15 +49,15 @@ def _select_doc_blocks(
 
 
 def _expand_doc_block_tokens(block_ids: torch.Tensor, block_size: int, doc_offset: int) -> torch.Tensor:
-    batch, doc_len, kv_heads, sel_blocks = block_ids.shape
-    if sel_blocks == 0:
+    batch, doc_len, kv_heads, selected_blocks = block_ids.shape
+    if selected_blocks == 0:
         return torch.empty((batch, doc_len, kv_heads, 0), device=block_ids.device, dtype=torch.int32)
     offsets = torch.arange(block_size, device=block_ids.device, dtype=torch.int32)
     abs_tokens = (block_ids.unsqueeze(-1) * block_size + doc_offset + offsets).masked_fill(
         block_ids.unsqueeze(-1) < 0, -1
     )
     abs_pos = torch.arange(doc_offset, doc_offset + doc_len, device=block_ids.device, dtype=torch.int32)
-    flat = abs_tokens.reshape(batch, doc_len, kv_heads, sel_blocks * block_size)
+    flat = abs_tokens.reshape(batch, doc_len, kv_heads, selected_blocks * block_size)
     return flat.masked_fill(flat > abs_pos[None, :, None, None], -1)
 
 
@@ -127,24 +126,19 @@ class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):
         iq: torch.Tensor,
         ik: torch.Tensor,
         varlen: VarlenMetadata | None,
-        longest: int,
     ) -> torch.Tensor:
         seq_len = iq.shape[1]
         cuts = [0, seq_len] if varlen is None else varlen.cu_seqlens.tolist()
-        width_tokens = min(self._num_blocks, math.ceil(longest / self._block_size)) * self._block_size
-        parts: list[torch.Tensor] = []
+        # Sparse routing runs only when the longest document exceeds the full block budget.
+        width = self._num_blocks * self._block_size
+        indices = torch.full((iq.shape[0], seq_len, self._kv_heads, width), -1, device=iq.device, dtype=torch.int32)
         for doc_start, doc_end in pairwise(cuts):
             doc_blocks = _select_doc_blocks(
                 iq[:, doc_start:doc_end], ik[:, doc_start:doc_end], self._block_size, self._num_blocks
             )
             doc_tokens = _expand_doc_block_tokens(doc_blocks, self._block_size, doc_start)
-            pad_len = width_tokens - doc_tokens.shape[-1]
-            if pad_len > 0:
-                doc_tokens = F.pad(doc_tokens, (0, pad_len), value=-1)
-            parts.append(doc_tokens)
-        if not parts:
-            return torch.empty((iq.shape[0], 0, self._kv_heads, 0), device=iq.device, dtype=torch.int32)
-        return torch.cat(parts, dim=1)
+            indices[:, doc_start:doc_end, :, : doc_tokens.shape[-1]] = doc_tokens
+        return indices
 
     def route(
         self,
@@ -179,7 +173,7 @@ class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):
         if not sparse:
             return IndexRouting(indices=None, state=state, is_warmup=not select)
 
-        token_ids = self._route_documents(iq.detach(), ik.detach(), varlen, longest)
+        token_ids = self._route_documents(iq.detach(), ik.detach(), varlen)
         return IndexRouting(indices=token_ids, state=state, is_warmup=False)
 
     def _sparse_kl(
@@ -199,7 +193,7 @@ class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):
             return iq.flatten()[:0].float().sum() + ik.flatten()[:0].float().sum()
 
         index_scale = self._head_dim**-0.5
-        ik_exp = ik.unsqueeze(2).expand(-1, -1, kv_heads, -1)
+        group_keys = ik.unsqueeze(2).expand(-1, -1, kv_heads, -1)
         chunk = chunk_size_for(batch, heads * count)
 
         def _chunk(start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor) -> torch.Tensor:
@@ -207,14 +201,15 @@ class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):
                 ids = token_ids[:, start:end]
                 invalid = (ids < 0) | (ids >= seq_len)
                 with torch.no_grad():
-                    t_dots = selected_dots(teacher_q[:, start:end], teacher_k, ids) * attention_scale
-                    t_logits = t_dots.unflatten(2, (kv_heads, group)).masked_fill(invalid.unsqueeze(3), -torch.inf)
-                    target = t_logits.softmax(dim=-1).mean(dim=3)
-                s_dots = selected_dots(q_all[:, start:end], k_all, ids) * index_scale
-                log_p = s_dots.masked_fill(invalid, -torch.inf).log_softmax(dim=-1)
-                return (torch.special.xlogy(target, target) - target * log_p.masked_fill(target.eq(0), 0.0)).sum()
+                    teacher_dots = selected_dots(teacher_q[:, start:end], teacher_k, ids) * attention_scale
+                    teacher_logits = teacher_dots.unflatten(2, (kv_heads, group)).masked_fill(
+                        invalid.unsqueeze(3), -torch.inf
+                    )
+                    target = teacher_logits.softmax(dim=-1).mean(dim=3)
+                student_logits = selected_dots(q_all[:, start:end], k_all, ids) * index_scale
+                return kl_divergence_from_target(student_logits.masked_fill(invalid, -torch.inf), target)
 
-        total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik_exp), iq.device)
+        total = run_chunked_loss(seq_len, chunk, _chunk, (iq, group_keys), iq.device)
         return total / (batch * seq_len * kv_heads)
 
     def _dense_kl(
@@ -243,12 +238,18 @@ class MiniMaxBlockIndexer(nn.Module, ModuleLateInit):
                 if seg_starts is not None:
                     mask = mask | (positions[None, :] < seg_starts[start:end, None])
                 with torch.no_grad():
-                    tq = teacher_q[:, start:end].float().unflatten(2, (kv_heads, group))
-                    t_logits = torch.einsum("brkgd,bskd->brkgs", tq, teacher_k.float()) * attention_scale
-                    target = t_logits.masked_fill(mask[None, :, None, None, :], -torch.inf).softmax(dim=-1).mean(dim=3)
-                s_logits = torch.einsum("brkd,bsd->brks", q_all[:, start:end].float(), k_all.float()) * index_scale
-                log_p = s_logits.masked_fill(mask[None, :, None, :], -torch.inf).log_softmax(dim=-1)
-                return (torch.special.xlogy(target, target) - target * log_p.masked_fill(target.eq(0), 0.0)).sum()
+                    teacher_queries = teacher_q[:, start:end].float().unflatten(2, (kv_heads, group))
+                    teacher_logits = (
+                        torch.einsum("brkgd,bskd->brkgs", teacher_queries, teacher_k.float()) * attention_scale
+                    )
+                    target = (
+                        teacher_logits.masked_fill(mask[None, :, None, None, :], -torch.inf).softmax(dim=-1).mean(dim=3)
+                    )
+                student_logits = (
+                    torch.einsum("brkd,bsd->brks", q_all[:, start:end].float(), k_all.float()) * index_scale
+                )
+                scores = student_logits.masked_fill(mask[None, :, None, :], -torch.inf)
+                return kl_divergence_from_target(scores, target)
 
         total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik), iq.device)
         return total / (batch * seq_len * kv_heads)
@@ -323,7 +324,6 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
             sdpa_backend: Configuration for the dense SDPA backend.
         """
         super().__init__()
-        self._scaling = head_dim**-0.5
         self.projections = GroupedQueryProjections(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
@@ -333,6 +333,7 @@ class MiniMaxSparseAttention(nn.Module, ModuleLateInit):
             rope_style=rope_style,
             rope_dim=rope_dim,
         )
+        self._scaling = head_dim**-0.5
         self.indexer = MiniMaxBlockIndexer(
             hidden_size=hidden_size,
             num_key_value_heads=num_key_value_heads,

@@ -87,8 +87,8 @@ def kl_divergence_from_target(student_scores: torch.Tensor, target: torch.Tensor
     """Sums the KL divergence from a teacher distribution to the student across query rows.
 
     Args:
-        student_scores: Student logits with masked entries set to ``-inf``. Shape: ``(batch, rows, count)``.
-        target: Detached teacher probabilities, all zero for empty rows. Shape: ``(batch, rows, count)``.
+        student_scores: Student logits with masked entries set to ``-inf``. Shape: ``(..., count)``.
+        target: Detached teacher probabilities, all zero for empty rows. Shape: ``(..., count)``.
 
     Returns:
         Scalar fp32 sum of KL divergences.
