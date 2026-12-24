@@ -81,6 +81,22 @@ def dot_fp32(lhs: tl.tensor, rhs: tl.tensor, use_ieee: tl.constexpr) -> tl.tenso
     return tl.dot(lhs, rhs)
 
 
+def index_strides(indices: torch.Tensor) -> tuple[int, int, int, int]:
+    """Returns strides for indexing a selection by batch, query, KV head and slot.
+
+    Args:
+        indices: Selected positions shared across KV heads or selected per head.
+
+    Returns:
+        Four strides, with a zero head stride for shared selections.
+    """
+    if indices.ndim == 3:
+        batch, query, slot = indices.stride()
+        return batch, query, 0, slot
+    batch, query, head, slot = indices.stride()
+    return batch, query, head, slot
+
+
 def launch_options(num_warps: int) -> dict[str, int]:
     """Builds Triton launch keyword arguments for a kernel call.
 

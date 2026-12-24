@@ -4,14 +4,7 @@ from d9d_kernel.sparse_attention import selected_dots
 from torch.testing import assert_close
 
 from d9d_kernel_dev.sparse_attention.reference_impl import selected_dots_torch
-
-
-def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype == torch.float32:
-        return 1e-4, 1e-4
-    if dtype == torch.float16:
-        return 2e-2, 2e-2
-    return 3e-2, 1e-1
+from d9d_kernel_dev.sparse_attention.tolerances import tolerances
 
 
 @pytest.mark.local
@@ -31,7 +24,6 @@ def test_selected_dots_matches_reference(
     head_dim: int,
     per_kv_head: bool,
 ) -> None:
-    torch.manual_seed(42)
     batch, seq_q, seq_k, count = 2, 19, 31, 13
     q = torch.randn(batch, seq_q, heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
     k = torch.randn(batch, seq_k, kv_heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
@@ -49,7 +41,7 @@ def test_selected_dots_matches_reference(
     out_ref = selected_dots_torch(q_ref, k_ref, idx)
     out_ref.backward(grad_scores)
 
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype, bf16_atol=1e-1)
     assert out.dtype == torch.float32
     assert torch.equal(out[:, 0], torch.zeros_like(out[:, 0]))
     assert_close(out, out_ref, rtol=rtol, atol=atol)
@@ -59,7 +51,6 @@ def test_selected_dots_matches_reference(
 
 @pytest.mark.local
 def test_selected_dots_non_contiguous_and_empty() -> None:
-    torch.manual_seed(3)
     q = torch.randn(1, 10, 4, 32, device="cuda", dtype=torch.bfloat16)[:, ::2].detach().requires_grad_()
     k = torch.randn(1, 12, 1, 32, device="cuda", dtype=torch.bfloat16)[:, ::2].detach().requires_grad_()
     idx = torch.randint(0, 6, (1, 5, 4), device="cuda", dtype=torch.int64)

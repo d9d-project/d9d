@@ -8,6 +8,7 @@ from .._common import (
     cast_optional,
     check_atomic_determinism,
     dot_fp32,
+    index_strides,
     launch_options,
     ptr_or_fallback,
     split_head_dim,
@@ -353,14 +354,6 @@ def _indexed_backward_kernel(
             tl.store(dq_base + (D_HEAD + d_hi[None, :]), dq_hi.to(dq_ptr.dtype.element_ty), mask=q_hi_mask)
 
 
-def _index_strides(indices: torch.Tensor) -> tuple[int, int, int, int]:
-    if indices.ndim == 3:
-        sb, ss, sc = indices.stride()
-        return sb, ss, 0, sc
-    sb, ss, sh, sc = indices.stride()
-    return sb, ss, sh, sc
-
-
 def indexed_attention_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -403,7 +396,6 @@ def indexed_attention_forward(
     group = heads // kv_heads
     d_head, bd_head, d_tail, bd_tail = split_head_dim(head_dim, max_dim=768)
     bv = max(16, triton.next_power_of_2(v_head_dim))
-    si_b, si_s, si_h, si_c = _index_strides(indices)
 
     head_tiles = kv_heads * triton.cdiv(group, _GROUP_HEADS)
     num_warps = 8 if max(bd_head, bv) >= 256 else 4
@@ -424,10 +416,7 @@ def indexed_attention_forward(
             *q.stride(),
             *k.stride(),
             *v.stride(),
-            si_b,
-            si_s,
-            si_h,
-            si_c,
+            *index_strides(indices),
             H=heads,
             GROUP=group,
             HEADS=_GROUP_HEADS,
@@ -508,7 +497,6 @@ def indexed_attention_backward(
     group = heads // kv_heads
     d_head, bd_head, d_tail, bd_tail = split_head_dim(head_dim, max_dim=768)
     bv = max(16, triton.next_power_of_2(v_head_dim))
-    si_b, si_s, si_h, si_c = _index_strides(indices)
     dq_arg = ptr_or_fallback(dq, q)
     dk_arg = ptr_or_fallback(dk_fp32, k)
     dv_arg = ptr_or_fallback(dv_fp32, v)
@@ -536,10 +524,7 @@ def indexed_attention_backward(
             *q.stride(),
             *k.stride(),
             *v.stride(),
-            si_b,
-            si_s,
-            si_h,
-            si_c,
+            *index_strides(indices),
             *grad_output.stride(),
             H=heads,
             KV_HEADS=kv_heads,

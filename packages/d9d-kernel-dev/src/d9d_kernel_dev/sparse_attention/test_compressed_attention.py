@@ -5,14 +5,7 @@ from d9d_kernel.sparse_attention import compressed_attention
 from torch.testing import assert_close
 
 from d9d_kernel_dev.sparse_attention.reference_impl import compressed_attention_torch
-
-
-def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype == torch.float32:
-        return 1e-4, 1e-4
-    if dtype == torch.float16:
-        return 2e-2, 2e-2
-    return 3e-2, 3e-2
+from d9d_kernel_dev.sparse_attention.tolerances import tolerances
 
 
 @pytest.mark.local
@@ -26,7 +19,6 @@ def test_compressed_attention_matches_reference(
     ratio: int,
     head_dim: int,
 ) -> None:
-    torch.manual_seed(42)
     batch, seq_len, heads = 2, 37, 8
     comp_len = seq_len // ratio
     q = torch.randn(batch, seq_len, heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
@@ -51,7 +43,7 @@ def test_compressed_attention_matches_reference(
     )
     out_ref.backward(grad_out)
 
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype)
     assert_close(out, out_ref, rtol=rtol, atol=atol)
     assert_close(q.grad, q_ref.grad, rtol=rtol, atol=atol)
     if window > 0:
@@ -64,46 +56,30 @@ def test_compressed_attention_matches_reference(
 
 
 @pytest.mark.local
-@pytest.mark.parametrize(
-    ("direction", "computes_inputs", "computes_sink"),
-    [(GradDirection.inputs, True, False), (GradDirection.weight, False, True)],
-)
-def test_compressed_attention_split_backward(
-    direction: GradDirection,
-    computes_inputs: bool,
-    computes_sink: bool,
-) -> None:
-    torch.manual_seed(9)
-    q = torch.randn(1, 20, 8, 64, device="cuda", dtype=torch.bfloat16)
-    local_kv = torch.randn(1, 20, 64, device="cuda", dtype=torch.bfloat16)
-    comp_kv = torch.randn(1, 5, 64, device="cuda", dtype=torch.bfloat16)
-    sink = torch.randn(8, device="cuda", dtype=torch.float32)
+@pytest.mark.parametrize("direction", [GradDirection.inputs, GradDirection.weight])
+def test_compressed_attention_split_backward(direction: GradDirection) -> None:
+    q = torch.randn(1, 20, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    local_kv = torch.randn(1, 20, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    comp_kv = torch.randn(1, 5, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    sink = torch.randn(8, device="cuda", dtype=torch.float32, requires_grad=True)
     grad_out = torch.randn_like(q)
 
-    q_full = q.clone().requires_grad_()
-    local_full = local_kv.clone().requires_grad_()
-    comp_full = comp_kv.clone().requires_grad_()
-    sink_full = sink.clone().requires_grad_()
-    compressed_attention(q_full, local_full, comp_full, sink_full, window=4, ratio=4).backward(grad_out)
-
-    q_k = q.clone().requires_grad_()
-    local_k = local_kv.clone().requires_grad_()
-    comp_k = comp_kv.clone().requires_grad_()
-    sink_k = sink.clone().requires_grad_()
-    out = compressed_attention(q_k, local_k, comp_k, sink_k, window=4, ratio=4)
+    out = compressed_attention(q, local_kv, comp_kv, sink, window=4, ratio=4)
     with GLOBAL_GRAD_CONTEXT.with_directions(direction):
         out.backward(grad_out)
 
-    assert (q_k.grad is not None) == computes_inputs
-    assert (local_k.grad is not None) == computes_inputs
-    assert (comp_k.grad is not None) == computes_inputs
-    assert (sink_k.grad is not None) == computes_sink
-    if computes_inputs:
-        assert_close(q_k.grad, q_full.grad)
-        assert_close(local_k.grad, local_full.grad)
-        assert_close(comp_k.grad, comp_full.grad)
-    if computes_sink:
-        assert_close(sink_k.grad, sink_full.grad)
+    reference = compressed_attention_torch(q, local_kv, comp_kv, sink, window=4, ratio=4)
+    rtol, atol = tolerances(q.dtype)
+    if direction == GradDirection.inputs:
+        expected = torch.autograd.grad(reference, (q, local_kv, comp_kv), grad_out)
+        assert_close((q.grad, local_kv.grad, comp_kv.grad), expected, rtol=rtol, atol=atol)
+        assert sink.grad is None
+    else:
+        (expected_sink,) = torch.autograd.grad(reference, sink, grad_out)
+        assert_close(sink.grad, expected_sink, rtol=rtol, atol=atol)
+        assert q.grad is None
+        assert local_kv.grad is None
+        assert comp_kv.grad is None
 
 
 @pytest.mark.local

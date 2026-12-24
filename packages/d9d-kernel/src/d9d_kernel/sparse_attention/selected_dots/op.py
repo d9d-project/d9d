@@ -8,6 +8,7 @@ from .._common import (
     cast_optional,
     check_atomic_determinism,
     dot_fp32,
+    index_strides,
     launch_options,
     ptr_or_fallback,
     split_head_dim,
@@ -215,14 +216,6 @@ def _selected_dots_backward_kernel(
             tl.store(dq_base + (D_HEAD + d_hi[None, :]) * sdq_d, dq_hi.to(dq_ptr.dtype.element_ty), mask=q_hi_mask)
 
 
-def _index_strides(indices: torch.Tensor) -> tuple[int, int, int, int]:
-    if indices.ndim == 3:
-        sb, ss, sc = indices.stride()
-        return sb, ss, 0, sc
-    sb, ss, sh, sc = indices.stride()
-    return sb, ss, sh, sc
-
-
 def selected_dots_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -250,7 +243,6 @@ def selected_dots_forward(
     group = heads // kv_heads
     tile_heads = max(_GROUP_HEADS, min(32, triton.next_power_of_2(group)))
     d_head, bd_head, d_tail, bd_tail = split_head_dim(head_dim, max_dim=768)
-    si_b, si_s, si_h, si_c = _index_strides(indices)
 
     grid = (seq_q, kv_heads * triton.cdiv(group, tile_heads), batch)
     with torch.cuda.device(q.device):
@@ -263,10 +255,7 @@ def selected_dots_forward(
             count,
             *q.stride(),
             *k.stride(),
-            si_b,
-            si_s,
-            si_h,
-            si_c,
+            *index_strides(indices),
             *out.stride(),
             GROUP=group,
             HEADS=tile_heads,
@@ -327,7 +316,6 @@ def selected_dots_backward(
     group = heads // kv_heads
     tile_heads = max(_GROUP_HEADS, min(32, triton.next_power_of_2(group)))
     d_head, bd_head, d_tail, bd_tail = split_head_dim(head_dim, max_dim=768)
-    si_b, si_s, si_h, si_c = _index_strides(indices)
     dq_target = ptr_or_fallback(dq, q)
 
     grid = (seq_q, kv_heads * triton.cdiv(group, tile_heads), batch)
@@ -343,10 +331,7 @@ def selected_dots_backward(
             count,
             *q.stride(),
             *k.stride(),
-            si_b,
-            si_s,
-            si_h,
-            si_c,
+            *index_strides(indices),
             *grad_scores.stride(),
             *dq_target.stride(),
             KV_HEADS=kv_heads,

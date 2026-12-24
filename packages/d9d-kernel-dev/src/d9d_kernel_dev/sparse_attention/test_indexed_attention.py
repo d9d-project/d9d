@@ -5,14 +5,7 @@ from d9d_kernel.sparse_attention import indexed_attention
 from torch.testing import assert_close
 
 from d9d_kernel_dev.sparse_attention.reference_impl import indexed_attention_torch
-
-
-def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype == torch.float32:
-        return 1e-4, 1e-4
-    if dtype == torch.float16:
-        return 2e-2, 2e-2
-    return 3e-2, 3e-2
+from d9d_kernel_dev.sparse_attention.tolerances import tolerances
 
 
 def _random_indices(batch: int, seq_q: int, seq_k: int, count: int, kv_heads: int | None, device: str) -> torch.Tensor:
@@ -45,7 +38,6 @@ def test_indexed_attention_matches_reference(
     v_head_dim: int,
     per_kv_head: bool,
 ) -> None:
-    torch.manual_seed(42)
     batch, seq_q, seq_k, count = 2, 23, 37, 19
     q = torch.randn(batch, seq_q, heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
     k = torch.randn(batch, seq_k, kv_heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
@@ -63,7 +55,7 @@ def test_indexed_attention_matches_reference(
     out_ref = indexed_attention_torch(q_ref, k_ref, v_ref, idx)
     out_ref.backward(grad_out)
 
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype)
     assert_close(out, out_ref, rtol=rtol, atol=atol)
     assert torch.equal(out[:, 0], torch.zeros_like(out[:, 0]))
     assert_close(q.grad, q_ref.grad, rtol=rtol, atol=atol)
@@ -73,7 +65,6 @@ def test_indexed_attention_matches_reference(
 
 @pytest.mark.local
 def test_indexed_attention_shared_value_prefix_and_strided() -> None:
-    torch.manual_seed(7)
     batch, seq, heads, dim, v_dim = 1, 17, 16, 576, 512
     q_full = torch.randn(batch, seq * 2, heads, dim, device="cuda", dtype=torch.bfloat16)
     q = q_full[:, ::2].detach().requires_grad_()
@@ -128,8 +119,9 @@ def test_indexed_attention_split_backward(direction: GradDirection) -> None:
         out.backward(grad_out)
 
     if direction == GradDirection.inputs:
-        expected = torch.autograd.grad(indexed_attention(q, k, v, idx), (q, k, v), grad_out)
-        assert_close((q.grad, k.grad, v.grad), expected)
+        expected = torch.autograd.grad(indexed_attention_torch(q, k, v, idx), (q, k, v), grad_out)
+        rtol, atol = tolerances(q.dtype)
+        assert_close((q.grad, k.grad, v.grad), expected, rtol=rtol, atol=atol)
     else:
         assert q.grad is None
         assert k.grad is None
@@ -151,18 +143,23 @@ def test_indexed_attention_bf16_dominant_key() -> None:
 
 
 @pytest.mark.local
-def test_indexed_attention_partial_requires_grad() -> None:
-    torch.manual_seed(11)
-    q = torch.randn(1, 9, 8, 32, device="cuda", dtype=torch.float32, requires_grad=True)
-    k = torch.randn(1, 12, 2, 32, device="cuda", dtype=torch.float32, requires_grad=False)
-    v = torch.randn(1, 12, 2, 32, device="cuda", dtype=torch.float32, requires_grad=False)
+@pytest.mark.parametrize("input_name", ["q", "k", "v"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_indexed_attention_partial_requires_grad(input_name: str, dtype: torch.dtype) -> None:
+    q = torch.randn(1, 9, 8, 32, device="cuda", dtype=dtype, requires_grad=input_name == "q")
+    k = torch.randn(1, 12, 2, 32, device="cuda", dtype=dtype, requires_grad=input_name == "k")
+    v = torch.randn_like(k, requires_grad=input_name == "v")
     idx = _random_indices(1, 9, 12, 6, None, "cuda")
 
-    out = indexed_attention(q, k, v, idx)
-    out.sum().backward()
-    assert q.grad is not None
-    assert k.grad is None
-    assert v.grad is None
+    indexed_attention(q, k, v, idx).sum().backward()
+    reference = indexed_attention_torch(q, k, v, idx)
+    rtol, atol = tolerances(dtype)
+    for tensor in (q, k, v):
+        if tensor.requires_grad:
+            (expected,) = torch.autograd.grad(reference.sum(), tensor)
+            assert_close(tensor.grad, expected, rtol=rtol, atol=atol)
+        else:
+            assert tensor.grad is None
 
 
 @pytest.mark.local

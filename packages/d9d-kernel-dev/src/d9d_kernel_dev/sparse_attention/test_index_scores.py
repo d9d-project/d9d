@@ -8,21 +8,13 @@ from d9d_kernel_dev.sparse_attention.reference_impl import (
     block_relu_scores_torch,
     lightning_index_scores_torch,
 )
-
-
-def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
-    if dtype == torch.float32:
-        return 1e-4, 1e-4
-    if dtype == torch.float16:
-        return 2e-2, 2e-2
-    return 3e-2, 3e-2
+from d9d_kernel_dev.sparse_attention.tolerances import tolerances
 
 
 @pytest.mark.local
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(("heads", "ratio"), [(4, 1), (32, 1), (4, 4)])
 def test_lightning_index_scores_matches_reference(dtype: torch.dtype, heads: int, ratio: int) -> None:
-    torch.manual_seed(42)
     batch, seq_q, dim = 2, 41, 64
     seq_k = seq_q // ratio
     q = torch.randn(batch, seq_q, heads, dim, device="cuda", dtype=dtype)
@@ -31,13 +23,12 @@ def test_lightning_index_scores_matches_reference(dtype: torch.dtype, heads: int
 
     out = lightning_index_scores(q, k, w, start=7, rows=25, width=max(1, seq_k - 2), ratio=ratio)
     ref = lightning_index_scores_torch(q, k, w, start=7, rows=25, width=max(1, seq_k - 2), ratio=ratio)
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype)
     assert_close(out, ref, rtol=rtol, atol=atol)
 
 
 @pytest.mark.local
 def test_lightning_index_scores_strided_and_nan_propagation() -> None:
-    torch.manual_seed(5)
     q = torch.randn(1, 20, 4, 32, device="cuda", dtype=torch.bfloat16)[:, ::2]
     k = torch.randn(1, 20, 32, device="cuda", dtype=torch.bfloat16)[:, ::2]
     w = torch.ones(1, 20, 4, device="cuda", dtype=torch.bfloat16)[:, ::2]
@@ -54,7 +45,6 @@ def test_lightning_index_scores_strided_and_nan_propagation() -> None:
 @pytest.mark.local
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_block_relu_scores_matches_reference(dtype: torch.dtype) -> None:
-    torch.manual_seed(42)
     batch, seq_q, blocks, heads, dim = 2, 35, 19, 4, 64
     q = torch.randn(batch, seq_q, heads, dim, device="cuda", dtype=dtype)
     k = torch.randn(batch, blocks, dim, device="cuda", dtype=dtype)
@@ -63,7 +53,7 @@ def test_block_relu_scores_matches_reference(dtype: torch.dtype) -> None:
 
     out = block_relu_scores(q, k, lo, hi, start=5, rows=21, width=blocks - 2)
     ref = block_relu_scores_torch(q, k, lo, hi, start=5, rows=21, width=blocks - 2)
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype)
     assert_close(out, ref, rtol=rtol, atol=atol)
 
 
@@ -83,14 +73,13 @@ def test_block_relu_scores_nan_propagation() -> None:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("block_size", [16, 48, 128])
 def test_block_max_scores_matches_reference(dtype: torch.dtype, block_size: int) -> None:
-    torch.manual_seed(42)
     batch, seq, heads, dim = 2, 180, 3, 64
     q = torch.randn(batch, seq, heads, dim, device="cuda", dtype=dtype)
     k = torch.randn(batch, seq, dim, device="cuda", dtype=dtype)
 
     out = block_max_scores(q, k, block_size, start=17, rows=140)
     ref = block_max_scores_torch(q, k, block_size, start=17, rows=140)
-    rtol, atol = _tolerances(dtype)
+    rtol, atol = tolerances(dtype)
     assert_close(out, ref, rtol=rtol, atol=atol)
 
 
