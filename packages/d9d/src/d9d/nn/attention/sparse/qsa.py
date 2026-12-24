@@ -2,16 +2,14 @@ from contextlib import nullcontext
 from typing import Literal, overload
 
 import torch
-import torch.nn.functional as F
-from d9d_kernel.sparse_attention import block_relu_scores, selected_dots
+from d9d_kernel.sparse_attention import block_relu_scores, indexed_attention, selected_dots
 from torch import nn
 
 from ...late_init import ModuleLateInit
 from ...normalization import RMSNorm
 from ...positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
-from ..sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from ..types import VarlenMetadata
-from .attend import chunk_size_for, detached_projections, run_chunked_loss, sparse_attend
+from .attend import chunk_size_for, detached_projections, kl_divergence_from_target, run_chunked_loss
 from .microblocks import MICROBLOCK_SIZE, Microblocks
 from .projections import GroupedQueryProjections
 from .types import IndexRouting, SparseAttentionOutput
@@ -26,10 +24,10 @@ def _select_microblocks(
     batch, seq_len, _, _ = q.shape
     total_blocks = layout.num_blocks
     count = min(num_blocks_budget, total_blocks)
-    if batch == 0 or seq_len == 0 or count == 0:
-        return torch.full((batch, seq_len, count), -1, device=q.device, dtype=torch.int32)
-
     out = torch.full((batch, seq_len, count), -1, device=q.device, dtype=torch.int32)
+    if batch == 0 or seq_len == 0 or count == 0:
+        return out
+
     chunk = chunk_size_for(batch, total_blocks)
 
     for start in range(0, seq_len, chunk):
@@ -100,8 +98,8 @@ class QwenBlockIndexer(nn.Module, ModuleLateInit):
         cos_t = cos.to(states.dtype)
         sin_t = sin.to(states.dtype)
         if self._nope_dim > 0:
-            r, n = states.split([self._rope_dim, self._nope_dim], dim=-1)
-            return torch.cat([self.rope.rotate(r, cos_t, sin_t), n], dim=-1)
+            rotary, unrotated = states.split([self._rope_dim, self._nope_dim], dim=-1)
+            return torch.cat([self.rope.rotate(rotary, cos_t, sin_t), unrotated], dim=-1)
         return self.rope.rotate(states, cos_t, sin_t)
 
     def forward(
@@ -125,16 +123,12 @@ class QwenBlockIndexer(nn.Module, ModuleLateInit):
         q = self.q_norm(self.q_proj(hidden_states).unflatten(-1, (self._num_heads, self._head_dim)))
         q = self._rotate(q, cos, sin).contiguous()
 
-        k_tok = self.k_proj(hidden_states)
-        if layout.num_blocks == 0:
-            k_blocks = k_tok.new_empty((hidden_states.shape[0], 0, self._head_dim))
-            return q, k_blocks
-
-        members = layout.members()
-        pooled = k_tok[:, members].float().mean(dim=2).to(k_tok.dtype)
+        # Keep the key projection and normalization in the graph even on ranks with no complete blocks.
+        token_keys = self.k_proj(hidden_states)
+        pooled = token_keys[:, layout.members()].float().mean(dim=2).to(token_keys.dtype)
         pooled = self.k_norm(pooled).unsqueeze(2)
-        starts_long = layout.starts.to(torch.int64)
-        k_blocks = self._rotate(pooled, cos[:, starts_long], sin[:, starts_long]).squeeze(2).contiguous()
+        starts = layout.starts.to(torch.int64)
+        k_blocks = self._rotate(pooled, cos[:, starts], sin[:, starts]).squeeze(2).contiguous()
         return q, k_blocks
 
     def route(
@@ -182,31 +176,31 @@ class QwenBlockIndexer(nn.Module, ModuleLateInit):
         attention_scale: float,
     ) -> torch.Tensor:
         batch, seq_len, teacher_heads, _ = teacher_q.shape
-        num_sel = blocks.shape[-1]
-        if batch == 0 or seq_len == 0 or num_sel == 0:
+        num_selected = blocks.shape[-1]
+        if batch == 0 or seq_len == 0 or num_selected == 0:
             return iq.flatten()[:0].float().sum() + ik.flatten()[:0].float().sum()
 
-        per_query = max(teacher_heads, self._num_heads) * (num_sel * MICROBLOCK_SIZE + 3)
+        per_query = max(teacher_heads, self._num_heads) * token_ids.shape[-1]
         chunk = chunk_size_for(batch, per_query)
-        ik_4d = ik.unsqueeze(2)
 
         def _chunk(start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor) -> torch.Tensor:
             with torch.autocast(device_type=q_all.device.type, enabled=False):
-                ids = blocks[:, start:end]
-                tok = token_ids[:, start:end]
+                block_ids = blocks[:, start:end]
+                tokens = token_ids[:, start:end]
                 with torch.no_grad():
-                    t_dots = selected_dots(teacher_q[:, start:end], teacher_k, tok) * attention_scale
-                    t_logits = t_dots.masked_fill(tok[:, :, None, :] < 0, -torch.inf)
-                    log_head_avg = t_logits.log_softmax(dim=-1).logsumexp(dim=2)
-                    blk_log = log_head_avg[..., : num_sel * MICROBLOCK_SIZE].unflatten(-1, (num_sel, MICROBLOCK_SIZE))
-                    blk_max = blk_log.amax(dim=-1)
-                    empty = (ids < 0).all(dim=-1, keepdim=True)
-                    target = blk_max.masked_fill(empty, 0.0).softmax(dim=-1).masked_fill(empty, 0.0)
-                s_scores = selected_dots(q_all[:, start:end], k_all, ids).relu().sum(dim=2)
-                log_p = s_scores.masked_fill(ids < 0, -torch.inf).masked_fill(empty, 0.0).log_softmax(dim=-1)
-                return (torch.special.xlogy(target, target) - target * log_p.masked_fill(target.eq(0), 0.0)).sum()
+                    logits = selected_dots(teacher_q[:, start:end], teacher_k, tokens) * attention_scale
+                    logits = logits.masked_fill(tokens[:, :, None, :] < 0, -torch.inf)
+                    # The head count cancels when we normalize over complete blocks.
+                    token_log_mass = logits.log_softmax(dim=-1).logsumexp(dim=2)
+                    complete = token_log_mass[..., : num_selected * MICROBLOCK_SIZE]
+                    block_scores = complete.unflatten(-1, (num_selected, MICROBLOCK_SIZE)).amax(dim=-1)
+                    empty = (block_ids < 0).all(dim=-1, keepdim=True)
+                    target = block_scores.masked_fill(empty, 0.0).softmax(dim=-1).masked_fill(empty, 0.0)
 
-        total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik_4d), iq.device)
+                scores = selected_dots(q_all[:, start:end], k_all, block_ids).relu().sum(dim=2)
+                return kl_divergence_from_target(scores.masked_fill(block_ids < 0, -torch.inf), target)
+
+        total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik.unsqueeze(2)), iq.device)
         return total / (batch * seq_len)
 
     def _dense_kl(
@@ -227,33 +221,33 @@ class QwenBlockIndexer(nn.Module, ModuleLateInit):
         groups = teacher_heads // kv_heads
         seg_starts = None if varlen is None else varlen.segment_bounds(seq_len)[0]
         positions = torch.arange(seq_len, device=iq.device)
-        blk_cols = torch.arange(layout.num_blocks, device=iq.device)
+        block_ids = torch.arange(layout.num_blocks, device=iq.device)
         block_tokens = layout.members().reshape(-1)
         chunk = chunk_size_for(batch, max(teacher_heads, self._num_heads) * seq_len)
 
         def _chunk(start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor) -> torch.Tensor:
             with torch.autocast(device_type=q_all.device.type, enabled=False):
                 with torch.no_grad():
-                    causal = positions[None, :] > positions[start:end, None]
+                    masked = positions[None, :] > positions[start:end, None]
                     if seg_starts is not None:
-                        causal = causal | (positions[None, :] < seg_starts[start:end, None])
-                    tq = teacher_q[:, start:end].float().unflatten(2, (kv_heads, groups))
-                    logits = torch.einsum("brkgd,bskd->bkgrs", tq, teacher_k.float()).flatten(1, 2) * attention_scale
-                    probs = logits.masked_fill(causal[None, None], -torch.inf).softmax(dim=-1).mean(dim=1)
-                    blk_probs = (
+                        masked = masked | (positions[None, :] < seg_starts[start:end, None])
+                    teacher_queries = teacher_q[:, start:end].float().unflatten(2, (kv_heads, groups))
+                    logits = torch.einsum("brkgd,bskd->bkgrs", teacher_queries, teacher_k.float()).flatten(1, 2)
+                    logits = logits * attention_scale
+                    probs = logits.masked_fill(masked[None, None], -torch.inf).softmax(dim=-1).mean(dim=1)
+                    block_probs = (
                         probs[..., block_tokens].unflatten(-1, (layout.num_blocks, MICROBLOCK_SIZE)).amax(dim=-1)
                     )
-                    valid = (blk_cols[None, :] >= layout.lo[start:end, None]) & (
-                        blk_cols[None, :] < layout.hi[start:end, None]
+                    valid = (block_ids[None, :] >= layout.lo[start:end, None]) & (
+                        block_ids[None, :] < layout.hi[start:end, None]
                     )
-                    blk_probs = blk_probs.masked_fill(~valid.unsqueeze(0), 0.0)
-                    denom = blk_probs.sum(dim=-1, keepdim=True)
-                    target = blk_probs / denom.where(denom > 0.0, 1.0)
-                s_dots = torch.einsum("brhd,bkd->brhk", q_all[:, start:end].float(), k_all.float())
-                s_scores = F.relu(s_dots).sum(dim=2).masked_fill(~valid.unsqueeze(0), -torch.inf)
-                empty = ~valid.any(dim=-1, keepdim=True).unsqueeze(0)
-                log_p = s_scores.masked_fill(empty, 0.0).log_softmax(dim=-1).masked_fill(target.eq(0), 0.0)
-                return (torch.special.xlogy(target, target) - target * log_p).sum()
+                    block_probs = block_probs.masked_fill(~valid.unsqueeze(0), 0.0)
+                    denom = block_probs.sum(dim=-1, keepdim=True)
+                    target = block_probs / denom.where(denom > 0.0, 1.0)
+
+                student_dots = torch.einsum("brhd,bkd->brhk", q_all[:, start:end].float(), k_all.float())
+                scores = student_dots.relu().sum(dim=2).masked_fill(~valid.unsqueeze(0), -torch.inf)
+                return kl_divergence_from_target(scores, target)
 
         total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik), iq.device)
         return total / (batch * seq_len)
@@ -314,7 +308,6 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
         qk_norm_eps: float | None = None,
         index_norm_eps: float = 1e-6,
         enable_output_gate: bool = True,
-        sdpa_backend: AnySdpaBackendConfig | None = None,
     ) -> None:
         """Constructs the ``QwenSparseAttention`` object.
 
@@ -332,7 +325,6 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
             qk_norm_eps: Epsilon for optional attention Q and K RMSNorm.
             index_norm_eps: Epsilon for the indexer Q and K RMSNorm.
             enable_output_gate: If ``True``, enables sigmoid output gating.
-            sdpa_backend: Configuration for the dense SDPA backend.
 
         Raises:
             ValueError: If ``token_budget`` is not a positive multiple of 4 or any dimension is invalid.
@@ -345,12 +337,10 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
                 f"head_dim ({head_dim}), index_n_heads ({index_n_heads}) and index_head_dim ({index_head_dim}) "
                 "must be positive."
             )
-        actual_rope_dim = min(head_dim, index_head_dim) if rope_dim is None else rope_dim
-        if actual_rope_dim < 0 or actual_rope_dim % 2 != 0 or actual_rope_dim > min(head_dim, index_head_dim):
-            raise ValueError(
-                f"rope_dim ({actual_rope_dim}) must be even and in [0, min(head_dim, index_head_dim) "
-                f"({min(head_dim, index_head_dim)})]."
-            )
+        max_rope_dim = min(head_dim, index_head_dim)
+        actual_rope_dim = max_rope_dim if rope_dim is None else rope_dim
+        if not 0 < actual_rope_dim <= max_rope_dim or actual_rope_dim % 2 != 0:
+            raise ValueError(f"rope_dim ({actual_rope_dim}) must be even and in (0, {max_rope_dim}].")
 
         self._scaling = head_dim**-0.5
         self.projections = GroupedQueryProjections(
@@ -375,7 +365,6 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
             nn.Linear(hidden_size, num_attention_heads * head_dim, bias=False) if enable_output_gate else None
         )
         self.o_proj = nn.Linear(num_attention_heads * head_dim, hidden_size, bias=False)
-        self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
 
     @overload
     def forward(
@@ -420,6 +409,9 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
         Returns:
             ``SparseAttentionOutput`` with ``output`` and optional ``indexer_loss``, or the scalar
             fp32 warm-up loss when ``indexer_warmup`` is ``True``.
+
+        Raises:
+            RuntimeError: If the indexer returns no token indices for sparse attention.
         """
         x_det = hidden_states.detach()
         rope_det = (position_embeddings[0].detach(), position_embeddings[1].detach())
@@ -430,8 +422,10 @@ class QwenSparseAttention(nn.Module, ModuleLateInit):
             return self.indexer.compute_loss(routing, q, k, self._scaling, varlen)
 
         routing = self.indexer.route(x_det, rope_det, varlen, need_state=return_indexer_loss, select=True)
+        if routing.indices is None:
+            raise RuntimeError("Qwen block selection did not return token indices.")
         q, k, v = self.projections(hidden_states, position_embeddings)
-        attn = sparse_attend(q, k, v, routing.indices, None, self._scaling, self.kernel).flatten(2)
+        attn = indexed_attention(q, k, v, routing.indices, self._scaling).flatten(2)
         if self.gate_proj is not None:
             attn = attn * torch.sigmoid(self.gate_proj(hidden_states))
         output = self.o_proj(attn)
