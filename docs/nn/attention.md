@@ -53,6 +53,15 @@ result = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=T
 out, kl = result.output, result.indexer_loss
 ```
 
+### Qwen Sparse Attention
+
+`QwenSparseAttention` routes each query to complete four-token microblocks within its document plus up to three trailing causal tokens from the current incomplete block. `token_budget` counts tokens in complete blocks (must be a positive multiple of 4).
+
+*   `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` with `output` and the mean block-level KL `indexer_loss`.
+*   `indexer_loss(...)` runs dense warm-up distillation against all complete blocks in each query's causal history.
+
+If every document in the batch has fewer than four tokens, attention uses only the causal tail. Both training modes produce zero loss and zero gradients for all indexer parameters.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:
