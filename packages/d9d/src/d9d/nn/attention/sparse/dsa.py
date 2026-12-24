@@ -338,19 +338,15 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             routing = routing._replace(
                 shape=(batch, seq),
                 cu_seqlens=None if varlen is None else varlen.cu_seqlens,
-                loss_fn=self.indexer.compute_loss if need_loss else None,
+                indexer=self.indexer if need_loss else None,
             )
-        if indexer_warmup:
-            loss = self.indexer.compute_loss(routing, proj.query, proj.key, self._scaling, varlen)
-            return (loss, routing) if return_routing else loss
+        loss = None
+        if need_loss:
+            loss = self.indexer.compute_loss(routing, proj.query.detach(), proj.key.detach(), self._scaling, varlen)
+            if indexer_warmup:
+                return (loss, routing) if return_routing else loss
 
         output = self.o_proj(_mla_attention(proj, routing.indices, varlen, self._scaling, self.kernel))
-
-        loss = (
-            self.indexer.compute_loss(routing, proj.query.detach(), proj.key.detach(), self._scaling, varlen)
-            if return_indexer_loss
-            else None
-        )
         return SparseAttentionOutput(output=output, indexer_loss=loss, routing=routing if return_routing else None)
 
     @overload
@@ -456,11 +452,10 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
         self.o_proj = nn.Linear(num_attention_heads * v_head_dim, hidden_size, bias=False)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
 
+    @staticmethod
     def _validate_routing(
-        self,
         routing: IndexRouting,
-        batch: int,
-        seq: int,
+        shape: tuple[int, int],
         varlen: VarlenMetadata | None,
         *,
         indexer_warmup: bool,
@@ -470,10 +465,8 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
                 f"Producer (is_warmup={routing.is_warmup}) and consumer (indexer_warmup={indexer_warmup}) "
                 "must use the same warm-up mode."
             )
-        if routing.shape != (batch, seq):
-            raise ValueError(
-                f"routing shape ({routing.shape}) does not match hidden_states batch/seq ({(batch, seq)})."
-            )
+        if routing.shape != shape:
+            raise ValueError(f"routing shape {routing.shape} does not match hidden_states batch/seq {shape}.")
         boundaries = None if varlen is None else varlen.cu_seqlens
         if routing.cu_seqlens is boundaries:
             return
@@ -535,27 +528,26 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
                 warm-up mode or required indexer state.
         """
         batch, seq, _ = hidden_states.shape
-        self._validate_routing(
-            routing,
-            batch,
-            seq,
-            varlen,
-            indexer_warmup=indexer_warmup,
-        )
-        if indexer_warmup:
-            with detached_projections(hidden_states.device):
-                proj = self.projections(hidden_states, position_embeddings, absorb=False)
-            return routing.compute_loss(proj.query, proj.key, self._scaling, varlen)
+        self._validate_routing(routing, (batch, seq), varlen, indexer_warmup=indexer_warmup)
+        need_loss = indexer_warmup or return_indexer_loss
+        indexer = routing.indexer if need_loss else None
+        if need_loss and (indexer is None or routing.state is None):
+            raise ValueError(
+                "routing does not carry differentiable indexer state. "
+                "Request return_indexer_loss=True (or warm-up) on the producing layer."
+            )
 
-        absorb = self._absorb_kv_projection and routing.indices is not None
-        proj = self.projections(hidden_states, position_embeddings, absorb=absorb)
+        absorb = not indexer_warmup and self._absorb_kv_projection and routing.indices is not None
+        with detached_projections(hidden_states.device) if indexer_warmup else nullcontext():
+            proj = self.projections(hidden_states, position_embeddings, absorb=absorb)
+
+        loss = None
+        if indexer is not None:
+            loss = indexer.compute_loss(routing, proj.query.detach(), proj.key.detach(), self._scaling, varlen)
+            if indexer_warmup:
+                return loss
+
         output = self.o_proj(_mla_attention(proj, routing.indices, varlen, self._scaling, self.kernel))
-
-        loss = (
-            routing.compute_loss(proj.query.detach(), proj.key.detach(), self._scaling, varlen)
-            if return_indexer_loss
-            else None
-        )
         return SparseAttentionOutput(output=output, indexer_loss=loss)
 
     def indexer_loss(

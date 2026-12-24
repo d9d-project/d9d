@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from typing import Any, NamedTuple, Protocol
 
 import torch
@@ -19,7 +18,7 @@ class IndexRouting(NamedTuple):
         is_warmup: Whether the routing corresponds to a dense warm-up pass.
         shape: ``(batch, seq_len)`` of the producing pass for consumer validation, or ``None``.
         cu_seqlens: Packed segment boundaries of the producer, or None for unpacked inputs.
-        loss_fn: Bound indexer loss function used by shared consumers.
+        indexer: Producer indexer for shared distillation. Omitted when no loss was requested.
     """
 
     indices: torch.Tensor | None
@@ -27,37 +26,7 @@ class IndexRouting(NamedTuple):
     is_warmup: bool = False
     shape: tuple[int, int] | None = None
     cu_seqlens: torch.Tensor | None = None
-    loss_fn: (
-        Callable[["IndexRouting", torch.Tensor, torch.Tensor, float, VarlenMetadata | None], torch.Tensor] | None
-    ) = None
-
-    def compute_loss(
-        self,
-        teacher_q: torch.Tensor,
-        teacher_k: torch.Tensor,
-        attention_scale: float,
-        varlen: VarlenMetadata | None,
-    ) -> torch.Tensor:
-        """Distills a consumer's detached teacher queries and keys into the producer's indexer.
-
-        Args:
-            teacher_q: Detached main-attention queries.
-            teacher_k: Detached main-attention keys.
-            attention_scale: Softmax scale of the consumer's main attention.
-            varlen: Segment boundaries of a concatenated row, or ``None``.
-
-        Returns:
-            Scalar fp32 KL divergence averaged over batch and query positions.
-
-        Raises:
-            ValueError: If this routing does not carry differentiable indexer state.
-        """
-        if self.state is None or self.loss_fn is None:
-            raise ValueError(
-                "routing does not carry differentiable indexer state. "
-                "Request return_indexer_loss=True (or warm-up) on the producing layer."
-            )
-        return self.loss_fn(self, teacher_q, teacher_k, attention_scale, varlen)
+    indexer: "SparseIndexer | None" = None
 
 
 class SparseAttentionOutput(NamedTuple):

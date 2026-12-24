@@ -136,8 +136,14 @@ def test_shared_mla_routing_matches_reference(top_k: int, packed: bool, absorb: 
     produced = pair.producer(x, rope, varlen, return_indexer_loss=True, return_routing=True)
     assert produced.routing is not None
     assert produced.indexer_loss is not None
+    assert produced.routing.indexer is pair.producer.indexer
     result = pair.consumer(y, rope, varlen, routing=produced.routing, return_indexer_loss=True)
     assert result.indexer_loss is not None
+    # A consumer can use the same selection without contributing another loss.
+    with torch.no_grad():
+        attention_only = pair.consumer(y, rope, varlen, routing=produced.routing)
+    assert attention_only.indexer_loss is None
+    torch.testing.assert_close(attention_only.output, result.output)
     expected, expected_kl = _consumer_reference(ref, x, y_ref, rope, lengths)
     tol = sdpa_tolerance_for(dtype)
     torch.testing.assert_close(result.output.float(), expected, atol=tol.atol, rtol=tol.rtol)
@@ -177,6 +183,7 @@ def test_shared_mla_warmup_only_updates_producer_indexer(q_lora_rank: int | None
     rope = _make_rope(1, 16, 8, x.dtype)
     varlen = build_varlen([6, 10], device="cuda")
     producer_loss, routing = pair.producer.indexer_loss(x, rope, varlen, return_routing=True)
+    assert routing.indexer is pair.producer.indexer
     consumer_loss = pair.consumer.indexer_loss(y, rope, varlen, routing=routing)
     (producer_loss + consumer_loss).backward()
     assert x.grad is None
@@ -198,6 +205,7 @@ def test_shared_mla_inference_validates_routing() -> None:
     routing = pair.producer(x, rope, varlen, return_routing=True).routing
     assert routing is not None
     assert routing.state is None
+    assert routing.indexer is None
     result = pair.consumer(x, rope, build_varlen([10, 6], device="cuda"), routing=routing)
     assert result.indexer_loss is None
     with pytest.raises(ValueError, match="boundaries"):
