@@ -25,6 +25,38 @@ from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
 _YARN = YarnRopeScaling(factor=16, beta_fast=32, beta_slow=1, original_max_position_embeddings=16)
 
 
+def _build_layer(
+    *, top_k: int | None, window: int, dtype: torch.dtype
+) -> CompressedSparseAttention | HierarchicalCompressedAttention:
+    if top_k is None:
+        layer = HierarchicalCompressedAttention(
+            hidden_size=32,
+            num_heads=4,
+            head_dim=64,
+            query_rank=32,
+            output_groups=2,
+            output_rank=16,
+            window_size=window,
+        )
+    else:
+        layer = CompressedSparseAttention(
+            hidden_size=32,
+            num_heads=4,
+            head_dim=64,
+            query_rank=32,
+            output_groups=2,
+            output_rank=16,
+            window_size=window,
+            # With very few heads, ReLU often ties several blocks at the top-k cutoff.
+            index_n_heads=8,
+            index_head_dim=16,
+            index_top_k=top_k,
+        )
+    layer.cuda().to(dtype)
+    layer.reset_parameters()
+    return layer
+
+
 def _rotate_ref(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale_power: int = 0) -> torch.Tensor:
     width = cos.shape[-1]
     if x.ndim == 4:
@@ -152,20 +184,14 @@ def _document_reference(
     [
         pytest.param([9, 40], 16, 8, None, id="csa-dense-packed"),
         pytest.param([9, 40], 4, 8, None, id="csa-sparse-packed"),
+        pytest.param([9, 40], 4, 0, None, id="csa-no-local-window"),
         pytest.param([9, 40], 4, 8, _YARN, id="csa-sparse-yarn"),
         pytest.param([40, 2 * 128 + 37], None, 8, None, id="hca-packed"),
     ],
 )
 def test_compressed_matches_reference(lengths: list[int], top_k: int | None, window: int, rope_scaling) -> None:
     dtype = torch.bfloat16
-    if top_k is None:
-        layer = HierarchicalCompressedAttention(32, 4, 64, 32, 2, 16, window_size=window)
-    else:
-        layer = CompressedSparseAttention(
-            32, 4, 64, 32, 2, 16, window_size=window, index_n_heads=2, index_head_dim=16, index_top_k=top_k
-        )
-    layer.cuda().to(dtype)
-    layer.reset_parameters()
+    layer = _build_layer(top_k=top_k, window=window, dtype=dtype)
     with torch.no_grad():
         layer.sink.normal_()
         layer.compressor.position_bias.normal_()
@@ -225,16 +251,12 @@ def test_compressed_matches_reference(lengths: list[int], top_k: int | None, win
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("kind", ["csa", "hca"])
-def test_short_documents_keep_zero_compressor_gradients(kind: str) -> None:
-    if kind == "csa":
-        layer = CompressedSparseAttention(32, 4, 64, 32, 2, 16, window_size=8, index_n_heads=2, index_head_dim=16)
-        lengths = [2, 3]
-    else:
-        layer = HierarchicalCompressedAttention(32, 4, 64, 32, 2, 16, window_size=8)
-        lengths = [40, 100]
-    layer.cuda()
-    layer.reset_parameters()
+@pytest.mark.parametrize(
+    ("top_k", "lengths"),
+    [pytest.param(4, [2, 3], id="csa"), pytest.param(None, [40, 100], id="hca")],
+)
+def test_short_documents_keep_zero_compressor_gradients(top_k: int | None, lengths: list[int]) -> None:
+    layer = _build_layer(top_k=top_k, window=8, dtype=torch.float32)
     seq = sum(lengths)
     x = torch.randn(1, seq, 32, device="cuda", requires_grad=True)
     cos, sin = prepare_rotary_cos_sin_emb(
@@ -265,9 +287,13 @@ def test_short_documents_keep_zero_compressor_gradients(kind: str) -> None:
 @pytest.mark.local
 def test_compressed_validation_errors() -> None:
     with pytest.raises(ValueError, match="must divide"):
-        CompressedSparseAttention(32, 4, 64, 32, 3, 16)
+        CompressedSparseAttention(
+            hidden_size=32, num_heads=4, head_dim=64, query_rank=32, output_groups=3, output_rank=16
+        )
     with pytest.raises(ValueError, match="non-negative"):
-        HierarchicalCompressedAttention(32, 4, 64, 32, 2, 16, window_size=-1)
+        HierarchicalCompressedAttention(
+            hidden_size=32, num_heads=4, head_dim=64, query_rank=32, output_groups=2, output_rank=16, window_size=-1
+        )
 
 
 @pytest.mark.distributed
@@ -276,29 +302,9 @@ def test_csa_sharded_uneven_documents(dist_ctx_factory, packed_lengths: list[int
     ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=4)))
     mesh = ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD]
 
-    def _build() -> CompressedSparseAttention:
-        layer = (
-            CompressedSparseAttention(
-                hidden_size=32,
-                num_heads=4,
-                head_dim=64,
-                query_rank=32,
-                output_groups=2,
-                output_rank=16,
-                window_size=8,
-                index_n_heads=2,
-                index_head_dim=16,
-                index_top_k=4,
-            )
-            .cuda()
-            .to(torch.bfloat16)
-        )
-        layer.reset_parameters()
-        return layer
-
     with torch_seed(42):
-        ref = _build()
-        sharded = _build()
+        ref = _build_layer(top_k=4, window=8, dtype=torch.bfloat16)
+        sharded = _build_layer(top_k=4, window=8, dtype=torch.bfloat16)
         x = torch.randn(1, 48, 32, device="cuda", dtype=torch.bfloat16)
         cos, sin = prepare_rotary_cos_sin_emb(
             10000, 16, 48, torch.device("cuda"), torch.bfloat16, RotaryEmbeddingStyle.INTERLEAVED

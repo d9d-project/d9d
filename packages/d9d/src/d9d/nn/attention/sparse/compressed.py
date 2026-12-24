@@ -17,6 +17,10 @@ _CSA_RATIO = 4
 _HCA_RATIO = 128
 
 
+def _document_slices(cuts: list[int]) -> list[slice]:
+    return [slice(start, end) for start, end in pairwise(cuts) if end > start]
+
+
 def _rotate_trailing(
     rope: RotaryEmbeddingApplicator,
     x: torch.Tensor,
@@ -122,13 +126,11 @@ class TokenCompressor(nn.Module, ModuleLateInit):
         summaries: list[torch.Tensor] = []
         cos_parts: list[torch.Tensor] = []
         sin_parts: list[torch.Tensor] = []
-        for start, end in pairwise(cuts):
-            if end <= start:
-                continue
+        for doc in _document_slices(cuts):
             # Keep zero-row pools in the graph so every rank contributes compressor gradients.
-            pooled = self._pool_window(values[:, start:end], gates[:, start:end])
+            pooled = self._pool_window(values[:, doc], gates[:, doc])
             summaries.append(pooled)
-            positions = slice(start, start + pooled.shape[1] * self._ratio, self._ratio)
+            positions = slice(doc.start, doc.start + pooled.shape[1] * self._ratio, self._ratio)
             cos_parts.append(cos[:, positions])
             sin_parts.append(sin[:, positions])
 
@@ -172,16 +174,16 @@ class TokenCompressor(nn.Module, ModuleLateInit):
 
 
 def _select_compressed_indices(
-    qi: torch.Tensor,
-    ki: torch.Tensor,
+    index_queries: torch.Tensor,
+    index_keys: torch.Tensor,
     gates: torch.Tensor,
     top_k: int,
     ratio: int,
 ) -> torch.Tensor:
-    batch, seq_len, _, _ = qi.shape
-    comp_len = ki.shape[1]
+    batch, seq_len, _, _ = index_queries.shape
+    comp_len = index_keys.shape[1]
     count = min(top_k, comp_len)
-    out = torch.full((batch, seq_len, count), -1, device=qi.device, dtype=torch.int32)
+    out = torch.full((batch, seq_len, count), -1, device=index_queries.device, dtype=torch.int32)
     if batch == 0 or seq_len == 0 or count == 0:
         return out
 
@@ -192,12 +194,52 @@ def _select_compressed_indices(
         if width == 0:
             continue
         scores = lightning_index_scores(
-            qi, ki, gates, start=start, rows=end - start, width=width, ratio=ratio, scale=1.0
+            index_queries, index_keys, gates, start=start, rows=end - start, width=width, ratio=ratio, scale=1.0
         )
         num_selected = min(count, width)
         values, ids = scores.topk(num_selected, dim=-1, sorted=False)
         out[:, start:end, :num_selected] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
     return out
+
+
+@torch.no_grad()
+def _teacher_distribution(
+    queries: torch.Tensor,
+    *,
+    local_kv: torch.Tensor,
+    compressed_kv: torch.Tensor,
+    sink: torch.Tensor,
+    positions: torch.Tensor,
+    local_offsets: torch.Tensor,
+    block_ids: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes the teacher distribution over compressed summaries for one query chunk.
+
+    Returns:
+        The normalized summary probabilities and the mask of visible summaries.
+    """
+    batch, rows, heads, _ = queries.shape
+    local_ids = (positions[:, None] + local_offsets).expand(batch, -1, -1)
+    local_logits = selected_dots(queries, local_kv.unsqueeze(2), local_ids) * scale
+    local_logits = local_logits.masked_fill(local_ids.unsqueeze(2) < 0, -torch.inf)
+
+    completed = (positions + 1) // _CSA_RATIO
+    if block_ids is None:
+        blocks = torch.arange(compressed_kv.shape[1], device=queries.device, dtype=positions.dtype)
+        visible = (blocks < completed[:, None]).expand(batch, -1, -1)
+        block_logits = torch.einsum("brhd,bkd->brhk", queries.float(), compressed_kv.float())
+    else:
+        visible = (block_ids >= 0) & (block_ids < completed[None, :, None])
+        block_logits = selected_dots(queries, compressed_kv.unsqueeze(2), block_ids)
+    block_logits = (block_logits * scale).masked_fill(~visible.unsqueeze(2), -torch.inf)
+
+    # Normalize each head over all keys before pooling its probability mass on summaries.
+    sink_logits = sink.float().view(1, 1, heads, 1).expand(batch, rows, -1, -1)
+    logits = torch.cat([local_logits, block_logits, sink_logits], dim=-1)
+    mass = logits.softmax(dim=-1)[..., local_offsets.numel() : -1].sum(dim=2)
+    target = mass / mass.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+    return target, visible
 
 
 class CompressedIndexer(nn.Module, ModuleLateInit):
@@ -262,19 +304,19 @@ class CompressedIndexer(nn.Module, ModuleLateInit):
             sin: Detached sine rotary embeddings.
 
         Returns:
-            Tuple ``(qi, gates, key_values, key_gates)``.
+            Tuple ``(index_queries, gates, key_values, key_gates)``.
         """
-        qi_raw = self.query(query_latent).unflatten(-1, (self._num_heads, self._head_dim))
-        qi = _rotate_trailing(self.rope, qi_raw, cos, sin)
+        raw_queries = self.query(query_latent).unflatten(-1, (self._num_heads, self._head_dim))
+        index_queries = _rotate_trailing(self.rope, raw_queries, cos, sin)
         gates = self.gate(hidden_states) * self._gate_scale
-        key_val, key_gate = self.keys.project(hidden_states)
-        return qi, gates, key_val, key_gate
+        key_values, key_gates = self.keys.project(hidden_states)
+        return index_queries, gates, key_values, key_gates
 
     def route_and_loss(
         self,
-        qi: torch.Tensor,
+        index_queries: torch.Tensor,
         gates: torch.Tensor,
-        ki: torch.Tensor,
+        index_keys: torch.Tensor,
         main_q: torch.Tensor,
         local_kv: torch.Tensor,
         compressed_kv: torch.Tensor,
@@ -287,9 +329,9 @@ class CompressedIndexer(nn.Module, ModuleLateInit):
         """Selects compressed summaries for one document and optionally computes the KL sum.
 
         Args:
-            qi: Rotated indexer queries for one document.
+            index_queries: Rotated indexer queries for one document.
             gates: Per-head indexer gates for one document.
-            ki: Compressed indexer keys for one document.
+            index_keys: Compressed indexer keys for one document.
             main_q: Detached main-attention queries.
             local_kv: Detached local shared KV.
             compressed_kv: Detached compressed shared KV.
@@ -302,70 +344,49 @@ class CompressedIndexer(nn.Module, ModuleLateInit):
             Tuple ``(indices_or_none, kl_sum_scalar)``.
         """
         comp_len = compressed_kv.shape[1]
-        is_sparse = comp_len > self._top_k
-        ids = (
-            _select_compressed_indices(qi.detach(), ki.detach(), gates.detach(), self._top_k, _CSA_RATIO)
-            if is_sparse
-            else None
-        )
+        indices = None
+        if comp_len > self._top_k:
+            indices = _select_compressed_indices(
+                index_queries.detach(), index_keys.detach(), gates.detach(), self._top_k, _CSA_RATIO
+            )
         if not with_loss:
-            return ids, qi.new_zeros((), dtype=torch.float32)
+            return indices, index_queries.new_zeros((), dtype=torch.float32)
         if comp_len == 0:
             # Empty slices produce exact zeros and keep all three projections in backward.
-            return ids, qi[:, :0].float().sum() + gates[:, :0].float().sum() + ki.float().sum()
+            loss = index_queries[:, :0].float().sum() + gates[:, :0].float().sum() + index_keys.float().sum()
+            return indices, loss
 
         batch, seq_len, main_heads, _ = main_q.shape
-        per_query = max(main_heads, self._num_heads) * (window + (self._top_k if is_sparse else comp_len))
-        chunk = chunk_size_for(batch, per_query)
-        sink_vec = sink.float().view(1, 1, main_heads, 1)
-        comp_4d = compressed_kv.unsqueeze(2)
-        local_4d = local_kv.unsqueeze(2)
+        width = window + min(comp_len, self._top_k)
+        chunk = chunk_size_for(batch, max(main_heads, self._num_heads) * width)
+        offsets = torch.arange(1 - window, 1, device=main_q.device, dtype=torch.int32)
 
-        def _chunk(start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor, g_all: torch.Tensor) -> torch.Tensor:
-            with torch.autocast(device_type=q_all.device.type, enabled=False):
-                rows = end - start
-                q_pos = torch.arange(start, end, device=q_all.device, dtype=torch.int32)
-                visible = (q_pos + 1) // _CSA_RATIO
+        def _chunk(
+            start: int, end: int, queries: torch.Tensor, keys: torch.Tensor, weights: torch.Tensor
+        ) -> torch.Tensor:
+            with torch.autocast(device_type=queries.device.type, enabled=False):
+                block_ids = None if indices is None else indices[:, start:end]
+                target, visible = _teacher_distribution(
+                    main_q[:, start:end],
+                    local_kv=local_kv,
+                    compressed_kv=compressed_kv,
+                    sink=sink,
+                    positions=torch.arange(start, end, device=queries.device, dtype=torch.int32),
+                    local_offsets=offsets,
+                    block_ids=block_ids,
+                    scale=scale,
+                )
 
-                with torch.no_grad():
-                    local_offsets = torch.arange(window, device=q_all.device, dtype=torch.int32)
-                    local_ids = (
-                        (q_pos[:, None] - window + 1 + local_offsets[None, :]).unsqueeze(0).expand(batch, -1, -1)
-                    )
-                    local_valid = (local_ids >= 0) & (local_ids < seq_len)
-                    local_logits = (selected_dots(main_q[:, start:end], local_4d, local_ids) * scale).masked_fill(
-                        ~local_valid.unsqueeze(2), -torch.inf
-                    )
-
-                    if ids is not None:
-                        block_ids = ids[:, start:end]
-                        visible_blocks = (block_ids >= 0) & (block_ids < visible[None, :, None])
-                        block_logits = (selected_dots(main_q[:, start:end], comp_4d, block_ids) * scale).masked_fill(
-                            ~visible_blocks.unsqueeze(2), -torch.inf
-                        )
-                    else:
-                        block_ids = None
-                        block_positions = torch.arange(comp_len, device=q_all.device, dtype=torch.int32)[None, :]
-                        visible_blocks = (block_positions < visible[:, None]).unsqueeze(0).expand(batch, -1, -1)
-                        block_logits = (
-                            torch.einsum("brhd,bkd->brhk", main_q[:, start:end].float(), compressed_kv.float()) * scale
-                        ).masked_fill(~visible_blocks.unsqueeze(2), -torch.inf)
-
-                    sink_col = sink_vec.expand(batch, rows, main_heads, 1)
-                    all_logits = torch.cat([local_logits, block_logits, sink_col], dim=-1)
-                    comp_probs = all_logits.softmax(dim=-1)[..., window:-1]
-                    mass = comp_probs.sum(dim=2)
-                    target = mass / mass.sum(dim=-1, keepdim=True).clamp_min(1e-30)
-
-                if block_ids is not None:
-                    student_dots = selected_dots(q_all[:, start:end], k_all, block_ids)
+                if block_ids is None:
+                    dots = torch.einsum("brhd,bkd->brhk", queries[:, start:end].float(), keys.float())
                 else:
-                    student_dots = torch.einsum("brhd,bkd->brhk", q_all[:, start:end].float(), k_all.squeeze(2).float())
-                scores = (F.relu(student_dots) * g_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
-                return kl_divergence_from_target(scores.masked_fill(~visible_blocks, -torch.inf), target)
+                    dots = selected_dots(queries[:, start:end], keys.unsqueeze(2), block_ids)
+                scores = (dots.relu() * weights[:, start:end].float().unsqueeze(-1)).sum(dim=2)
+                return kl_divergence_from_target(scores.masked_fill(~visible, -torch.inf), target)
 
-        kl_sum = run_chunked_loss(seq_len, chunk, _chunk, (qi, ki.unsqueeze(2), gates), qi.device)
-        return ids, kl_sum
+        inputs = (index_queries, index_keys, gates)
+        kl_sum = run_chunked_loss(seq_len, chunk, _chunk, inputs, index_queries.device)
+        return indices, kl_sum
 
     def reset_parameters(self) -> None:
         """Resets module parameters."""
@@ -539,7 +560,7 @@ class CompressedSparseAttention(_CompressedAttentionBase):
         """
         batch, seq_len, _ = hidden_states.shape
         cuts = [0, seq_len] if varlen is None else varlen.cu_seqlens.tolist()
-        documents = [slice(start, end) for start, end in pairwise(cuts) if end > start]
+        documents = _document_slices(cuts)
         latent, q, local, summaries, unit_rope = self._project_all(hidden_states, position_embeddings, cuts)
 
         # Project and normalize indexer keys once on the full packed sequence for FSDP collective symmetry.
@@ -561,16 +582,16 @@ class CompressedSparseAttention(_CompressedAttentionBase):
             queries = q[:, doc]
             local_keys = local[:, doc]
             compressed_keys = summary.to(local_keys.dtype)
-            ids, seg_kl = self.indexer.route_and_loss(
-                index_queries[:, doc],
-                gates[:, doc],
-                keys.to(index_queries.dtype),
-                queries.detach(),
-                local_keys.detach(),
-                compressed_keys.detach(),
-                self.sink.detach(),
-                self._window,
-                self._scaling,
+            indices, document_loss = self.indexer.route_and_loss(
+                index_queries=index_queries[:, doc],
+                gates=gates[:, doc],
+                index_keys=keys.to(index_queries.dtype),
+                main_q=queries.detach(),
+                local_kv=local_keys.detach(),
+                compressed_kv=compressed_keys.detach(),
+                sink=self.sink.detach(),
+                window=self._window,
+                scale=self._scaling,
                 with_loss=return_indexer_loss,
             )
             attn_seg = compressed_attention(
@@ -580,12 +601,12 @@ class CompressedSparseAttention(_CompressedAttentionBase):
                 self.sink,
                 window=self._window,
                 ratio=self._ratio,
-                indices=ids,
+                indices=indices,
                 scale=self._scaling,
             )
             attn_parts.append(attn_seg)
             if return_indexer_loss:
-                total_kl = total_kl + seg_kl
+                total_kl = total_kl + document_loss
 
         output = self._project_output(attn_parts or [q], unit_rope)
         loss = total_kl / max(1, batch * seq_len) if return_indexer_loss else None
@@ -655,7 +676,7 @@ class HierarchicalCompressedAttention(_CompressedAttentionBase):
         """
         seq_len = hidden_states.shape[1]
         cuts = [0, seq_len] if varlen is None else varlen.cu_seqlens.tolist()
-        documents = [slice(start, end) for start, end in pairwise(cuts) if end > start]
+        documents = _document_slices(cuts)
         _, q, local, summaries, unit_rope = self._project_all(hidden_states, position_embeddings, cuts)
         attn_parts: list[torch.Tensor] = []
 
