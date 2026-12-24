@@ -55,7 +55,7 @@ out, kl = result.output, result.indexer_loss
 
 #### Cross-Layer Index Sharing
 
-With [IndexCache](https://arxiv.org/abs/2603.12201), a producing `MultiHeadLatentSparseAttention` layer computes key routing once and shares it with downstream `SharedMultiHeadLatentSparseAttention` consumers. Consumers project their own Q, K and V and distill their attention distributions back into the producer's indexer. Producer and consumers must live on the same pipeline stage and use identical positions and `varlen` boundaries.
+With [IndexCache](https://arxiv.org/abs/2603.12201), a producing `MultiHeadLatentSparseAttention` layer computes key routing once and shares it with downstream `SharedMultiHeadLatentSparseAttention` consumers. Consumers project their own Q, K and V and distill their attention distributions back into the producer's indexer. Producer and consumers must live on the same pipeline stage and use identical positions and `varlen` boundaries. Reuse the same immutable `varlen` metadata across layers to avoid comparing boundary tensors on the device.
 
 ```python
 # Sparse training with shared routing

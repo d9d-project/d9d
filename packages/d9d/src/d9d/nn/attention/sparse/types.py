@@ -18,7 +18,7 @@ class IndexRouting(NamedTuple):
         state: Indexer-specific projected state retained when computing the auxiliary distillation loss.
         is_warmup: Whether the routing corresponds to a dense warm-up pass.
         shape: ``(batch, seq_len)`` of the producing pass for consumer validation, or ``None``.
-        packed: Whether the producing pass used packed ``varlen`` metadata.
+        cu_seqlens: Packed segment boundaries of the producer, or None for unpacked inputs.
         loss_fn: Bound indexer loss function used by shared consumers.
     """
 
@@ -26,8 +26,10 @@ class IndexRouting(NamedTuple):
     state: Any = None
     is_warmup: bool = False
     shape: tuple[int, int] | None = None
-    packed: bool = False
-    loss_fn: Callable[..., torch.Tensor] | None = None
+    cu_seqlens: torch.Tensor | None = None
+    loss_fn: (
+        Callable[["IndexRouting", torch.Tensor, torch.Tensor, float, VarlenMetadata | None], torch.Tensor] | None
+    ) = None
 
     def compute_loss(
         self,
