@@ -76,6 +76,8 @@ If every document in the batch has fewer than four tokens, attention uses only t
 *   **CSA** (`CompressedSparseAttention`) pools overlapping four-token windows and pairs them with a `CompressedIndexer` that selects up to `index_top_k` summaries per query. Pass `return_indexer_loss=True` to receive `SparseAttentionOutput` with the auxiliary KL loss.
 *   **HCA** (`HierarchicalCompressedAttention`) pools non-overlapping 128-token windows and attends densely to every completed summary plus the local window.
 
+Compression starts over at each document boundary. If every document is shorter than the compression interval, the layer uses only the local window and the attention sink. The compressor receives zero gradients. For CSA, the indexer loss and its gradients are also zero.
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:

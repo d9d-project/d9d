@@ -10,7 +10,7 @@ from ...late_init import ModuleLateInit
 from ...normalization import RMSNorm
 from ...positional import RotaryEmbeddingApplicator, RotaryEmbeddingStyle
 from ..types import VarlenMetadata
-from .attend import chunk_size_for, detached_projections, run_chunked_loss
+from .attend import chunk_size_for, detached_projections, kl_divergence_from_target, run_chunked_loss
 from .types import SparseAttentionOutput
 
 _CSA_RATIO = 4
@@ -56,7 +56,6 @@ class TokenCompressor(nn.Module, ModuleLateInit):
             raise ValueError(
                 f"hidden_size ({hidden_size}), head_dim ({head_dim}) and ratio ({ratio}) must be positive."
             )
-        self._head_dim = head_dim
         self._ratio = ratio
         self._overlap = overlap
         width = 2 * head_dim if overlap else head_dim
@@ -86,20 +85,19 @@ class TokenCompressor(nn.Module, ModuleLateInit):
         if not self._overlap:
             return tensor
         previous, current = tensor.chunk(2, dim=-1)
-        previous = F.pad(previous[:, :-1], (0, 0, 0, 0, 1, 0), value=pad_value)
+        previous = F.pad(previous, (0, 0, 0, 0, 1, 0), value=pad_value)[:, :-1]
         return torch.cat([previous, current], dim=2)
 
     def _pool_window(self, values: torch.Tensor, gates: torch.Tensor) -> torch.Tensor:
+        dtype = values.dtype
         num_rows = values.shape[1] // self._ratio
-        if num_rows == 0:
-            return values.new_empty((values.shape[0], 0, self._head_dim))
         used = num_rows * self._ratio
         with torch.autocast(device_type=values.device.type, enabled=False):
-            val = values[:, :used].float().unflatten(1, (num_rows, self._ratio))
-            gate = gates[:, :used].float().unflatten(1, (num_rows, self._ratio)) + self.position_bias.float()
-            w_val = self._window_overlap(val, 0.0)
-            w_gate = self._window_overlap(gate, -torch.inf)
-            return (w_val * w_gate.softmax(dim=2)).sum(dim=2).to(values.dtype)
+            values = values[:, :used].float().unflatten(1, (num_rows, self._ratio))
+            gates = gates[:, :used].float().unflatten(1, (num_rows, self._ratio)) + self.position_bias.float()
+            window_values = self._window_overlap(values, 0.0)
+            window_logits = self._window_overlap(gates, -torch.inf)
+            return (window_values * window_logits.softmax(dim=2)).sum(dim=2).to(dtype)
 
     def compress_segments(
         self,
@@ -121,35 +119,27 @@ class TokenCompressor(nn.Module, ModuleLateInit):
         Returns:
             List of compressed summary tensors, one per non-empty document in ``cuts``.
         """
-        pooled_list: list[torch.Tensor] = []
-        cos_list: list[torch.Tensor] = []
-        sin_list: list[torch.Tensor] = []
-        counts: list[int] = []
+        summaries: list[torch.Tensor] = []
+        cos_parts: list[torch.Tensor] = []
+        sin_parts: list[torch.Tensor] = []
         for start, end in pairwise(cuts):
             if end <= start:
                 continue
+            # Keep zero-row pools in the graph so every rank contributes compressor gradients.
             pooled = self._pool_window(values[:, start:end], gates[:, start:end])
-            n_rows = pooled.shape[1]
-            counts.append(n_rows)
-            if n_rows > 0:
-                used = n_rows * self._ratio
-                pooled_list.append(pooled)
-                cos_list.append(cos[:, start : start + used : self._ratio])
-                sin_list.append(sin[:, start : start + used : self._ratio])
+            summaries.append(pooled)
+            positions = slice(start, start + pooled.shape[1] * self._ratio, self._ratio)
+            cos_parts.append(cos[:, positions])
+            sin_parts.append(sin[:, positions])
 
-        if not pooled_list:
-            # Run zero-row RMSNorm so independently sharded FSDP modules still execute symmetrically.
-            empty = self.norm(values.new_empty((values.shape[0], 0, self._head_dim)))
-            return [empty for _ in counts]
+        if not summaries:
+            # Keep the normalization call aligned across ranks even for an empty packed row.
+            self.norm(self._pool_window(values[:, :0], gates[:, :0]))
+            return []
 
-        normed_all = self.norm(torch.cat(pooled_list, dim=1))
-        rotated_all = _rotate_trailing(self.rope, normed_all, torch.cat(cos_list, dim=1), torch.cat(sin_list, dim=1))
-        result: list[torch.Tensor] = []
-        offset = 0
-        for n_rows in counts:
-            result.append(rotated_all[:, offset : offset + n_rows])
-            offset += n_rows
-        return result
+        normalized = self.norm(torch.cat(summaries, dim=1))
+        rotated = _rotate_trailing(self.rope, normalized, torch.cat(cos_parts, dim=1), torch.cat(sin_parts, dim=1))
+        return list(rotated.split([part.shape[1] for part in summaries], dim=1))
 
     def forward(
         self,
@@ -167,11 +157,11 @@ class TokenCompressor(nn.Module, ModuleLateInit):
         Returns:
             Compressed summaries. Shape: ``(batch, doc_len // ratio, head_dim)``.
         """
-        val, gate = self.project(hidden_states)
+        values, gates = self.project(hidden_states)
         seq_len = hidden_states.shape[1]
         if seq_len == 0:
-            return self.norm(val.new_empty((val.shape[0], 0, self._head_dim)))
-        return self.compress_segments(val, gate, cos, sin, [0, seq_len])[0]
+            return self.norm(self._pool_window(values, gates))
+        return self.compress_segments(values, gates, cos, sin, [0, seq_len])[0]
 
     def reset_parameters(self) -> None:
         """Resets module parameters."""
@@ -204,9 +194,9 @@ def _select_compressed_indices(
         scores = lightning_index_scores(
             qi, ki, gates, start=start, rows=end - start, width=width, ratio=ratio, scale=1.0
         )
-        k_take = min(count, width)
-        values, ids = scores.topk(k_take, dim=-1, sorted=False)
-        out[:, start:end, :k_take] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
+        num_selected = min(count, width)
+        values, ids = scores.topk(num_selected, dim=-1, sorted=False)
+        out[:, start:end, :num_selected] = ids.to(torch.int32).masked_fill(values.isneginf(), -1)
     return out
 
 
@@ -318,14 +308,16 @@ class CompressedIndexer(nn.Module, ModuleLateInit):
             if is_sparse
             else None
         )
-        if not with_loss or comp_len == 0:
-            return ids, qi.flatten()[:0].float().sum() + ki.flatten()[:0].float().sum()
+        if not with_loss:
+            return ids, qi.new_zeros((), dtype=torch.float32)
+        if comp_len == 0:
+            # Empty slices produce exact zeros and keep all three projections in backward.
+            return ids, qi[:, :0].float().sum() + gates[:, :0].float().sum() + ki.float().sum()
 
         batch, seq_len, main_heads, _ = main_q.shape
         per_query = max(main_heads, self._num_heads) * (window + (self._top_k if is_sparse else comp_len))
         chunk = chunk_size_for(batch, per_query)
-        sink_vec = sink.detach().float().view(1, 1, main_heads, 1)
-        ki_4d = ki.unsqueeze(2)
+        sink_vec = sink.float().view(1, 1, main_heads, 1)
         comp_4d = compressed_kv.unsqueeze(2)
         local_4d = local_kv.unsqueeze(2)
 
@@ -336,43 +328,43 @@ class CompressedIndexer(nn.Module, ModuleLateInit):
                 visible = (q_pos + 1) // _CSA_RATIO
 
                 with torch.no_grad():
-                    loc_offsets = torch.arange(window, device=q_all.device, dtype=torch.int32)
-                    loc_ids = (q_pos[:, None] - window + 1 + loc_offsets[None, :]).unsqueeze(0).expand(batch, -1, -1)
-                    loc_valid = (loc_ids >= 0) & (loc_ids < seq_len)
-                    loc_logits = (selected_dots(main_q[:, start:end], local_4d, loc_ids) * scale).masked_fill(
-                        ~loc_valid.unsqueeze(2), -torch.inf
+                    local_offsets = torch.arange(window, device=q_all.device, dtype=torch.int32)
+                    local_ids = (
+                        (q_pos[:, None] - window + 1 + local_offsets[None, :]).unsqueeze(0).expand(batch, -1, -1)
+                    )
+                    local_valid = (local_ids >= 0) & (local_ids < seq_len)
+                    local_logits = (selected_dots(main_q[:, start:end], local_4d, local_ids) * scale).masked_fill(
+                        ~local_valid.unsqueeze(2), -torch.inf
                     )
 
                     if ids is not None:
-                        c_ids = ids[:, start:end]
-                        c_valid = (c_ids >= 0) & (c_ids < visible[None, :, None])
-                        c_logits = (selected_dots(main_q[:, start:end], comp_4d, c_ids) * scale).masked_fill(
-                            ~c_valid.unsqueeze(2), -torch.inf
+                        block_ids = ids[:, start:end]
+                        visible_blocks = (block_ids >= 0) & (block_ids < visible[None, :, None])
+                        block_logits = (selected_dots(main_q[:, start:end], comp_4d, block_ids) * scale).masked_fill(
+                            ~visible_blocks.unsqueeze(2), -torch.inf
                         )
                     else:
-                        c_ids = None
-                        c_pos = torch.arange(comp_len, device=q_all.device, dtype=torch.int32)[None, :]
-                        c_valid = (c_pos < visible[:, None]).unsqueeze(0).expand(batch, -1, -1)
-                        c_logits = (
+                        block_ids = None
+                        block_positions = torch.arange(comp_len, device=q_all.device, dtype=torch.int32)[None, :]
+                        visible_blocks = (block_positions < visible[:, None]).unsqueeze(0).expand(batch, -1, -1)
+                        block_logits = (
                             torch.einsum("brhd,bkd->brhk", main_q[:, start:end].float(), compressed_kv.float()) * scale
-                        ).masked_fill(~c_valid.unsqueeze(2), -torch.inf)
+                        ).masked_fill(~visible_blocks.unsqueeze(2), -torch.inf)
 
                     sink_col = sink_vec.expand(batch, rows, main_heads, 1)
-                    all_logits = torch.cat([loc_logits, c_logits, sink_col], dim=-1)
+                    all_logits = torch.cat([local_logits, block_logits, sink_col], dim=-1)
                     comp_probs = all_logits.softmax(dim=-1)[..., window:-1]
                     mass = comp_probs.sum(dim=2)
                     target = mass / mass.sum(dim=-1, keepdim=True).clamp_min(1e-30)
 
-                if c_ids is not None:
-                    s_dots = selected_dots(q_all[:, start:end], k_all, c_ids)
+                if block_ids is not None:
+                    student_dots = selected_dots(q_all[:, start:end], k_all, block_ids)
                 else:
-                    s_dots = torch.einsum("brhd,bkd->brhk", q_all[:, start:end].float(), ki.float())
-                scores = (F.relu(s_dots) * g_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
-                empty = ~c_valid.any(dim=-1, keepdim=True)
-                log_p = scores.masked_fill(~c_valid, -torch.inf).masked_fill(empty, 0.0).log_softmax(dim=-1)
-                return (torch.special.xlogy(target, target) - target * log_p.masked_fill(target.eq(0), 0.0)).sum()
+                    student_dots = torch.einsum("brhd,bkd->brhk", q_all[:, start:end].float(), k_all.squeeze(2).float())
+                scores = (F.relu(student_dots) * g_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
+                return kl_divergence_from_target(scores.masked_fill(~visible_blocks, -torch.inf), target)
 
-        kl_sum = run_chunked_loss(seq_len, chunk, _chunk, (qi, ki_4d, gates), qi.device)
+        kl_sum = run_chunked_loss(seq_len, chunk, _chunk, (qi, ki.unsqueeze(2), gates), qi.device)
         return ids, kl_sum
 
     def reset_parameters(self) -> None:
@@ -432,9 +424,11 @@ class _CompressedAttentionBase(nn.Module, ModuleLateInit):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cuts: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         cos32 = position_embeddings[0].float()
         sin32 = position_embeddings[1].float()
+        # KV also supplies values, so apply both YaRN scale factors to the queries.
         yarn_scale = torch.hypot(cos32, sin32).clamp_min(1e-12)
         unit_cos = cos32 / yarn_scale
         unit_sin = sin32 / yarn_scale
@@ -444,10 +438,13 @@ class _CompressedAttentionBase(nn.Module, ModuleLateInit):
         q_normed = F.rms_norm(q_raw, (self._head_dim,), eps=self._eps)
         q = _rotate_trailing(self.rope, q_normed, cos32 * yarn_scale, sin32 * yarn_scale)
         local = _rotate_trailing(self.rope, self.kv_norm(self.local_kv(hidden_states)), unit_cos, unit_sin)
-        comp_val, comp_gate = self.compressor.project(hidden_states)
-        return latent, q, local, comp_val, comp_gate, unit_cos, unit_sin
+        values, gates = self.compressor.project(hidden_states)
+        summaries = self.compressor.compress_segments(values, gates, unit_cos, unit_sin, cuts)
+        return latent, q, local, summaries, (unit_cos, unit_sin)
 
-    def _project_output(self, attn: torch.Tensor, unit_cos: torch.Tensor, unit_sin: torch.Tensor) -> torch.Tensor:
+    def _project_output(self, parts: list[torch.Tensor], unit_rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        attn = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        unit_cos, unit_sin = unit_rope
         derotated = _rotate_trailing(self.rope, attn, unit_cos, -unit_sin)
         grouped = derotated.flatten(2).unflatten(-1, (self._groups, -1))
         down = torch.einsum("bsgd,grd->bsgr", grouped, self.output_down.to(grouped.dtype)).flatten(2)
@@ -541,46 +538,45 @@ class CompressedSparseAttention(_CompressedAttentionBase):
             ``SparseAttentionOutput`` with ``output`` and optional ``indexer_loss``.
         """
         batch, seq_len, _ = hidden_states.shape
-        cos, sin = position_embeddings
-        latent, q, local, comp_val, comp_gate, unit_cos, unit_sin = self._project_all(
-            hidden_states, position_embeddings
-        )
-
         cuts = [0, seq_len] if varlen is None else varlen.cu_seqlens.tolist()
-        non_empty_cuts = [(start, end) for start, end in pairwise(cuts) if end > start]
-        comp_segs = self.compressor.compress_segments(comp_val, comp_gate, unit_cos, unit_sin, cuts)
+        documents = [slice(start, end) for start, end in pairwise(cuts) if end > start]
+        latent, q, local, summaries, unit_rope = self._project_all(hidden_states, position_embeddings, cuts)
 
         # Project and normalize indexer keys once on the full packed sequence for FSDP collective symmetry.
         with nullcontext() if return_indexer_loss else detached_projections(hidden_states.device):
-            qi_all, gates_all, ki_val, ki_gate = self.indexer.project(
-                hidden_states.detach(), latent.detach(), cos.detach(), sin.detach()
+            cos, sin = (embedding.detach() for embedding in position_embeddings)
+            index_queries, gates, key_values, key_gates = self.indexer.project(
+                hidden_states.detach(), latent.detach(), cos, sin
             )
-            ki_segs = self.indexer.keys.compress_segments(ki_val, ki_gate, cos.detach(), sin.detach(), cuts)
+            index_keys = self.indexer.keys.compress_segments(key_values, key_gates, cos, sin, cuts)
 
         attn_parts: list[torch.Tensor] = []
-        total_kl = qi_all.flatten()[:0].float().sum() + ki_val.flatten()[:0].float().sum()
+        total_kl = index_queries.new_zeros((), dtype=torch.float32)
+        if not documents and return_indexer_loss:
+            total_kl = (
+                index_queries.float().sum() + gates.float().sum() + key_values.float().sum() + key_gates.float().sum()
+            )
 
-        for (start, end), comp_raw, ki_raw in zip(non_empty_cuts, comp_segs, ki_segs, strict=True):
-            q_seg = q[:, start:end]
-            local_seg = local[:, start:end]
-            comp_seg = comp_raw.to(local_seg.dtype)
-            ki_seg = ki_raw.to(qi_all.dtype)
+        for doc, summary, keys in zip(documents, summaries, index_keys, strict=True):
+            queries = q[:, doc]
+            local_keys = local[:, doc]
+            compressed_keys = summary.to(local_keys.dtype)
             ids, seg_kl = self.indexer.route_and_loss(
-                qi_all[:, start:end],
-                gates_all[:, start:end],
-                ki_seg,
-                q_seg.detach(),
-                local_seg.detach(),
-                comp_seg.detach(),
+                index_queries[:, doc],
+                gates[:, doc],
+                keys.to(index_queries.dtype),
+                queries.detach(),
+                local_keys.detach(),
+                compressed_keys.detach(),
                 self.sink.detach(),
                 self._window,
                 self._scaling,
                 with_loss=return_indexer_loss,
             )
             attn_seg = compressed_attention(
-                q_seg,
-                local_seg,
-                comp_seg,
+                queries,
+                local_keys,
+                compressed_keys,
                 self.sink,
                 window=self._window,
                 ratio=self._ratio,
@@ -588,12 +584,10 @@ class CompressedSparseAttention(_CompressedAttentionBase):
                 scale=self._scaling,
             )
             attn_parts.append(attn_seg)
-            total_kl = total_kl + seg_kl
+            if return_indexer_loss:
+                total_kl = total_kl + seg_kl
 
-        attn_full = (
-            attn_parts[0] if len(attn_parts) == 1 else (torch.cat(attn_parts, dim=1) if attn_parts else q[:, :0])
-        )
-        output = self._project_output(attn_full, unit_cos, unit_sin)
+        output = self._project_output(attn_parts or [q], unit_rope)
         loss = total_kl / max(1, batch * seq_len) if return_indexer_loss else None
         return SparseAttentionOutput(output=output, indexer_loss=loss)
 
@@ -660,21 +654,17 @@ class HierarchicalCompressedAttention(_CompressedAttentionBase):
             Projected attention output. Shape: ``(batch, seq_len, hidden_size)``.
         """
         seq_len = hidden_states.shape[1]
-        _, q, local, comp_val, comp_gate, unit_cos, unit_sin = self._project_all(hidden_states, position_embeddings)
         cuts = [0, seq_len] if varlen is None else varlen.cu_seqlens.tolist()
-        non_empty_cuts = [(start, end) for start, end in pairwise(cuts) if end > start]
-        comp_segs = self.compressor.compress_segments(comp_val, comp_gate, unit_cos, unit_sin, cuts)
+        documents = [slice(start, end) for start, end in pairwise(cuts) if end > start]
+        _, q, local, summaries, unit_rope = self._project_all(hidden_states, position_embeddings, cuts)
         attn_parts: list[torch.Tensor] = []
 
-        for (start, end), comp_raw in zip(non_empty_cuts, comp_segs, strict=True):
-            q_seg = q[:, start:end]
-            local_seg = local[:, start:end]
-            comp_seg = comp_raw.to(local_seg.dtype)
+        for doc, summary in zip(documents, summaries, strict=True):
             attn_parts.append(
                 compressed_attention(
-                    q_seg,
-                    local_seg,
-                    comp_seg,
+                    q[:, doc],
+                    local[:, doc],
+                    summary.to(local.dtype),
                     self.sink,
                     window=self._window,
                     ratio=self._ratio,
@@ -683,7 +673,4 @@ class HierarchicalCompressedAttention(_CompressedAttentionBase):
                 )
             )
 
-        attn_full = (
-            attn_parts[0] if len(attn_parts) == 1 else (torch.cat(attn_parts, dim=1) if attn_parts else q[:, :0])
-        )
-        return self._project_output(attn_full, unit_cos, unit_sin)
+        return self._project_output(attn_parts or [q], unit_rope)
