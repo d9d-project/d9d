@@ -35,6 +35,24 @@ A window must not be empty, so `AttentionWindow` raises if `-right` exceeds `lef
 *   Uses a pluggable [SDPA backend](#scaled-dot-product-attention-backends).
 *   Uses [rotary position embedding](./positional.md).
 
+### DeepSeek Sparse Attention
+
+`GroupedQuerySparseAttention` and `MultiHeadLatentSparseAttention` implement [DeepSeek Sparse Attention (DSA)](https://arxiv.org/abs/2512.02556). Each layer pairs its QKV projections with a `LightningIndexer` that scores causal keys and selects the top-$k$ positions per query.
+
+*   **Sparse forward**: `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` containing `output` and the optional auxiliary KL distillation `indexer_loss`. Gradients from `indexer_loss` update only the indexer; main attention gradients update only the attention projections.
+*   **Dense warm-up**: `indexer_loss(...)` distills the full causal attention distribution into the indexer without running sparse attention.
+*   **Short sequences**: When `index_top_k` covers the sequence (or the longest packed segment), attention falls back to the configured dense SDPA backend.
+*   **KV absorption (MLA)**: Pass `absorb_kv_projection=True` to `MultiHeadLatentSparseAttention` to fold `kv_up_proj` into queries on sparse paths so attention and teacher KL operate directly on the shared KV latent.
+
+```python
+# Stage 1: dense warm-up of the lightning indexer
+loss = layer.indexer_loss(hidden_states, position_embeddings, varlen)
+
+# Stage 2: joint sparse training
+result = layer(hidden_states, position_embeddings, varlen, return_indexer_loss=True)
+out, kl = result.output, result.indexer_loss
+```
+
 ### Scaled Dot-Product Attention Backends
 
 Attention layers pass the scaled dot-product computation to a backend. A backend computes attention over one key block with one window and returns the output and the log-sum-exp. The available backends are:
@@ -175,5 +193,7 @@ class NearFarAttention(nn.Module):
 ::: d9d.nn.attention.sdpa
 
 ::: d9d.nn.attention.sdpa.backend
+
+::: d9d.nn.attention.sparse
 
 ::: d9d.nn.attention.linear
