@@ -97,9 +97,9 @@ class Microblocks:
         batch, seq_len, count = blocks.shape
         device = blocks.device
         tail = self.tail.unsqueeze(0).expand(batch, -1, -1)
-        if count == 0 or self.num_blocks == 0:
-            if count == 0:
-                return tail.contiguous()
+        if count == 0:
+            return tail.contiguous()
+        if self.num_blocks == 0:
             empty_blocks = torch.full((batch, seq_len, count * MICROBLOCK_SIZE), -1, device=device, dtype=torch.int32)
             return torch.cat([empty_blocks, tail], dim=-1)
 

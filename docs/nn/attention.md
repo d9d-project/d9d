@@ -60,6 +60,8 @@ out, kl = result.output, result.indexer_loss
 *   `forward(..., return_indexer_loss=True)` returns a `SparseAttentionOutput` with `output` and the mean block-level KL `indexer_loss`.
 *   `indexer_loss(...)` runs dense warm-up distillation against all complete blocks in each query's causal history.
 
+If every document in the batch has fewer than four tokens, attention uses only the causal tail. Both training modes produce zero loss and zero gradients for all indexer parameters.
+
 ### MiniMax Sparse Attention
 
 `MiniMaxSparseAttention` selects historical blocks of `block_size` tokens independently for each KV group using the maximum token dot product in each block. Each query always includes its current causal block and up to `num_blocks - 1` earlier blocks.
