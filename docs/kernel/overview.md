@@ -15,3 +15,4 @@ d9d layers, e.g. `RMSNorm` and the causal language modeling head, call these ker
 *   **[Attention Merge](./attention_merge.md)**: The merge of attention results by their log-sum-exp and the gradient of an attention sink.
 *   **[Linear Cross-Entropy](./linear_cross_entropy.md)**: The per-token cross-entropy of a linear projection without materialized logits.
 *   **[RMSNorm](./rms_norm.md)**: Fused forward and backward passes of RMS normalization.
+*   **[Sparse Attention](./sparse_attention.md)**: Token-indexed attention, compressed attention, selected dot products and index scoring kernels.
