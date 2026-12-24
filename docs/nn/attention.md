@@ -74,6 +74,14 @@ kl0, warmup_route = producer.indexer_loss(x, rope, varlen, return_routing=True)
 kl1 = consumer.indexer_loss(x_next, rope, varlen, routing=warmup_route)
 ```
 
+#### Pooled Index Keys (KPool)
+
+Set `index_kpool=4` on `MultiHeadLatentSparseAttention` (or pass a `KPoolIndexer` via `indexer=`) to rank complete four-token microblocks using learned per-channel pooling over normalized keys ([GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)).
+
+*   `index_top_k` counts tokens and must be a positive multiple of 4; each query also attends to the zero to three visible tokens in its current incomplete block.
+*   `KPoolIndexer` uses a learned four-token position bias instead of RoPE and works with both `absorb_kv_projection=True` and `SharedMultiHeadLatentSparseAttention`.
+*   For the auxiliary KL loss, each teacher head normalizes over tokens in selected complete pools, excluding the tail. The target sums token probabilities within each pool and averages across heads. Warm-up uses all visible complete pools. Documents without a complete pool contribute zero loss and zero indexer gradients.
+
 ### Qwen Sparse Attention
 
 `QwenSparseAttention` routes each query to complete four-token microblocks within its document plus up to three trailing causal tokens from the current incomplete block. `token_budget` counts tokens in complete blocks (must be a positive multiple of 4).

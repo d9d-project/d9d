@@ -5,6 +5,7 @@ from .multi_head_latent import LowRankProjection, MultiHeadLatentAttention
 from .sparse import (
     GroupedQuerySparseAttention,
     IndexRouting,
+    KPoolIndexer,
     LightningIndexer,
     MultiHeadLatentSparseAttention,
     QwenBlockIndexer,
@@ -19,6 +20,7 @@ __all__ = [
     "GroupedQueryAttention",
     "GroupedQuerySparseAttention",
     "IndexRouting",
+    "KPoolIndexer",
     "LightningIndexer",
     "LowRankProjection",
     "MultiHeadLatentAttention",

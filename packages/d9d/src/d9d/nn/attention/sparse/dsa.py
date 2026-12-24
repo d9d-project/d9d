@@ -9,6 +9,7 @@ from ...positional import RotaryEmbeddingStyle
 from ..sdpa.backend import AnySdpaBackendConfig, SdpaBackend, build_sdpa_backend
 from ..types import VarlenMetadata
 from .attend import detached_projections, sparse_attend
+from .kpool import KPoolIndexer
 from .lightning_indexer import LightningIndexer
 from .projections import GroupedQueryProjections, LatentAttentionProjections, LatentProjectionOutput
 from .types import IndexRouting, SparseAttentionOutput, SparseIndexer
@@ -204,6 +205,7 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
         sdpa_backend: AnySdpaBackendConfig | None = None,
         *,
         absorb_kv_projection: bool = False,
+        index_kpool: int = 1,
         indexer: SparseIndexer | None = None,
     ) -> None:
         """Constructs the ``MultiHeadLatentSparseAttention`` object.
@@ -224,7 +226,12 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             sdpa_backend: Configuration for the dense SDPA backend.
             absorb_kv_projection: If ``True``, absorbs ``kv_up_proj`` into queries on sparse paths so
                 attention and teacher KL operate directly on the shared KV latent.
-            indexer: Optional custom ``SparseIndexer`` replacing the default ``LightningIndexer``.
+            index_kpool: Key pooling factor for the default indexer: ``1`` for ``LightningIndexer`` or
+                ``4`` for ``KPoolIndexer``. Ignored if ``indexer`` is provided.
+            indexer: Optional custom ``SparseIndexer`` replacing the default indexer.
+
+        Raises:
+            ValueError: If ``index_kpool`` is not 1 or 4 when ``indexer`` is ``None``.
         """
         super().__init__()
         self._absorb_kv_projection = absorb_kv_projection
@@ -239,10 +246,10 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             qk_down_norm_eps=qk_down_norm_eps,
             rope_style=rope_style,
         )
-        self.indexer: SparseIndexer = (
-            indexer
-            if indexer is not None
-            else LightningIndexer(
+        if indexer is not None:
+            self.indexer: SparseIndexer = indexer
+        elif index_kpool == 1:
+            self.indexer = LightningIndexer(
                 hidden_size=hidden_size,
                 num_heads=index_n_heads,
                 head_dim=index_head_dim,
@@ -251,7 +258,16 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
                 rope_dim=qk_rope_head_dim,
                 query_width=q_lora_rank,
             )
-        )
+        elif index_kpool == 4:
+            self.indexer = KPoolIndexer(
+                hidden_size=hidden_size,
+                num_heads=index_n_heads,
+                head_dim=index_head_dim,
+                top_k=index_top_k,
+                query_width=q_lora_rank,
+            )
+        else:
+            raise ValueError(f"index_kpool ({index_kpool}) must be 1 or 4.")
         self._scaling = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         self.o_proj = nn.Linear(num_attention_heads * v_head_dim, hidden_size, bias=False)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
