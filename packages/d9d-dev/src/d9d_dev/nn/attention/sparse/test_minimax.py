@@ -3,8 +3,9 @@ import copy
 import pytest
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters
-from d9d.nn.attention import MiniMaxSparseAttention
+from d9d.nn.attention import MiniMaxBlockIndexer, MiniMaxSparseAttention
 from d9d.nn.positional import RotaryEmbeddingStyle
 from d9d.nn.positional.rope import prepare_rotary_cos_sin_emb
 from d9d.parallel import parallelize_hsdp
@@ -28,65 +29,53 @@ def _make_rope(batch: int, seq: int, dim: int, dtype: torch.dtype) -> tuple[torc
 
 def _minimax_reference(
     layer: MiniMaxSparseAttention,
-    fp32_layer: MiniMaxSparseAttention,
     x: torch.Tensor,
     rope: tuple[torch.Tensor, torch.Tensor],
     lengths: list[int],
-    block_size: int,
-    num_blocks: int,
-    index_dim: int,
-    dense: bool,
+    warmup: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, seq, _ = x.shape
-    device = x.device
-    kv_heads = layer.indexer._kv_heads
-    pos = torch.arange(seq, device=device)
-    document = torch.cat([torch.full((n,), i, device=device) for i, n in enumerate(lengths)])
-    begin = torch.tensor([0, *lengths], device=device).cumsum(0)[:-1][document]
-    local = pos - begin
-    causal = (pos[None, :] <= pos[:, None]) & (document[None, :] == document[:, None])
+    indexer = layer.indexer
+    block_size = indexer.block_size
+    index_dim = indexer.k_proj.out_features
+    index_input = x.detach().to(indexer.q_proj.weight.dtype)
+    queries = indexer.q_proj(index_input).unflatten(-1, (-1, index_dim))
+    keys = indexer.k_proj(index_input)
+    dots = torch.einsum("btgd,bsd->bgts", queries.float(), keys.float())
+    kv_heads = queries.shape[2]
 
-    if dense:
-        tokens = causal.view(1, 1, seq, seq).expand(batch, kv_heads, -1, -1)
-    else:
-        dtype = layer.indexer.q_proj.weight.dtype
-        with torch.no_grad():
-            iq_sel, ik_sel = layer.indexer(x.detach().to(dtype))
-            dots = torch.einsum("btgd,bsd->bgts", iq_sel.float(), ik_sel.float())
-        key_block = local // block_size
-        total_blocks = -(-max(lengths) // block_size)
-        members = (document[None, None, :] == document[:, None, None]) & (
-            key_block[None, None, :] == torch.arange(total_blocks, device=device)[None, :, None]
-        )
-        maxima = dots[..., None, :].masked_fill(~members, -torch.inf).amax(dim=-1)
-        earlier = torch.arange(total_blocks, device=device)[None, :] < key_block[:, None]
-        maxima = maxima.masked_fill(~earlier, -torch.inf)
-        k_take = min(num_blocks - 1, total_blocks)
-        if k_take > 0:
-            top = maxima.topk(k_take, dim=-1)
-            chosen = torch.zeros_like(maxima, dtype=torch.bool).scatter_(-1, top.indices, ~top.values.isneginf())
-            tokens = chosen.gather(-1, key_block.expand(*chosen.shape[:-1], -1)) & causal
+    # Rank complete blocks within each document. The current block is always causal.
+    tokens = torch.zeros_like(dots, dtype=torch.bool)
+    offset = 0
+    for length in lengths:
+        doc = slice(offset, offset + length)
+        positions = torch.arange(length, device=x.device)
+        causal = positions[:, None] >= positions[None, :]
+        if warmup or length <= block_size * indexer.num_blocks:
+            tokens[..., doc, doc] = causal
         else:
-            tokens = torch.zeros(batch, kv_heads, seq, seq, device=device, dtype=torch.bool)
-        same_block = (key_block[None, :] == key_block[:, None]) & causal
-        tokens = tokens | same_block
+            blocks = positions // block_size
+            scores = dots[..., doc, doc].detach()
+            maxima = torch.stack([part.amax(dim=-1) for part in scores.split(block_size, dim=-1)], dim=-1)
+            earlier = torch.arange(maxima.shape[-1], device=x.device) < blocks[:, None]
+            top = maxima.masked_fill(~earlier, -torch.inf).topk(indexer.num_blocks - 1).indices
+            chosen = torch.zeros_like(maxima, dtype=torch.bool).scatter_(-1, top, True) & earlier
+            current = blocks[:, None] == blocks[None, :]
+            tokens[..., doc, doc] = (chosen[..., blocks] | current) & causal
+        offset += length
 
-    q, k, v = fp32_layer.projections(x.float(), (rope[0].float(), rope[1].float()))
+    q, k, v = layer.projections(x.float(), (rope[0].float(), rope[1].float()))
     group = q.shape[2] // kv_heads
     q_g = q.unflatten(2, (kv_heads, group))
     logits = torch.einsum("btgnd,bsgd->bgnts", q_g, k) * (q.shape[-1] ** -0.5)
     probs = logits.masked_fill(~tokens[:, :, None], -torch.inf).softmax(dim=-1)
     out = torch.einsum("bgnts,bsgd->btgnd", probs, v).flatten(2)
-    out = fp32_layer.o_proj(out)
+    out = layer.o_proj(out)
 
-    with torch.no_grad():
-        target = probs.mean(dim=2)
-    iq_fp32, ik_fp32 = fp32_layer.indexer(x.detach().float())
-    student = torch.einsum("btgd,bsd->bgts", iq_fp32, ik_fp32) * (index_dim**-0.5)
-    log_p = student.masked_fill(~tokens, -torch.inf).log_softmax(dim=-1)
-    kl = (torch.special.xlogy(target, target) - target * log_p.masked_fill(target.eq(0), 0.0)).sum() / (
-        batch * seq * kv_heads
-    )
+    target = probs.detach().mean(dim=2)
+    student = dots * index_dim**-0.5
+    log_probs = student.masked_fill(~tokens, -torch.inf).log_softmax(dim=-1)
+    kl = F.kl_div(log_probs.masked_fill(~tokens, 0.0), target, reduction="sum") / (batch * seq * kv_heads)
     return out, kl
 
 
@@ -96,36 +85,38 @@ def _minimax_reference(
     [
         pytest.param([5, 16], 4, 2, id="packed-sparse"),
         pytest.param([3, 4], 4, 2, id="packed-dense"),
+        pytest.param([11], 4, 1, id="current-block-only"),
         pytest.param([37], 8, 3, id="single-sparse"),
     ],
 )
 @pytest.mark.parametrize("warmup", [False, True])
 def test_minimax_matches_reference(lengths: list[int], block_size: int, num_blocks: int, warmup: bool) -> None:
     dtype = torch.bfloat16
-    with torch_seed(42):
-        layer = (
-            MiniMaxSparseAttention(
-                hidden_size=48,
-                num_attention_heads=8,
-                num_key_value_heads=2,
-                head_dim=16,
-                rope_style=RotaryEmbeddingStyle.HALF,
-                index_head_dim=16,
-                block_size=block_size,
-                num_blocks=num_blocks,
-                rope_dim=8,
-                qk_norm_eps=1e-6,
-            )
-            .cuda()
-            .to(dtype)
+    layer = (
+        MiniMaxSparseAttention(
+            hidden_size=48,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=16,
+            rope_style=RotaryEmbeddingStyle.HALF,
+            index_head_dim=16,
+            block_size=block_size,
+            num_blocks=num_blocks,
+            rope_dim=8,
+            qk_norm_eps=1e-6,
         )
-        layer.reset_parameters()
-        ref_layer = copy.deepcopy(layer).float()
-        seq = sum(lengths)
-        x = torch.randn(1, seq, 48, device="cuda", dtype=dtype, requires_grad=True)
-        x_ref = x.detach().float().requires_grad_()
-        rope = _make_rope(1, seq, 8, dtype)
-        varlen = None if len(lengths) == 1 else build_varlen(lengths, device="cuda")
+        .cuda()
+        .to(dtype)
+    )
+    layer.reset_parameters()
+    ref_layer = copy.deepcopy(layer).float()
+    # Preserve projection rounding before top-k selection.
+    ref_layer.indexer.to(dtype)
+    seq = sum(lengths)
+    x = torch.randn(1, seq, 48, device="cuda", dtype=dtype, requires_grad=True)
+    x_ref = x.detach().float().requires_grad_()
+    rope = _make_rope(1, seq, 8, dtype)
+    varlen = None if len(lengths) == 1 else build_varlen(lengths, device="cuda")
 
     res = layer(x, rope, varlen, return_indexer_loss=True, indexer_warmup=warmup)
     assert res.indexer_loss is not None
@@ -134,27 +125,51 @@ def test_minimax_matches_reference(lengths: list[int], block_size: int, num_bloc
         assert res_no_loss.indexer_loss is None
         torch.testing.assert_close(res.output, res_no_loss.output)
 
-    dense = warmup or max(lengths) <= block_size * num_blocks
-    ref_out, ref_kl = _minimax_reference(layer, ref_layer, x_ref, rope, lengths, block_size, num_blocks, 16, dense)
+    ref_out, ref_kl = _minimax_reference(ref_layer, x_ref, rope, lengths, warmup)
 
     tol = sdpa_tolerance_for(dtype)
     torch.testing.assert_close(res.output.float(), ref_out, atol=tol.atol, rtol=tol.rtol)
     torch.testing.assert_close(res.indexer_loss, ref_kl, atol=3e-2, rtol=3e-2)
 
+    res.indexer_loss.backward()
+    assert x.grad is None
+    assert all(p.grad is None for p in layer.projections.parameters())
+    assert all(p.grad is None for p in layer.o_proj.parameters())
+
     grad_out = torch.randn_like(res.output)
-    ((res.output.float() * grad_out.float()).sum() + res.indexer_loss).backward()
-    ((ref_out * grad_out.float()).sum() + ref_kl).backward()
+    res.output.backward(grad_out)
+    ref_kl.backward()
+    ref_out.backward(grad_out.float())
 
     grad_tol = grad_tolerance_for(dtype)
     assert_angle_and_norm_close(x.grad, x_ref.grad, tol=grad_tol, name="x.grad")
-    for (name, p), (_, p_ref) in zip(layer.named_parameters(), ref_layer.named_parameters(), strict=True):
-        assert p.grad is not None
-        assert p_ref.grad is not None
-        assert_angle_and_norm_close(p.grad, p_ref.grad, tol=grad_tol, name=name)
+    ref_params = dict(ref_layer.named_parameters())
+    for name, param in layer.named_parameters():
+        assert param.grad is not None, name
+        assert ref_params[name].grad is not None, name
+        assert_angle_and_norm_close(param.grad, ref_params[name].grad, tol=grad_tol, name=name)
+
+
+@pytest.mark.local
+def test_minimax_routes_each_kv_group_within_its_document() -> None:
+    indexer = MiniMaxBlockIndexer(hidden_size=2, num_key_value_heads=2, head_dim=1, block_size=2, num_blocks=2).cuda()
+    # The first group selects the largest key and the second selects the smallest.
+    with torch.no_grad():
+        indexer.q_proj.weight.copy_(torch.tensor([[1.0, 0.0], [-1.0, 0.0]]))
+        indexer.k_proj.weight.copy_(torch.tensor([[0.0, 1.0]]))
+    keys = torch.tensor([100.0, -100, 0, 9, -2, 8, 7, 0, -7, 4], device="cuda")
+    x = torch.stack((torch.ones_like(keys), keys), dim=-1).unsqueeze(0)
+
+    routing = indexer.route(x, build_varlen([3, 7], device="cuda"), need_state=False)
+    assert routing.indices is not None
+    expected = torch.tensor([[3, 4, 9, -1], [7, 8, 9, -1]], device="cuda", dtype=torch.int32)
+    assert torch.equal(routing.indices[0, -1], expected)
 
 
 @pytest.mark.local
 def test_minimax_validation_errors() -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        MiniMaxSparseAttention(32, 4, 2, 0, RotaryEmbeddingStyle.HALF)
     with pytest.raises(ValueError, match="must be positive"):
         MiniMaxSparseAttention(32, 4, 2, 16, RotaryEmbeddingStyle.HALF, block_size=0)
     with pytest.raises(ValueError, match="must be positive"):

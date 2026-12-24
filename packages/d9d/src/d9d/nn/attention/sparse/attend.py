@@ -80,6 +80,19 @@ def kl_divergence_sum(student_scores: torch.Tensor, teacher_logits: torch.Tensor
         probs = teacher_logits.masked_fill(empty_heads, 0.0).softmax(dim=-1).masked_fill(empty_heads, 0.0)
         active_heads = (~empty_heads).sum(dim=1).clamp_min(1)
         target = probs.sum(dim=1) / active_heads
+    return kl_divergence_from_target(student_scores, target)
+
+
+def kl_divergence_from_target(student_scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Sums the KL divergence from a teacher distribution to the student across query rows.
+
+    Args:
+        student_scores: Student logits with masked entries set to ``-inf``. Shape: ``(..., count)``.
+        target: Detached teacher probabilities, all zero for empty rows. Shape: ``(..., count)``.
+
+    Returns:
+        Scalar fp32 sum of KL divergences.
+    """
     empty_student = student_scores.isneginf().all(dim=-1, keepdim=True)
     log_probs = student_scores.masked_fill(empty_student, 0.0).log_softmax(dim=-1)
     log_probs = log_probs.masked_fill(target.eq(0), 0.0)
