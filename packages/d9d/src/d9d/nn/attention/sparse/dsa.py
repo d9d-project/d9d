@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Literal, overload
 
 import torch
@@ -10,7 +11,7 @@ from ..types import VarlenMetadata
 from .attend import detached_projections, sparse_attend
 from .kpool import KPoolIndexer
 from .lightning_indexer import LightningIndexer
-from .projections import GroupedQueryProjections, LatentAttentionProjections
+from .projections import GroupedQueryProjections, LatentAttentionProjections, LatentProjectionOutput
 from .types import IndexRouting, SparseAttentionOutput, SparseIndexer
 
 
@@ -171,6 +172,19 @@ class GroupedQuerySparseAttention(nn.Module, ModuleLateInit):
         self.o_proj.reset_parameters()
 
 
+def _mla_attention(
+    proj: LatentProjectionOutput,
+    indices: torch.Tensor | None,
+    varlen: VarlenMetadata | None,
+    scale: float,
+    backend: SdpaBackend[None, None],
+) -> torch.Tensor:
+    attn = sparse_attend(proj.query, proj.key, proj.value, indices, varlen, scale, backend)
+    if proj.value_up_weight is not None:
+        attn = torch.einsum("bshr,hvr->bshv", attn, proj.value_up_weight.to(attn.dtype))
+    return attn.flatten(2)
+
+
 class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
     """DeepSeek Sparse Attention (DSA) layer with Multi-Head Latent Attention (MLA)."""
 
@@ -220,7 +234,6 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             ValueError: If ``index_kpool`` is not 1 or 4 when ``indexer`` is ``None``.
         """
         super().__init__()
-        self._scaling = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         self._absorb_kv_projection = absorb_kv_projection
         self.projections = LatentAttentionProjections(
             hidden_size=hidden_size,
@@ -255,6 +268,7 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             )
         else:
             raise ValueError(f"index_kpool ({index_kpool}) must be 1 or 4.")
+        self._scaling = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         self.o_proj = nn.Linear(num_attention_heads * v_head_dim, hidden_size, bias=False)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
 
@@ -321,41 +335,32 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             or the warm-up scalar loss (or ``(loss, routing)``) when ``indexer_warmup`` is ``True``.
         """
         batch, seq, _ = hidden_states.shape
-        x_det = hidden_states.detach()
-        rope_det = (position_embeddings[0].detach(), position_embeddings[1].detach())
-        if indexer_warmup:
-            with detached_projections(hidden_states.device):
-                proj = self.projections(hidden_states, position_embeddings, absorb=False)
-            raw = self.indexer.route(x_det, proj.query_latent, rope_det, varlen, need_state=True, select=False)
-            routing = IndexRouting(
-                indices=raw.indices,
-                state=raw.state,
-                is_warmup=True,
-                shape=(batch, seq),
-                packed=varlen is not None,
-                loss_fn=self.indexer.compute_loss,
-            )
-            kl = self.indexer.compute_loss(routing, proj.query, proj.key, self._scaling, varlen)
-            return (kl, routing) if return_routing else kl
-
         history = seq if varlen is None else varlen.max_seqlen
-        absorb = self._absorb_kv_projection and self.indexer.top_k < history
+        absorb = not indexer_warmup and self._absorb_kv_projection and self.indexer.top_k < history
+        with detached_projections(hidden_states.device) if indexer_warmup else nullcontext():
+            proj = self.projections(hidden_states, position_embeddings, absorb=absorb)
 
-        proj = self.projections(hidden_states, position_embeddings, absorb=absorb)
-        raw = self.indexer.route(x_det, proj.query_latent.detach(), rope_det, varlen, need_state=return_indexer_loss)
-        routing = IndexRouting(
-            indices=raw.indices,
-            state=raw.state,
-            is_warmup=False,
-            shape=(batch, seq),
-            packed=varlen is not None,
-            loss_fn=self.indexer.compute_loss if return_indexer_loss else None,
+        # Without a Q bottleneck, query_latent aliases the input even under no_grad.
+        need_loss = indexer_warmup or return_indexer_loss
+        routing = self.indexer.route(
+            hidden_states.detach(),
+            proj.query_latent.detach(),
+            (position_embeddings[0].detach(), position_embeddings[1].detach()),
+            varlen,
+            need_state=need_loss,
+            select=not indexer_warmup,
         )
+        if return_routing:
+            routing = routing._replace(
+                shape=(batch, seq),
+                cu_seqlens=None if varlen is None else varlen.cu_seqlens,
+                loss_fn=self.indexer.compute_loss if need_loss else None,
+            )
+        if indexer_warmup:
+            loss = self.indexer.compute_loss(routing, proj.query, proj.key, self._scaling, varlen)
+            return (loss, routing) if return_routing else loss
 
-        attn = sparse_attend(proj.query, proj.key, proj.value, routing.indices, varlen, self._scaling, self.kernel)
-        if proj.value_up_weight is not None:
-            attn = torch.einsum("bshr,hvr->bshv", attn, proj.value_up_weight.to(attn.dtype))
-        output = self.o_proj(attn.flatten(2))
+        output = self.o_proj(_mla_attention(proj, routing.indices, varlen, self._scaling, self.kernel))
 
         loss = (
             self.indexer.compute_loss(routing, proj.query.detach(), proj.key.detach(), self._scaling, varlen)
@@ -451,7 +456,6 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             absorb_kv_projection: If ``True``, absorbs ``kv_up_proj`` into queries on sparse paths.
         """
         super().__init__()
-        self._scaling = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         self._absorb_kv_projection = absorb_kv_projection
         self.projections = LatentAttentionProjections(
             hidden_size=hidden_size,
@@ -464,6 +468,7 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             qk_down_norm_eps=qk_down_norm_eps,
             rope_style=rope_style,
         )
+        self._scaling = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         self.o_proj = nn.Linear(num_attention_heads * v_head_dim, hidden_size, bias=False)
         self.kernel: SdpaBackend[None, None] = build_sdpa_backend(sdpa_backend)
 
@@ -474,7 +479,6 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
         seq: int,
         varlen: VarlenMetadata | None,
         *,
-        need_loss: bool,
         indexer_warmup: bool,
     ) -> None:
         if routing.is_warmup != indexer_warmup:
@@ -482,17 +486,17 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
                 f"Producer (is_warmup={routing.is_warmup}) and consumer (indexer_warmup={indexer_warmup}) "
                 "must use the same warm-up mode."
             )
-        if routing.shape is not None and routing.shape != (batch, seq):
+        if routing.shape != (batch, seq):
             raise ValueError(
                 f"routing shape ({routing.shape}) does not match hidden_states batch/seq ({(batch, seq)})."
             )
-        if routing.packed != (varlen is not None):
-            raise ValueError(f"routing packed mode ({routing.packed}) does not match varlen ({varlen is not None}).")
-        if need_loss and (routing.state is None or routing.loss_fn is None):
-            raise ValueError(
-                "routing does not carry differentiable indexer state. "
-                "Request return_indexer_loss=True (or warm-up) on the producing layer."
-            )
+        boundaries = None if varlen is None else varlen.cu_seqlens
+        if routing.cu_seqlens is boundaries:
+            return
+        if routing.cu_seqlens is None or boundaries is None:
+            raise ValueError("routing packed mode does not match varlen.")
+        if routing.cu_seqlens.device != boundaries.device or not torch.equal(routing.cu_seqlens, boundaries):
+            raise ValueError("routing segment boundaries do not match varlen.")
 
     @overload
     def forward(
@@ -543,7 +547,7 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             fp32 warm-up loss when ``indexer_warmup`` is ``True``.
 
         Raises:
-            ValueError: If ``routing`` does not match the consumer's batch/seq shape, packed mode,
+            ValueError: If ``routing`` does not match the consumer's batch/seq shape, segment boundaries,
                 warm-up mode or required indexer state.
         """
         batch, seq, _ = hidden_states.shape
@@ -552,7 +556,6 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
             batch,
             seq,
             varlen,
-            need_loss=return_indexer_loss or indexer_warmup,
             indexer_warmup=indexer_warmup,
         )
         if indexer_warmup:
@@ -562,10 +565,7 @@ class SharedMultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
 
         absorb = self._absorb_kv_projection and routing.indices is not None
         proj = self.projections(hidden_states, position_embeddings, absorb=absorb)
-        attn = sparse_attend(proj.query, proj.key, proj.value, routing.indices, varlen, self._scaling, self.kernel)
-        if proj.value_up_weight is not None:
-            attn = torch.einsum("bshr,hvr->bshv", attn, proj.value_up_weight.to(attn.dtype))
-        output = self.o_proj(attn.flatten(2))
+        output = self.o_proj(_mla_attention(proj, routing.indices, varlen, self._scaling, self.kernel))
 
         loss = (
             routing.compute_loss(proj.query.detach(), proj.key.detach(), self._scaling, varlen)
