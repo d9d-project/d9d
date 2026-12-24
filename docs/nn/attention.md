@@ -78,7 +78,7 @@ Set `index_kpool=4` on `MultiHeadLatentSparseAttention` (or pass a `KPoolIndexer
 
 *   `index_top_k` counts tokens and must be a positive multiple of 4; each query also attends to the zero to three visible tokens in its current incomplete block.
 *   `KPoolIndexer` uses a learned four-token position bias instead of RoPE and works with both `absorb_kv_projection=True` and `SharedMultiHeadLatentSparseAttention`.
-*   The auxiliary KL objective distills the teacher's per-head attention probability mass summed over each complete four-token pool (averaged across heads).
+*   For the auxiliary KL loss, each teacher head normalizes over tokens in selected complete pools, excluding the tail. The target sums token probabilities within each pool and averages across heads. Warm-up uses all visible complete pools. Documents without a complete pool contribute zero loss and zero indexer gradients.
 
 ### Qwen Sparse Attention
 

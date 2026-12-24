@@ -7,22 +7,17 @@ from torch import nn
 
 from ...late_init import ModuleLateInit
 from ..types import VarlenMetadata
-from .attend import (
-    chunk_size_for,
-    detached_projections,
-    kl_divergence_sum,
-    run_chunked_loss,
-)
+from .attend import chunk_size_for, detached_projections, kl_divergence_sum, run_chunked_loss
 from .microblocks import MICROBLOCK_SIZE, Microblocks
 from .types import IndexRouting
 
 
 class _KPoolState(NamedTuple):
-    q: torch.Tensor
-    k: torch.Tensor
+    queries: torch.Tensor
+    pooled_keys: torch.Tensor
     weights: torch.Tensor
     blocks: torch.Tensor | None
-    starts: torch.Tensor
+    pool_tokens: torch.Tensor
     lo: torch.Tensor
     hi: torch.Tensor
 
@@ -66,18 +61,6 @@ def _select_kpool_blocks(
     return out
 
 
-def _expand_pool_tokens_only(block_ids: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
-    batch, rows, count = block_ids.shape
-    num_blocks = int(starts.shape[0])
-    if count == 0 or num_blocks == 0:
-        return torch.full((batch, rows, count * MICROBLOCK_SIZE), -1, device=block_ids.device, dtype=torch.int32)
-    valid = (block_ids >= 0) & (block_ids < num_blocks)
-    safe = block_ids.long().clamp(0, num_blocks - 1)
-    offsets = torch.arange(MICROBLOCK_SIZE, device=block_ids.device, dtype=torch.int32)
-    tok = starts[safe].unsqueeze(-1) + offsets
-    return tok.masked_fill(~valid.unsqueeze(-1), -1).reshape(batch, rows, count * MICROBLOCK_SIZE)
-
-
 class KPoolIndexer(nn.Module, ModuleLateInit):
     """Four-token KPool indexer with learned per-channel pooling gates and position bias.
 
@@ -119,7 +102,6 @@ class KPoolIndexer(nn.Module, ModuleLateInit):
         self._num_heads = num_heads
         self._head_dim = head_dim
         self._top_k = top_k
-        self._num_blocks_budget = top_k // MICROBLOCK_SIZE
         self._weight_scale = num_heads**-0.5
 
         self.q_proj = nn.Linear(actual_query_width, num_heads * head_dim, bias=False)
@@ -153,20 +135,16 @@ class KPoolIndexer(nn.Module, ModuleLateInit):
             ``(batch, seq_len, num_heads, head_dim)``, ``(batch, num_blocks, head_dim)`` and
             ``(batch, seq_len, num_heads)``.
         """
-        q = self.q_proj(query_inputs).unflatten(-1, (self._num_heads, self._head_dim))
-        keys_tok = self.k_norm(self.k_proj(hidden_states)).to(q.dtype)
-        gates_tok = self.pool_gate(hidden_states)
-        weights = self.weights_proj(hidden_states).to(q.dtype) * self._weight_scale
+        queries = self.q_proj(query_inputs).unflatten(-1, (self._num_heads, self._head_dim))
+        token_keys = self.k_norm(self.k_proj(hidden_states)).to(queries.dtype)
+        token_gates = self.pool_gate(hidden_states)
+        weights = self.weights_proj(hidden_states).to(queries.dtype) * self._weight_scale
 
-        if layout.num_blocks == 0:
-            pooled = keys_tok.new_empty((hidden_states.shape[0], 0, self._head_dim))
-            return q, pooled, weights
-
+        # Empty gathers keep the pooling parameters in the graph for short documents.
         members = layout.members()
-        keys_blk = keys_tok[:, members]
-        gates = gates_tok[:, members].float() + self.position_bias.float()
-        pooled = (keys_blk.float() * gates.softmax(dim=2)).sum(dim=2).to(q.dtype)
-        return q, pooled, weights
+        gates = token_gates[:, members].float() + self.position_bias.float()
+        pooled = (token_keys[:, members].float() * gates.softmax(dim=2)).sum(dim=2)
+        return queries, pooled.to(queries.dtype), weights
 
     def route(
         self,
@@ -195,18 +173,29 @@ class KPoolIndexer(nn.Module, ModuleLateInit):
         layout = Microblocks.build(hidden_states.shape[1], hidden_states.device, varlen)
         ctx = nullcontext() if need_state else detached_projections(hidden_states.device)
         with ctx:
-            iq, ik, iw = self(hidden_states, query_inputs, layout)
+            queries, pooled_keys, weights = self(hidden_states, query_inputs, layout)
 
-        if not select:
-            state = _KPoolState(iq, ik, iw, None, layout.starts, layout.lo, layout.hi) if need_state else None
-            return IndexRouting(indices=None, state=state, is_warmup=True)
+        if select:
+            blocks = _select_kpool_blocks(
+                queries.detach(),
+                pooled_keys.detach(),
+                weights.detach(),
+                layout,
+                self._top_k // MICROBLOCK_SIZE,
+                packed=varlen is not None,
+            )
+            indices = layout.expand_blocks_with_tail(blocks)
+            # The causal tail contributes to attention, but never to the pool-level loss.
+            pool_tokens = indices[..., : blocks.shape[-1] * MICROBLOCK_SIZE]
+        else:
+            blocks = None
+            indices = None
+            pool_tokens = layout.members().flatten().to(torch.int32)
 
-        blocks = _select_kpool_blocks(
-            iq.detach(), ik.detach(), iw.detach(), layout, self._num_blocks_budget, packed=varlen is not None
-        )
-        token_ids = layout.expand_blocks_with_tail(blocks)
-        state = _KPoolState(iq, ik, iw, blocks, layout.starts, layout.lo, layout.hi) if need_state else None
-        return IndexRouting(indices=token_ids, state=state, is_warmup=False)
+        state = None
+        if need_state:
+            state = _KPoolState(queries, pooled_keys, weights, blocks, pool_tokens, layout.lo, layout.hi)
+        return IndexRouting(indices=indices, state=state, is_warmup=not select)
 
     def compute_loss(
         self,
@@ -234,39 +223,37 @@ class KPoolIndexer(nn.Module, ModuleLateInit):
         del varlen
         if not isinstance(routing.state, _KPoolState):
             raise ValueError("routing.state must be a KPool state produced by KPoolIndexer.route().")
-        iq, ik, iw, blocks, starts, lo, hi = routing.state
+        queries, pooled_keys, weights, blocks, pool_tokens, lo, hi = routing.state
         batch, seq_len, teacher_heads, _ = teacher_q.shape
-        num_blocks = int(starts.shape[0])
-        count = num_blocks if blocks is None else int(blocks.shape[-1])
+        count = pooled_keys.shape[1] if blocks is None else blocks.shape[-1]
         if batch == 0 or seq_len == 0 or count == 0:
-            return iq.flatten()[:0].float().sum() + ik.flatten()[:0].float().sum() + iw.flatten()[:0].float().sum()
+            return queries[:, :0].float().sum() + pooled_keys[:, :0].float().sum() + weights[:, :0].float().sum()
 
         index_scale = self._head_dim**-0.5
-        ik_4d = ik.unsqueeze(2)
-        all_block_ids = torch.arange(count, device=iq.device, dtype=torch.int32)
         chunk = chunk_size_for(batch, count * max(teacher_heads * MICROBLOCK_SIZE, self._num_heads))
 
-        def _chunk(start: int, end: int, q_all: torch.Tensor, k_all: torch.Tensor, w_all: torch.Tensor) -> torch.Tensor:
-            with torch.autocast(device_type=q_all.device.type, enabled=False):
-                if blocks is None:
-                    rows = all_block_ids[None, :].expand(end - start, count)
-                    invalid_range = (rows < lo[start:end, None]) | (rows >= hi[start:end, None])
-                    ids = rows.masked_fill(invalid_range, -1).unsqueeze(0).expand(batch, -1, -1)
-                else:
-                    ids = blocks[:, start:end]
+        def _chunk(start: int, end: int, q: torch.Tensor, k: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            if blocks is None:
+                # Warm-up scores every pool, masking incomplete and out-of-document pools.
+                columns = torch.arange(count, device=q.device, dtype=torch.int32)
+                invalid = (columns < lo[start:end, None]) | (columns >= hi[start:end, None])
+                ids = columns.masked_fill(invalid, -1).expand(batch, -1, -1)
+                tokens = pool_tokens.expand(batch, end - start, -1)
+            else:
+                ids = blocks[:, start:end]
+                tokens = pool_tokens[:, start:end]
 
+            with torch.autocast(device_type=q.device.type, enabled=False):
                 with torch.no_grad():
-                    tok = _expand_pool_tokens_only(ids, starts)
-                    t_dots = selected_dots(teacher_q[:, start:end], teacher_k, tok) * attention_scale
-                    t_pool = t_dots.unflatten(-1, (count, MICROBLOCK_SIZE)).logsumexp(dim=-1)
-                    t_pool = t_pool.masked_fill(ids[:, :, None, :] < 0, -torch.inf).transpose(1, 2)
+                    logits = selected_dots(teacher_q[:, start:end], teacher_k, tokens) * attention_scale
+                    teacher = logits.unflatten(-1, (count, MICROBLOCK_SIZE)).logsumexp(dim=-1)
+                    teacher = teacher.masked_fill(ids[:, :, None, :] < 0, -torch.inf).transpose(1, 2)
 
-                s_dots = selected_dots(q_all[:, start:end], k_all, ids)
-                scores = ((s_dots * index_scale).relu() * w_all[:, start:end].float().unsqueeze(-1)).sum(dim=2)
-                scores = scores.masked_fill(ids < 0, -torch.inf)
-                return kl_divergence_sum(scores, t_pool)
+                dots = selected_dots(q[:, start:end], k, ids)
+                scores = ((dots * index_scale).relu() * w[:, start:end].float().unsqueeze(-1)).sum(dim=2)
+                return kl_divergence_sum(scores.masked_fill(ids < 0, -torch.inf), teacher)
 
-        total = run_chunked_loss(seq_len, chunk, _chunk, (iq, ik_4d, iw), iq.device)
+        total = run_chunked_loss(seq_len, chunk, _chunk, (queries, pooled_keys.unsqueeze(2), weights), queries.device)
         return total / (batch * seq_len)
 
     def reset_parameters(self) -> None:

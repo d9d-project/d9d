@@ -2,6 +2,7 @@ import copy
 
 import pytest
 import torch
+import torch.nn.functional as F
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters
 from d9d.nn.attention import (
     KPoolIndexer,
@@ -16,6 +17,7 @@ from d9d_dev.nn.helper import (
     build_varlen,
     check_grad_distance_all_local_dist,
     copy_params_local_to_dist,
+    forward_tolerance_for,
     grad_tolerance_for,
     sdpa_tolerance_for,
     sync_grads_manually,
@@ -30,159 +32,252 @@ def _make_rope(batch: int, seq: int, dim: int, dtype: torch.dtype) -> tuple[torc
     return cos.unsqueeze(0).expand(batch, -1, -1).contiguous(), sin.unsqueeze(0).expand(batch, -1, -1).contiguous()
 
 
-@pytest.mark.local
-@pytest.mark.parametrize("warmup", [False, True])
-@pytest.mark.parametrize("absorb", [False, True])
-@pytest.mark.parametrize("autocast", [False, True])
-def test_kpool_matches_reference(warmup: bool, absorb: bool, autocast: bool) -> None:
-    if warmup and absorb:
-        pytest.skip("Dense warm-up does not run absorbed sparse attention.")
-    dtype = torch.float32 if autocast else torch.bfloat16
-    with torch_seed(42):
-        layer = (
-            MultiHeadLatentSparseAttention(
-                hidden_size=48,
-                num_attention_heads=4,
-                qk_nope_head_dim=8,
-                qk_rope_head_dim=8,
-                v_head_dim=8,
-                kv_lora_rank=16,
-                q_lora_rank=16,
-                qk_down_norm_eps=1e-6,
-                index_n_heads=4,
-                index_head_dim=16,
-                index_top_k=8,
-                rope_style=RotaryEmbeddingStyle.HALF,
-                absorb_kv_projection=absorb,
-                index_kpool=4,
-            )
-            .cuda()
-            .to(dtype)
-        )
-        layer.reset_parameters()
-        with torch.no_grad():
-            layer.indexer.pool_gate.weight.normal_(std=0.1)
-            layer.indexer.position_bias.normal_(std=0.1)
-        ref_layer = copy.deepcopy(layer).float()
+def _build_layer(
+    *, absorb: bool = False, index_kpool: int = 4, q_lora_rank: int | None = 16
+) -> MultiHeadLatentSparseAttention:
+    layer = MultiHeadLatentSparseAttention(
+        hidden_size=48,
+        num_attention_heads=4,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=8,
+        v_head_dim=8,
+        kv_lora_rank=16,
+        q_lora_rank=q_lora_rank,
+        qk_down_norm_eps=1e-6,
+        index_n_heads=8,
+        index_head_dim=16,
+        index_top_k=8,
+        rope_style=RotaryEmbeddingStyle.HALF,
+        absorb_kv_projection=absorb,
+        index_kpool=index_kpool,
+    ).cuda()
+    layer.reset_parameters()
+    return layer
 
-        lengths = [7, 18]
-        seq = sum(lengths)
-        x = torch.randn(1, seq, 48, device="cuda", dtype=dtype, requires_grad=True)
-        rope = _make_rope(1, seq, 8, dtype)
-        varlen = build_varlen(lengths, device="cuda")
+
+def _reference_scores(
+    indexer: KPoolIndexer, x: torch.Tensor, latent: torch.Tensor, pools: torch.Tensor
+) -> torch.Tensor:
+    head_dim = indexer.k_proj.out_features
+    queries = indexer.q_proj(latent).unflatten(-1, (-1, head_dim))
+    keys = indexer.k_norm(indexer.k_proj(x)).to(queries.dtype)
+    gates = indexer.pool_gate(x)[:, pools].float() + indexer.position_bias.float()
+    pooled = (keys[:, pools].float() * gates.softmax(dim=2)).sum(dim=2).to(queries.dtype)
+    weights = indexer.weights_proj(x) * queries.shape[2] ** -0.5
+    with torch.autocast(x.device.type, enabled=False):
+        dots = torch.einsum("bshd,bkd->bshk", queries.float(), pooled.float()) * head_dim**-0.5
+        return (dots.relu() * weights.float().unsqueeze(-1)).sum(dim=2)
+
+
+def _reference(
+    layer: MultiHeadLatentSparseAttention,
+    x: torch.Tensor,
+    rope: tuple[torch.Tensor, torch.Tensor],
+    lengths: list[int],
+    *,
+    warmup: bool,
+    autocast: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Enumerate pools within each document independently of the routing implementation.
+    batch, seq, _ = x.shape
+    starts = []
+    doc_starts = []
+    offset = 0
+    for length in lengths:
+        starts.extend(range(offset, offset + length - 3, 4))
+        doc_starts.extend([offset] * length)
+        offset += length
+
+    positions = torch.arange(seq, device=x.device)
+    begin = torch.tensor(doc_starts, device=x.device)
+    block_starts = torch.tensor(starts, device=x.device)
+    pools = block_starts[:, None] + torch.arange(4, device=x.device)
+    visible = (block_starts >= begin[:, None]) & (block_starts + 3 <= positions[:, None])
+    selected = visible.expand(batch, -1, -1)
+
+    # Match projection rounding at the top-k cutoff, then use dense fp32 attention.
+    assert isinstance(layer.indexer, KPoolIndexer)
+    with torch.autocast("cuda", torch.bfloat16, enabled=autocast):
+        with torch.no_grad():
+            latent = layer.projections(x.detach(), rope).query_latent
+        scores = _reference_scores(layer.indexer, x.detach(), latent.detach(), pools)
+    budget = layer.indexer.top_k // 4
+    if not warmup and budget < len(starts):
+        ranking = scores.detach().masked_fill(~selected, -torch.inf)
+        picks = ranking.topk(budget, sorted=False).indices
+        selected = selected & torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, picks, True)
+
+    proj = layer.projections.float()(x.float(), (rope[0].float(), rope[1].float()))
+    logits = torch.einsum("bshd,bthd->bhst", proj.query, proj.key) * proj.query.shape[-1] ** -0.5
+    pool_mask = selected.repeat_interleave(4, dim=-1)
+    teacher = logits.detach()[..., pools.flatten()].masked_fill(~pool_mask[:, None], -torch.inf)
+    empty = ~selected.any(dim=-1, keepdim=True)
+    probs = teacher.masked_fill(empty[:, None], 0.0).softmax(dim=-1).masked_fill(empty[:, None], 0.0)
+    target = probs.unflatten(-1, (-1, 4)).sum(dim=-1).mean(dim=1)
+    student = scores.masked_fill(~selected, -torch.inf).masked_fill(empty, 0.0)
+    log_probs = student.log_softmax(dim=-1).masked_fill(~selected, 0.0)
+    loss = F.kl_div(log_probs, target, reduction="sum") / (batch * seq)
+
+    tail_start = begin + 4 * ((positions - begin + 1) // 4)
+    tail = (positions >= tail_start[:, None]) & (positions <= positions[:, None])
+    allowed = tail.expand(batch, -1, -1).clone()
+    allowed[..., pools.flatten()] |= pool_mask
+    attention = logits.masked_fill(~allowed[:, None], -torch.inf).softmax(dim=-1)
+    values = torch.einsum("bhst,bthd->bshd", attention, proj.value)
+    return layer.o_proj.float()(values.flatten(2)), loss
+
+
+@pytest.mark.local
+@pytest.mark.parametrize(("warmup", "absorb"), [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize("packed", [True, False])
+def test_kpool_matches_reference(warmup: bool, absorb: bool, autocast: bool, packed: bool) -> None:
+    dtype = torch.float32 if autocast else torch.bfloat16
+    layer = _build_layer(absorb=absorb).to(dtype)
+    assert isinstance(layer.indexer, KPoolIndexer)
+    with torch.no_grad():
+        layer.indexer.pool_gate.weight.normal_(std=0.1)
+        layer.indexer.position_bias.normal_(std=0.1)
+    ref = copy.deepcopy(layer)
+    lengths = [7, 18] if packed else [25]
+    batch = 1 if packed else 2
+    x = torch.randn(batch, sum(lengths), 48, device="cuda", dtype=dtype, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    rope = _make_rope(batch, sum(lengths), 8, dtype)
+    varlen = build_varlen(lengths, device="cuda") if packed else None
 
     with torch.autocast("cuda", torch.bfloat16, enabled=autocast):
         if warmup:
-            kl, route = layer.indexer_loss(x, rope, varlen, return_routing=True)
-            out = None
+            loss = layer.indexer_loss(x, rope, varlen)
+            output = None
         else:
-            res = layer(x, rope, varlen, return_indexer_loss=True, return_routing=True)
-            out, kl, route = res.output, res.indexer_loss, res.routing
-            assert kl is not None
-            assert route is not None
+            result = layer(x, rope, varlen, return_indexer_loss=True)
+            output, loss = result.output, result.indexer_loss
+            assert loss is not None
 
-    assert isinstance(ref_layer.indexer, KPoolIndexer)
-    x_ref = x.detach().float().requires_grad_()
-    rope_ref = (rope[0].float(), rope[1].float())
-    proj_ref = ref_layer.projections(x_ref, rope_ref, absorb=False)
-    scale = proj_ref.query.shape[-1] ** -0.5
+    expected, expected_loss = _reference(ref, x_ref, rope, lengths, warmup=warmup, autocast=autocast)
+    loss_tol = forward_tolerance_for(torch.bfloat16)
+    torch.testing.assert_close(loss, expected_loss, atol=loss_tol.atol, rtol=loss_tol.rtol)
+    loss.backward()
+    expected_loss.backward()
+    assert x.grad is None
+    assert all(p.grad is None for p in layer.projections.parameters())
+    assert all(p.grad is None for p in layer.o_proj.parameters())
 
-    iq = ref_layer.indexer.q_proj(proj_ref.query_latent.detach()).view(seq, 4, 16)
-    keys = ref_layer.indexer.k_norm(ref_layer.indexer.k_proj(x_ref.detach()))[0]
-    gates = ref_layer.indexer.pool_gate(x_ref.detach())[0]
-    w = ref_layer.indexer.weights_proj(x_ref.detach())[0] * (4**-0.5)
-    tq, tk, tv = proj_ref.query[0], proj_ref.key[0], proj_ref.value[0]
-
-    expected_kl = iq.flatten()[:0].sum()
-    attn_mask = torch.zeros(seq, seq, device="cuda", dtype=torch.bool)
-    for begin, end in ((0, 7), (7, 25)):
-        for t in range(begin, end):
-            closed = (t + 1 - begin) // 4
-            first_tail = begin + closed * 4
-            selected = list(range(first_tail, t + 1))
-            if closed > 0:
-                tokens = torch.arange(begin, first_tail, device="cuda").view(-1, 4)
-                pooled = (keys[tokens] * (gates[tokens] + ref_layer.indexer.position_bias).softmax(dim=1)).sum(dim=1)
-                scores = ((iq[t] @ pooled.T * (16**-0.5)).relu() * w[t, :, None]).sum(dim=0)
-                if not warmup:
-                    assert route.indices is not None
-                    actual_ids = route.indices[0, t]
-                    in_doc = (actual_ids >= begin) & (actual_ids < first_tail)
-                    picks = ((actual_ids[in_doc] - begin) // 4).unique().long()
-                    assert len(picks) == min(closed, 2)
-                    scores, tokens = scores[picks], tokens[picks]
-                selected += tokens.flatten().tolist()
-                with torch.no_grad():
-                    teacher = torch.einsum("hd,nmhd->hnm", tq[t].detach(), tk[tokens].detach()) * scale
-                    target = teacher.flatten(1).softmax(dim=1).view_as(teacher).sum(dim=2).mean(dim=0)
-                term = torch.special.xlogy(target, target) - target * scores.log_softmax(dim=0)
-                expected_kl = expected_kl + term.sum()
-            attn_mask[t, selected] = True
-    expected_kl = expected_kl / seq
-
-    precision = torch.bfloat16 if autocast else dtype
-    torch.testing.assert_close(kl, expected_kl, atol=3e-2, rtol=3e-2)
-
-    if not warmup:
-        assert out is not None
-        logits = (torch.einsum("thd,shd->hts", tq, tk) * scale).masked_fill(~attn_mask[None], -torch.inf)
-        attn_ref = torch.einsum("hts,shd->thd", logits.softmax(dim=-1), tv).flatten(1).unsqueeze(0)
-        expected_out = ref_layer.o_proj(attn_ref)
-        tol = sdpa_tolerance_for(precision)
-        torch.testing.assert_close(out.float(), expected_out, atol=tol.atol, rtol=tol.rtol)
-
-    grad_tol = grad_tolerance_for(precision)
-    idx_grads = torch.autograd.grad(kl, list(layer.indexer.parameters()))
-    ref_grads = torch.autograd.grad(expected_kl, list(ref_layer.indexer.parameters()))
-    for got, want in zip(idx_grads, ref_grads, strict=True):
-        assert_angle_and_norm_close(got, want, tol=grad_tol)
+    grad_tol = grad_tolerance_for(torch.bfloat16)
+    if output is not None:
+        tol = sdpa_tolerance_for(torch.bfloat16)
+        torch.testing.assert_close(output.float(), expected, atol=tol.atol, rtol=tol.rtol)
+        grad_out = torch.randn_like(output)
+        output.backward(grad_out)
+        expected.backward(grad_out.float())
+        assert_angle_and_norm_close(x.grad, x_ref.grad, tol=grad_tol, name="input")
+    ref_params = dict(ref.named_parameters())
+    for name, param in layer.named_parameters():
+        if warmup and not name.startswith("indexer."):
+            continue
+        assert param.grad is not None, name
+        assert ref_params[name].grad is not None, name
+        assert_angle_and_norm_close(param.grad, ref_params[name].grad, tol=grad_tol, name=name)
 
 
 @pytest.mark.local
-def test_kpool_with_shared_consumer_and_short_docs() -> None:
-    with torch_seed(13):
-        producer = (
-            MultiHeadLatentSparseAttention(
-                48, 4, 8, 8, 8, 16, 16, 1e-6, 4, 16, 8, RotaryEmbeddingStyle.HALF, index_kpool=4
-            )
-            .cuda()
-            .to(torch.bfloat16)
-        )
-        consumer = (
-            SharedMultiHeadLatentSparseAttention(48, 4, 8, 8, 8, 16, 16, 1e-6, RotaryEmbeddingStyle.HALF)
-            .cuda()
-            .to(torch.bfloat16)
-        )
-        producer.reset_parameters()
-        consumer.reset_parameters()
-        x = torch.randn(1, 20, 48, device="cuda", dtype=torch.bfloat16)
-        rope = _make_rope(1, 20, 8, torch.bfloat16)
+def test_kpool_position_bias_selects_a_complete_block_within_the_document() -> None:
+    indexer = KPoolIndexer(hidden_size=4, num_heads=1, head_dim=4, top_k=4, query_width=1).cuda()
+    indexer.reset_parameters()
+    with torch.no_grad():
+        indexer.q_proj.weight.zero_()
+        indexer.q_proj.weight[0, 0] = 1
+        torch.nn.init.eye_(indexer.k_proj.weight)
+        indexer.weights_proj.weight.zero_()
+        indexer.weights_proj.weight[0, 2] = 1
+        indexer.position_bias[0].fill_(4)
+    # The block at 9 beats the block at 5 only when its first token gets extra weight.
+    ranks = torch.tensor([8] * 5 + [1, 3, 3, 3] + [3, 1, 1, 1] + [2] * 4 + [9], device="cuda", dtype=torch.float32)
+    ones = torch.ones_like(ranks)
+    x = torch.stack((ranks, -ranks, ones, -ones), dim=-1).unsqueeze(0)
+    rope = _make_rope(1, 18, 4, x.dtype)
+    varlen = build_varlen([5, 13], device="cuda")
+    route = indexer.route(x, ones.view(1, 18, 1), rope, varlen, need_state=False)
+    assert route.state is None
+    assert route.indices is not None
+    expected = torch.tensor(
+        [
+            [-1, -1, -1, -1, 5, -1, -1],
+            [5, 6, 7, 8, -1, -1, -1],
+            [9, 10, 11, 12, -1, -1, -1],
+            [9, 10, 11, 12, 17, -1, -1],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    torch.testing.assert_close(route.indices[0, [5, 8, 12, 17]], expected)
 
-    p_res = producer(x, rope, return_indexer_loss=True, return_routing=True)
-    assert p_res.routing is not None
-    assert p_res.indexer_loss is not None
-    c_res = consumer(p_res.output, rope, routing=p_res.routing, return_indexer_loss=True)
-    assert c_res.indexer_loss is not None
-    (c_res.output.float().mean() + p_res.indexer_loss + c_res.indexer_loss).backward()
-    assert all(p.grad is not None for p in producer.indexer.parameters())
 
-    # Documents shorter than 4 tokens (zero complete pools) run cleanly without errors.
-    short_x = torch.randn(1, 3, 48, device="cuda", dtype=torch.bfloat16)
-    short_rope = _make_rope(1, 3, 8, torch.bfloat16)
-    short_res = producer(short_x, short_rope, return_indexer_loss=True)
-    assert short_res.output.shape == short_x.shape
-    assert short_res.indexer_loss is not None
-    assert short_res.indexer_loss.eq(0).item()
+@pytest.mark.local
+@pytest.mark.parametrize("warmup", [False, True])
+def test_kpool_short_documents_have_zero_loss_and_gradients(warmup: bool) -> None:
+    layer = _build_layer(q_lora_rank=None).to(torch.bfloat16)
+    lengths = [2, 2, 3]
+    varlen = build_varlen(lengths, device="cuda")
+    x = torch.randn(1, sum(lengths), 48, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    rope = _make_rope(1, sum(lengths), 8, x.dtype)
+    if warmup:
+        loss = layer.indexer_loss(x, rope, varlen)
+    else:
+        result = layer(x, rope, varlen, return_indexer_loss=True)
+        assert torch.isfinite(result.output).all()
+        loss = result.indexer_loss
+        assert loss is not None
+    torch.testing.assert_close(loss, loss.new_zeros(()), atol=0, rtol=0)
+    loss.backward()
+    assert x.grad is None
+    for name, param in layer.indexer.named_parameters():
+        assert param.grad is not None, name
+        assert torch.count_nonzero(param.grad) == 0, name
+
+
+@pytest.mark.local
+def test_kpool_consumer_loss_only_updates_producer_indexer() -> None:
+    producer = _build_layer().to(torch.bfloat16)
+    consumer = (
+        SharedMultiHeadLatentSparseAttention(
+            hidden_size=48,
+            num_attention_heads=4,
+            qk_nope_head_dim=8,
+            qk_rope_head_dim=8,
+            v_head_dim=8,
+            kv_lora_rank=16,
+            q_lora_rank=16,
+            qk_down_norm_eps=1e-6,
+            rope_style=RotaryEmbeddingStyle.HALF,
+        )
+        .cuda()
+        .to(torch.bfloat16)
+    )
+    consumer.reset_parameters()
+    x = torch.randn(1, 20, 48, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    rope = _make_rope(1, 20, 8, x.dtype)
+    produced = producer(x, rope, return_indexer_loss=True, return_routing=True)
+    assert produced.routing is not None
+    result = consumer(produced.output, rope, routing=produced.routing, return_indexer_loss=True)
+    assert result.indexer_loss is not None
+    result.indexer_loss.backward()
+    assert x.grad is None
+    assert all(p.grad is None for p in consumer.parameters())
+    assert all(p.grad is None for p in producer.projections.parameters())
+    assert all(p.grad is None for p in producer.o_proj.parameters())
+    for name, param in producer.indexer.named_parameters():
+        assert param.grad is not None, name
+        assert torch.count_nonzero(param.grad) > 0, name
 
 
 @pytest.mark.local
 def test_kpool_validation_errors() -> None:
     with pytest.raises(ValueError, match="multiple of 4"):
-        KPoolIndexer(32, 4, 16, top_k=6)
+        KPoolIndexer(hidden_size=32, num_heads=4, head_dim=16, top_k=6)
     with pytest.raises(ValueError, match="index_kpool"):
-        MultiHeadLatentSparseAttention(
-            32, 4, 8, 8, 8, 16, None, 1e-6, 4, 16, 8, RotaryEmbeddingStyle.HALF, index_kpool=2
-        )
+        _build_layer(index_kpool=2)
 
 
 @pytest.mark.distributed
@@ -190,21 +285,10 @@ def test_kpool_sharded_training(dist_ctx_factory) -> None:
     ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=4)))
     mesh = ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD]
 
-    def _build() -> MultiHeadLatentSparseAttention:
-        layer = (
-            MultiHeadLatentSparseAttention(
-                64, 8, 16, 8, 16, 24, 24, 1e-6, 4, 16, 8, RotaryEmbeddingStyle.HALF, index_kpool=4
-            )
-            .cuda()
-            .to(torch.bfloat16)
-        )
-        layer.reset_parameters()
-        return layer
-
     with torch_seed(42):
-        ref = _build()
-        sharded = _build()
-        x_global = torch.randn(8, 24, 64, device="cuda", dtype=torch.bfloat16)
+        ref = _build_layer().to(torch.bfloat16)
+        sharded = _build_layer().to(torch.bfloat16)
+        x_global = torch.randn(8, 24, 48, device="cuda", dtype=torch.bfloat16)
         cos_g, sin_g = _make_rope(8, 24, 8, torch.bfloat16)
 
     parallelize_hsdp(sharded, mesh, shard_dim=DenseDim.DP_CP_SHARD)
