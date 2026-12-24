@@ -292,7 +292,10 @@ class MultiHeadLatentSparseAttention(nn.Module, ModuleLateInit):
         if indexer_warmup:
             with detached_projections(hidden_states.device):
                 proj = self.projections(hidden_states, position_embeddings, absorb=False)
-            routing = self.indexer.route(x_det, proj.query_latent, rope_det, varlen, need_state=True, select=False)
+            # Without a query bottleneck, query_latent is the original input even under no_grad().
+            routing = self.indexer.route(
+                x_det, proj.query_latent.detach(), rope_det, varlen, need_state=True, select=False
+            )
             return self.indexer.compute_loss(routing, proj.query, proj.key, self._scaling, varlen)
 
         seq = hidden_states.shape[1]

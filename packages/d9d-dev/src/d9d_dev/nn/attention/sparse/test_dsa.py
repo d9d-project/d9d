@@ -153,7 +153,34 @@ def test_mla_dsa_matches_reference(absorb: bool, q_lora_rank: int | None, packed
 
 
 @pytest.mark.local
-def test_dsa_gradient_isolation_and_warmup() -> None:
+def test_lightning_indexer_routes_within_causal_document_prefix() -> None:
+    style = RotaryEmbeddingStyle.HALF
+    indexer = LightningIndexer(
+        hidden_size=4, num_heads=1, head_dim=4, top_k=2, rope_style=style, rope_dim=0, query_width=1
+    ).cuda()
+    torch.nn.init.eye_(indexer.q_proj.weight)
+    torch.nn.init.eye_(indexer.k_proj.weight)
+    torch.nn.init.eye_(indexer.weights_proj.weight)
+
+    # Each query reads the first key coordinate, which stays ordered by rank after LayerNorm.
+    rank = torch.tensor([3.0, 1.0, 2.0, 1.0, 4.0, 2.0, 3.0], device="cuda")
+    ones = torch.ones_like(rank)
+    x = torch.stack((rank, -rank, ones, -ones), dim=-1).unsqueeze(0)
+    queries = torch.ones(1, 7, 1, device="cuda")
+    rope = _make_rope(1, 7, 4, style, "cuda", torch.float32)
+    varlen = build_varlen([3, 4], device="cuda")
+
+    routing = indexer.route(x, queries, rope, varlen, need_state=False)
+    expected = torch.tensor(
+        [[[-1, 0], [0, 1], [0, 2], [-1, 3], [3, 4], [4, 5], [4, 6]]], device="cuda", dtype=torch.int32
+    )
+    assert routing.indices is not None
+    assert torch.equal(routing.indices.sort(dim=-1).values, expected)
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("q_lora_rank", [16, None])
+def test_dsa_gradient_isolation_and_warmup(q_lora_rank: int | None) -> None:
     with torch_seed(99):
         layer = MultiHeadLatentSparseAttention(
             hidden_size=48,
@@ -162,7 +189,7 @@ def test_dsa_gradient_isolation_and_warmup() -> None:
             qk_rope_head_dim=8,
             v_head_dim=8,
             kv_lora_rank=16,
-            q_lora_rank=16,
+            q_lora_rank=q_lora_rank,
             qk_down_norm_eps=1e-6,
             index_n_heads=2,
             index_head_dim=16,
