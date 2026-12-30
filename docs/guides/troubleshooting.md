@@ -6,7 +6,9 @@ This page shows how to read the logs of a d9d job, the first step for any proble
 
 ## Reading the Logs
 
-d9d logs to standard output on every rank. Each line starts with `[d9d]` and the coordinates of the rank in the base domain, e.g. `[d9d] [pp:0-dp:3-cp:0-tp:0]`.
+With [`configure_logging()`](../dist_context/index.md#logging), each line starts with the logger name and the coordinates of the rank, e.g. `[d9d.loop.run.train] [pp:0-dp:3-cp:0-tp:0]`.
+
+If the [`log` tracker](../tracker/index.md#log-log) shows no metrics, check that your logging configuration passes `INFO` messages from the `d9d` logger. If the root logger already has handlers, `configure_logging()` keeps their format and the existing log level.
 
 `torchrun` can write the output of each rank to its own file. `--log-dir` sets the directory, and `--tee 3` also keeps the output in the console. `--local-ranks-filter 0` prints only local rank 0 to the console:
 

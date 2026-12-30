@@ -19,7 +19,7 @@ A job without parallelism runs as a single process, so it does not need `torchru
 
 ```text
 ...
-[d9d] [pp:0-dp:0-cp:0-tp:0] ... - INFO - Starting job from scratch
+[d9d.loop.component.checkpointer] [pp:0-dp:0-cp:0-tp:0] ... - INFO - Starting job from scratch
 [d9d] [pp:0-dp:0-cp:0-tp:0] ... - INFO - step 0 (stage=train): loss=15.4595
 [d9d] [pp:0-dp:0-cp:0-tp:0] ... - INFO - step 0 (stage=train): l2_grad_norm_total=5.1186
 [d9d] [pp:0-dp:0-cp:0-tp:0] ... - INFO - step 1 (stage=train): loss=14.6085
@@ -51,7 +51,7 @@ The script has these parts:
 *   **`MLP`**: A standard `nn.Module`. It implements `reset_parameters()`, because d9d builds the model on the `meta` device and initializes it on the GPU. Its `forward()` takes `inputs` and `shared`, like every [pipeline stage](../pipelining/index.md). See [Model Design](../models/model_design.md).
 *   **`MLPProvider`**: Builds the model, distributes it and returns the [state mappers](../model_state/mapper.md) for loading and export. `parallelize_hsdp()` shards the model along `shard_dim` and replicates it along the other dimensions of the mesh slice. A job on one GPU does not call `parallelize_model_stage()`. See [Horizontal Parallelism](../parallel/index.md) and [Model Definition](../loop/interfaces/model.md).
 *   **`RegressionTask`**: Splits each microbatch into the model input and the state, and computes the loss. The five type parameters of `TrainTask` serve only type checking. See [User Tasks](../loop/interfaces/task.md).
-*   **`main()`**: `init_dist_context()` creates the [distributed context](../dist_context/index.md) from `mesh`, and the `with` block closes it. `TrainingConfigurator` wires the parts together. `configure()` builds the job, `train()` runs it and `export()` saves the weights. `load_checkpoint=False` exports the weights that are in memory after training, without loading the latest checkpoint first. See [Training Loop](../loop/train.md).
+*   **`main()`**: `init_dist_context()` creates the [distributed context](../dist_context/index.md) from `mesh`, and the `with` block closes it. [`configure_logging()`](../dist_context/index.md#logging) sets up Python logging with the rank coordinates. `TrainingConfigurator` wires the parts together. `configure()` builds the job, `train()` runs it and `export()` saves the weights. `load_checkpoint=False` exports the weights that are in memory after training, without loading the latest checkpoint first. See [Training Loop](../loop/train.md).
 
 ## The Configuration
 
@@ -66,7 +66,7 @@ The job makes one pass over the 65,536 samples: 256 steps of 256 samples.
 *   **`run.name`**: The name of the run and of its checkpoint directory.
 *   **`schedule.total_steps`**: The number of steps. Without it, the job makes one pass over the data.
 *   **`checkpointing`**: Where and how often the job saves checkpoints.
-*   **`logging.tracker`**: Where the logged values go. `log` writes them to the log, and `null` drops them. Other providers send them to W&B, TensorBoard, MLflow or Aim and need an extra. See [Experiment Tracking](../tracker/index.md).
+*   **`logging.tracker`**: Where the logged values go. `log` writes scalars to the `d9d` logger at `INFO`, and `null` drops them. Other providers send them to W&B, TensorBoard, MLflow or Aim and need an extra. See [Experiment Tracking](../tracker/index.md).
 
 [Configuration](../loop/config.md) describes every field and its default.
 

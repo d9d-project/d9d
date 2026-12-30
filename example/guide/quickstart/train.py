@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 import yaml
-from d9d.dist_context import DENSE_DOMAIN, DenseDim, DeviceMeshParameters, init_dist_context
+from d9d.dist_context import DENSE_DOMAIN, DenseDim, DeviceMeshParameters, configure_logging, init_dist_context
 from d9d.loop.auto import (
     AutoDataConfig,
     AutoDataProvider,
@@ -146,6 +146,7 @@ def main():
 
     # The context sets the GPU of this process and creates the process groups. The with block closes them.
     with init_dist_context(config.mesh) as dist_context:
+        configure_logging(dist_context)
         trainer = TrainingConfigurator(
             dist_context=dist_context,
             parameters=config.trainer,

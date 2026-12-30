@@ -7,7 +7,14 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import yaml
-from d9d.dist_context import METRIC_DOMAIN, DeviceMeshParameters, DistributedContext, MetricDim, init_dist_context
+from d9d.dist_context import (
+    METRIC_DOMAIN,
+    DeviceMeshParameters,
+    DistributedContext,
+    MetricDim,
+    configure_logging,
+    init_dist_context,
+)
 from d9d.loop.auto import AutoDataConfig, AutoDataProvider
 from d9d.loop.config import InferenceConfig
 from d9d.loop.control import (
@@ -24,8 +31,7 @@ from d9d.nn.head import LM_IGNORE_INDEX, SequenceCausalLMHeadShared, SequenceCau
 from finetune import DataConfig, Qwen3Provider, TextBatch, TextDataset, build_dataset
 from pydantic import BaseModel, ConfigDict
 
-# A child of the d9d logger, so its lines get the rank prefix that the configurator sets up.
-logger = logging.getLogger("d9d.evaluate")
+logger = logging.getLogger(__name__)
 
 
 class EvaluationConfig(BaseModel):
@@ -98,6 +104,7 @@ def main():
     config.inference.model_stage_factory.source_checkpoint = Path(sys.argv[2])
 
     with init_dist_context(config.mesh) as dist_context:
+        configure_logging(dist_context)
         inference = InferenceConfigurator(
             dist_context=dist_context,
             parameters=config.inference,

@@ -8,34 +8,33 @@ The `d9d.loop` package also provides the execution engine for distributed infere
 
 You build the `Inference` engine with the `InferenceConfigurator`. It combines the infrastructure configuration, the [job configuration](./config.md) and the user logic into an `Inference` object that is ready to run.
 
+Your script configures Python logging. To include the rank in each log line, call [`configure_logging()`](../dist_context/index.md#logging) before building the engine.
+
 ### The Configuration Lifecycle
 
 `InferenceConfigurator.configure()` runs a setup sequence similar to training, but for forward-only execution:
 
-1.  **Logging**:
-    *   Configures the `d9d` logger. Each line starts with the coordinates of the rank in the base domain of the [DistributedContext](../dist_context/index.md).
-
-2.  **Seed Scopes**:
+1.  **Seed Scopes**:
     *   Derives the root seed scope from `determinism.base_seed`. From here on, each call of user code runs with the global generators seeded from its own scope. See [Random Numbers in the Loop](./determinism.md).
 
-3.  **Task Instantiation**:
+2.  **Task Instantiation**:
     *   Creates the `InferenceTask`. It defines how inputs are built and what happens to the outputs, e.g. writing them to a JSONL file.
 
-4.  **Event Bus Initialization**:
+3.  **Event Bus Initialization**:
     *   Creates the global `EventBus`. The model provider and the task use it to [register custom hooks](./interfaces/events.md).
     *   Triggers the `EVENT_INFERENCE_CONFIG_STARTED` event.
 
-5.  **Data Stream Construction**:
+4.  **Data Stream Construction**:
     *   Calls the `DataProvider` to build the `MicrobatchPackStream`. The stream yields one pack (the microbatches of one step) per iteration.
     *   Triggers the `EVENT_INFERENCE_DATA_STREAM_READY` event.
 
-6.  **Model Materialization**:
+5.  **Model Materialization**:
     *   The `ModelStageFactory` builds the model, as in [training](./train.md#the-configuration-lifecycle).
     *   You can reuse the `ModelProvider` from training. An inference-only provider can skip `prepare_export_model_stage()`.
     *   The pipeline schedule is always `PipelineScheduleInferenceConfig`. `InferenceConfig` has no pipelining settings.
     *   Triggers the `EVENT_INFERENCE_MODEL_STAGES_READY` event.
 
-7.  **State Assembly**:
+6.  **State Assembly**:
     *   The components are packed into the `InferenceJobState`.
     *   The `Inference` engine is created with this state and returned.
 
@@ -88,10 +87,11 @@ The loop runs until it reaches `JobSchedule.total_steps`, as in [training](./tra
 Build the engine with an `InferenceConfigurator`, then call `infer()`:
 
 ```python
-from d9d.dist_context import init_dist_context
+from d9d.dist_context import configure_logging, init_dist_context
 from d9d.loop.run import InferenceConfigurator
 
 with init_dist_context(mesh_params) as dist_context:
+    configure_logging(dist_context)
     inference = InferenceConfigurator(
         dist_context=dist_context,         # Ranks, GPUs and device meshes
         parameters=config,                 # InferenceConfig (schedule, checkpointing, ...)

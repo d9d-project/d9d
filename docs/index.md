@@ -161,6 +161,7 @@ You write four parts: the data, the model, the task with the loss, and the model
     config = ProjectConfig.model_validate(yaml.safe_load(Path(sys.argv[1]).read_text()))
 
     with init_dist_context(config.mesh) as dist_context:
+        configure_logging(dist_context)
         trainer = TrainingConfigurator(
             dist_context=dist_context,
             parameters=config.trainer,
@@ -178,7 +179,7 @@ You write four parts: the data, the model, the task with the loss, and the model
         trainer.train()
     ```
 
-d9d owns the training loop: gradient synchronization and accumulation, clipping, checkpointing, logging and timeouts.
+The training loop handles gradient synchronization and accumulation, clipping, checkpointing, experiment tracking and timeouts.
 
 ## Scale Without Changing the Code
 

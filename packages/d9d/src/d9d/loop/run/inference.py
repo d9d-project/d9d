@@ -6,7 +6,7 @@ import torch
 from tqdm import tqdm
 
 from d9d.data import MicrobatchPack, build_device_pack_stream
-from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext, build_dist_logger
+from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
 from d9d.pipelining.factory import PipelineScheduleInferenceConfig
 from d9d.rng import SeedScope, fork_rng, fork_rng_child
 
@@ -182,17 +182,15 @@ class InferenceConfigurator:
     def configure(self) -> "Inference":
         """Builds all inference components and returns a configured ``Inference`` object.
 
-        It configures the ``d9d`` logger and builds the model, the data stream and the auxiliary components.
+        It builds the model, the data stream and the auxiliary components.
 
         Returns:
             A ready-to-use inference engine that holds the job state.
         """
-        dist_context = self._dist_context
-        build_dist_logger(dist_context, level=logging.INFO)
         seed_scope = SeedScope.root(self._parameters.determinism.base_seed)
 
         with fork_rng(seed_scope.child("configure")):
-            state = self._build_new_state(dist_context, seed_scope)
+            state = self._build_new_state(self._dist_context, seed_scope)
 
         return Inference(state)
 

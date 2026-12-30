@@ -59,7 +59,7 @@ See [Checkpointing](../loop/checkpointing.md#limits) for where `trainer.checkpoi
 
 ## Logs
 
-Every rank logs to standard output. See [Troubleshooting](./troubleshooting.md#reading-the-logs) for the log format and for per-rank log files.
+The Quickstart calls [`configure_logging(dist_context)`](../dist_context/index.md#logging) on every rank to write logs to standard output. Only rank 0 writes metrics to the [experiment tracker](../tracker/index.md). See [Troubleshooting](./troubleshooting.md#reading-the-logs) for the log format and for per-rank log files.
 
 ## Checkpoints and Resuming
 
