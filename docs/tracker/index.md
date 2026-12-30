@@ -2,13 +2,13 @@
 
 ## About
 
-The `d9d.tracker` package sends the loss, the metrics and the hyperparameters of a training job to an experiment tracker. The `trainer.logging.tracker` section of the configuration selects the tracker by its `provider` field. Only the main process logs.
+The `d9d.tracker` package sends the loss, the metrics and the hyperparameters of a training job to an experiment tracker. The `trainer.logging.tracker` section of the configuration selects the tracker by its `provider` field. Only the main process writes to the tracker.
 
 ## Choosing a Tracker
 
 ### Log (`log`)
 
-Writes each scalar as one line to the Python logger of d9d, next to the other messages of d9d. It needs no extra and no options. It does not log hyperparameters.
+Writes each scalar to the `d9d` logger at `INFO`. It needs no extra and no options. It does not log hyperparameters.
 
 ```yaml
 logging:
@@ -17,7 +17,7 @@ logging:
     provider: log
 ```
 
-A log line looks like this:
+To see these values, call [`configure_logging(dist_context)`](../dist_context/index.md#logging) as in the [Quickstart](../getting_started/quickstart.md). If you already configure Python logging, make sure the `d9d` logger and its handlers allow `INFO` messages.
 
 ```text
 [d9d] [pp:0-dp:0-cp:0-tp:0] 2026-11-05 01:16:45,007 - INFO - step 1 (stage=train): loss=14.6085

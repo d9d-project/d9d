@@ -16,28 +16,27 @@ The `TrainingConfigurator` combines:
 
 It returns a `Trainer` that holds a prepared `TrainJobState`.
 
+Your script configures Python logging. To include the rank in each log line, call [`configure_logging()`](../dist_context/index.md#logging) before building the trainer.
+
 ### The Configuration Lifecycle
 
 `TrainingConfigurator.configure()` runs these steps:
 
-1.  **Logging**:
-    *   Configures the `d9d` logger. Each line starts with the coordinates of the rank in the base domain of the [DistributedContext](../dist_context/index.md).
-
-2.  **Seed Scopes**:
+1.  **Seed Scopes**:
     *   Derives the root seed scope from `determinism.base_seed`. From here on, each call of user code runs with the global generators seeded from its own scope. See [Random Numbers in the Loop](./determinism.md).
 
-3.  **Task Instantiation**:
+2.  **Task Instantiation**:
     *   Creates the `TrainTask` with the `TrainTaskProvider`.
 
-4.  **Event Bus Initialization**:
+3.  **Event Bus Initialization**:
     *   Creates the global `EventBus`. The model provider and the task use it to [register custom hooks](./interfaces/events.md).
     *   Triggers the `EVENT_TRAIN_CONFIG_STARTED` event.
 
-5.  **Data Stream Construction**:
+4.  **Data Stream Construction**:
     *   Calls the `DataProvider` to build the `MicrobatchPackStream`. The stream yields one pack (the microbatches of one step) per iteration.
     *   Triggers the `EVENT_TRAIN_DATA_STREAM_READY` event.
 
-6.  **Model Materialization**:
+5.  **Model Materialization**:
     *   The `ModelStageFactory` builds each model stage:
         1.  **Meta Init**: The `ModelProvider` creates the model on the `meta` device, so no memory is allocated.
         2.  **Parallelization**: The `ModelProvider` shards or replicates the parameters as `DTensor`.
@@ -46,11 +45,11 @@ It returns a `Trainer` that holds a prepared `TrainJobState`.
         5.  **Source Loading (Optional)**: If configured, a pretrained checkpoint (e.g. from Hugging Face) is streamed into the model through its `ModelStateMapper`.
     *   Triggers the `EVENT_TRAIN_MODEL_STAGES_READY` event.
 
-7.  **Optimizer and LR Scheduler Setup**:
+6.  **Optimizer and LR Scheduler Setup**:
     *   The `OptimizerFactory` calls the `OptimizerProvider` and the `LRSchedulerProvider` once per local model stage.
     *   Triggers the `EVENT_TRAIN_OPTIMIZER_READY` and `EVENT_TRAIN_LR_SCHEDULER_READY` events.
 
-8.  **State Assembly**:
+7.  **State Assembly**:
     *   All components, including internal ones, are packed into the `TrainJobState`.
     *   The `Trainer` is created with this state and returned.
 
@@ -181,10 +180,11 @@ The round trip keeps object identity, optimizer state dict keys and `DTensor` me
 Build the trainer with a `TrainingConfigurator`, then call `train()`:
 
 ```python
-from d9d.dist_context import init_dist_context
+from d9d.dist_context import configure_logging, init_dist_context
 from d9d.loop.run import TrainingConfigurator
 
 with init_dist_context(mesh_params) as dist_context:
+    configure_logging(dist_context)
     trainer = TrainingConfigurator(
         dist_context=dist_context,         # Ranks, GPUs and device meshes
         parameters=config,                 # TrainerConfig (schedule, checkpointing, ...)

@@ -50,9 +50,10 @@ You write a few parts of a job, each behind an interface. d9d provides ready imp
 
 ```python
 with init_dist_context(config.mesh) as dist_context:  # The mesh config sets the parallelism degrees.
+    configure_logging(dist_context)
     trainer = TrainingConfigurator(
         dist_context=dist_context,
-        parameters=config.trainer,  # Sets the steps, checkpointing, logging and other loop settings.
+        parameters=config.trainer,  # Sets the steps, checkpointing, experiment tracking and other loop settings.
         data_provider=...,
         model_provider=...,
         task_provider=...,

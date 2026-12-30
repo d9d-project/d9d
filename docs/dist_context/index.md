@@ -69,6 +69,16 @@ Each domain names its dimensions with a `StrEnum`, e.g. `DenseDim.DP_REPLICATE`,
 
 Code that communicates checks `is_distributed` before it calls `mesh_for()`.
 
+## Logging
+
+`TrainingConfigurator` and `InferenceConfigurator` leave Python logging to your script. For logs with rank coordinates, call [`configure_logging(dist_context)`](#creating-the-context) on each rank after entering the `with` block.
+
+`configure_logging()` uses `logging.basicConfig()` to set the root logger to `INFO` by default and write to standard output. Its handler adds the logger name and the coordinates in `BASE_DOMAIN` to every message that reaches the root logger. This includes messages from your code and other libraries. A logger with `propagate=False` bypasses this handler.
+
+If the root logger already has handlers, `configure_logging()` leaves the configuration unchanged. The prefix stays in place after the `with` block ends. To use new coordinates in the same process, pass `force=True`. This removes and closes the existing root handlers before installing the new one.
+
+Replace `build_dist_logger()` with `configure_logging()`, which returns `None`. Get a logger for your module with `logging.getLogger(__name__)`.
+
 ## Extra Domains
 
 A new kind of parallelism adds a domain that splits the ranks differently. For example, an image model can split the `cp` ranks into height and width. Subclass `DeviceMeshDomain` and return the dimensions of the mesh from `mesh_dims()`, outermost first. The context lays out the ranks along them row-major, as `init_device_mesh()` does. So dimensions that keep the order of the base dimensions group the ranks as they do. A domain takes its own degrees in its constructor.
@@ -100,12 +110,13 @@ mesh:
 ### Creating the Context
 
 ```python
-from d9d.dist_context import DeviceMeshParameters, init_dist_context
+from d9d.dist_context import DeviceMeshParameters, configure_logging, init_dist_context
 from d9d.loop.run import TrainingConfigurator
 
 params = DeviceMeshParameters(data_parallel=8)
 
 with init_dist_context(params) as dist_context:
+    configure_logging(dist_context)
     trainer = TrainingConfigurator(
         dist_context=dist_context,
         # The parameters and the providers of the job.

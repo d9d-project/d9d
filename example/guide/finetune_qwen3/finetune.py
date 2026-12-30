@@ -7,7 +7,7 @@ import datasets
 import torch
 import yaml
 from d9d.data import pad_stack_1d
-from d9d.dist_context import DeviceMeshParameters, DistributedContext, init_dist_context
+from d9d.dist_context import DeviceMeshParameters, DistributedContext, configure_logging, init_dist_context
 from d9d.loop.auto import (
     AutoDataConfig,
     AutoDataProvider,
@@ -203,6 +203,7 @@ def main():
     config = ProjectConfig.model_validate(yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8")))
 
     with init_dist_context(config.mesh) as dist_context:
+        configure_logging(dist_context)
         trainer = TrainingConfigurator(
             dist_context=dist_context,
             parameters=config.trainer,
