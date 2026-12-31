@@ -118,8 +118,17 @@ class KernelBenchmark(abc.ABC):
 
 def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
     """Computes the relative L2 error of a tensor, ``|actual - reference| / |reference|``, over all elements."""
-    reference = reference.double()
-    return ((actual.double() - reference).norm() / reference.norm()).item()
+    squared_error = torch.zeros((), device=reference.device, dtype=torch.float64)
+    squared_norm = torch.zeros_like(squared_error)
+    # The sums run over chunks, so that the fp64 copies of a tensor of several GiB fit into memory.
+    chunk = 2**24
+    for actual_chunk, reference_chunk in zip(
+        actual.reshape(-1).split(chunk), reference.reshape(-1).split(chunk), strict=True
+    ):
+        reference_fp64 = reference_chunk.double()
+        squared_error += (actual_chunk.double() - reference_fp64).square().sum()
+        squared_norm += reference_fp64.square().sum()
+    return (squared_error.sqrt() / squared_norm.sqrt()).item()
 
 
 def _step(

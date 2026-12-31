@@ -1,11 +1,5 @@
 import torch
-from torch import Size
-
-from d9d.kernel.moe import (
-    fused_indices_to_multihot,
-    moe_permute_with_probs,
-    moe_unpermute_mask,
-)
+from d9d_kernel.moe_permute import moe_permute, moe_unpermute
 
 from ..grouped_mm import ExpertTokenGroups
 from .base import ExpertCommunicationHandler
@@ -25,37 +19,21 @@ class NoCommunicationHandler(ExpertCommunicationHandler):
         """
         self._num_experts = num_experts
 
-        self._hidden_shape_before_permute: Size | None = None
-        self._unpermute_mapping: torch.Tensor | None = None
+        self._row_map: torch.Tensor | None = None
 
     def dispatch(
         self, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, ExpertTokenGroups]:
-        routing_map, routing_probs = fused_indices_to_multihot(topk_ids, topk_weights, self._num_experts)
-
-        self._hidden_shape_before_permute = hidden_states.shape
-
         # Every token goes to exactly top-k experts, so the permuted row count is known without the counts.
-        hidden_states, routing_probs, reverse_permute_map = moe_permute_with_probs(
-            hidden_states, routing_probs, routing_map, num_out_tokens=topk_ids.numel()
+        hidden_states, routing_weights, tokens_per_expert, self._row_map = moe_permute(
+            hidden_states, topk_ids, topk_weights, num_experts=self._num_experts, num_out_rows=topk_ids.numel()
         )
-
-        self._unpermute_mapping = reverse_permute_map
-
-        # The tokens are permuted by the routing map, so it gives the counts of the experts on the device.
-        return hidden_states, routing_probs, ExpertTokenGroups(routing_map.sum(dim=0))
+        return hidden_states, routing_weights, ExpertTokenGroups(tokens_per_expert)
 
     def combine(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._unpermute_mapping is None:
+        if self._row_map is None:
             raise ValueError("Cannot run combine() before dispatch(). Call dispatch() first.")
 
-        hidden_states = moe_unpermute_mask(
-            hidden_states,
-            self._unpermute_mapping,
-            restore_shape=self._hidden_shape_before_permute,
-        )
-
-        self._unpermute_mapping = None
-        self._hidden_shape_before_permute = None
-
+        hidden_states = moe_unpermute(hidden_states, self._row_map)
+        self._row_map = None
         return hidden_states

@@ -1,11 +1,9 @@
 from typing import Any
 
 import torch
+from d9d_kernel.moe_permute import moe_permute, moe_unpermute
 from deep_ep import Buffer, EventOverlap
 from torch.autograd.function import FunctionCtx
-
-from d9d.kernel.moe.indices_to_multihot import fused_indices_to_multihot
-from d9d.kernel.moe.permute_with_probs import moe_permute_with_probs, moe_unpermute_mask
 
 from ..grouped_mm import ExpertTokenGroups
 from .base import ExpertCommunicationHandler
@@ -169,8 +167,7 @@ class DeepEpCommunicationHandler(ExpertCommunicationHandler):
         # Saved by dispatch() for combine().
 
         self._handle = None
-        self._hidden_shape_before_permute = None
-        self._unpermute_mapping = None
+        self._row_map = None
 
     def setup(self, group: torch.distributed.ProcessGroup, hidden_size: int, hidden_dtype: torch.dtype):
         """Initializes the DeepEP buffer and computes the number of experts per rank.
@@ -199,39 +196,31 @@ class DeepEpCommunicationHandler(ExpertCommunicationHandler):
             hidden_states, topk_ids, topk_weights, self._num_experts
         )
 
-        routing_map, routing_probs = fused_indices_to_multihot(topk_ids, topk_weights, self._num_experts_per_shard)
-
-        self._hidden_shape_before_permute = hidden_states.shape
-
-        hidden_states, routing_probs, reverse_permute_map = moe_permute_with_probs(
-            hidden_states, routing_probs, routing_map, num_out_tokens=tokens_per_expert.sum().item()
+        # DeepEP marks the experts of other ranks with -1. Its host counts give the number of the other entries.
+        hidden_states, routing_weights, device_tokens_per_expert, self._row_map = moe_permute(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            num_experts=self._num_experts_per_shard,
+            num_out_rows=int(tokens_per_expert.sum()),
         )
-
         self._handle = handle
-        self._unpermute_mapping = reverse_permute_map
 
-        # The tokens are permuted by the routing map, so it gives the counts of the experts on the device. DeepEP
-        # reports the same counts on the host, so nothing is copied between the host and the device.
+        # DeepEP reports the counts on the host as well, so nothing is copied between the host and the device.
         return (
             hidden_states,
-            routing_probs,
-            ExpertTokenGroups(routing_map.sum(dim=0), host_counts=tokens_per_expert),
+            routing_weights,
+            ExpertTokenGroups(device_tokens_per_expert, host_counts=tokens_per_expert),
         )
 
     def combine(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._handle is None:
             raise ValueError("Cannot run combine() before dispatch(). Call dispatch() first.")
 
-        hidden_states = moe_unpermute_mask(
-            hidden_states,
-            self._unpermute_mapping,
-            restore_shape=self._hidden_shape_before_permute,
-        )
-
+        hidden_states = moe_unpermute(hidden_states, self._row_map)
         hidden_states = DeepEpCombine.apply(hidden_states, self._handle)
 
         self._handle = None
-        self._unpermute_mapping = None
-        self._hidden_shape_before_permute = None
+        self._row_map = None
 
         return hidden_states

@@ -1,0 +1,1620 @@
+{
+ "kernel": "moe_unpermute",
+ "device": "NVIDIA H100 80GB HBM3",
+ "dtype": "bfloat16",
+ "metric": {
+  "name": "Memory throughput",
+  "unit": "GB/s"
+ },
+ "x_name": "n_tokens",
+ "versions": {
+  "d9d-kernel": "0.33.0",
+  "torch": "2.16.0",
+  "triton": "3.9.0"
+ },
+ "date": "2026-12-31",
+ "series": [
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3105.0,
+     "low": 3070.0,
+     "high": 3121.0,
+     "ms": 0.04862,
+     "extra_mib": 16.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3081.0,
+     "low": 3074.0,
+     "high": 3089.0,
+     "ms": 0.09802,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3081.0,
+     "low": 3077.0,
+     "high": 3085.0,
+     "ms": 0.1961,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3009.0,
+     "low": 2973.0,
+     "high": 3025.0,
+     "ms": 0.05018,
+     "extra_mib": 16.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3013.0,
+     "low": 3005.0,
+     "high": 3021.0,
+     "ms": 0.1002,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3029.0,
+     "low": 3024.0,
+     "high": 3033.0,
+     "ms": 0.1994,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 268.1,
+     "low": 266.3,
+     "high": 269.3,
+     "ms": 0.5631,
+     "extra_mib": 384.5,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 294.4,
+     "low": 293.2,
+     "high": 295.1,
+     "ms": 1.026,
+     "extra_mib": 769.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 308.3,
+     "low": 307.4,
+     "high": 309.0,
+     "ms": 1.959,
+     "extra_mib": 1538.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3086.0,
+     "low": 3052.0,
+     "high": 3104.0,
+     "ms": 0.04893,
+     "extra_mib": 16.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3066.0,
+     "low": 3058.0,
+     "high": 3073.0,
+     "ms": 0.0985,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3065.0,
+     "low": 3061.0,
+     "high": 3069.0,
+     "ms": 0.1971,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001663
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2981.0,
+     "low": 2955.0,
+     "high": 3005.0,
+     "ms": 0.05066,
+     "extra_mib": 16.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2995.0,
+     "low": 2986.0,
+     "high": 3003.0,
+     "ms": 0.1008,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3007.0,
+     "low": 3004.0,
+     "high": 3012.0,
+     "ms": 0.2008,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001663
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 267.2,
+     "low": 265.6,
+     "high": 268.6,
+     "ms": 0.5652,
+     "extra_mib": 384.5,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 293.7,
+     "low": 291.8,
+     "high": 294.6,
+     "ms": 1.028,
+     "extra_mib": 769.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 308.5,
+     "low": 308.0,
+     "high": 308.7,
+     "ms": 1.958,
+     "extra_mib": 1538.0,
+     "errors": {
+      "out": 0.001663
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3085.0,
+     "low": 3077.0,
+     "high": 3091.0,
+     "ms": 0.09789,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3085.0,
+     "low": 3081.0,
+     "high": 3090.0,
+     "ms": 0.1958,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3084.0,
+     "low": 3082.0,
+     "high": 3087.0,
+     "ms": 0.3916,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2989.0,
+     "low": 2983.0,
+     "high": 2997.0,
+     "ms": 0.101,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3012.0,
+     "low": 3008.0,
+     "high": 3016.0,
+     "ms": 0.2005,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3039.0,
+     "low": 3037.0,
+     "high": 3042.0,
+     "ms": 0.3975,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 294.2,
+     "low": 292.5,
+     "high": 295.0,
+     "ms": 1.026,
+     "extra_mib": 768.5,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 308.6,
+     "low": 307.7,
+     "high": 309.2,
+     "ms": 1.957,
+     "extra_mib": 1537.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 316.6,
+     "low": 316.2,
+     "high": 316.7,
+     "ms": 3.816,
+     "extra_mib": 3074.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3069.0,
+     "low": 3062.0,
+     "high": 3076.0,
+     "ms": 0.0984,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3069.0,
+     "low": 3065.0,
+     "high": 3073.0,
+     "ms": 0.1968,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3070.0,
+     "low": 3068.0,
+     "high": 3073.0,
+     "ms": 0.3935,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2977.0,
+     "low": 2970.0,
+     "high": 2984.0,
+     "ms": 0.1014,
+     "extra_mib": 32.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2995.0,
+     "low": 2991.0,
+     "high": 2999.0,
+     "ms": 0.2017,
+     "extra_mib": 64.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3001.0,
+     "low": 2999.0,
+     "high": 3003.0,
+     "ms": 0.4025,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 293.6,
+     "low": 292.8,
+     "high": 294.4,
+     "ms": 1.028,
+     "extra_mib": 768.5,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 308.2,
+     "low": 307.7,
+     "high": 308.8,
+     "ms": 1.96,
+     "extra_mib": 1537.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 316.2,
+     "low": 315.9,
+     "high": 316.4,
+     "ms": 3.82,
+     "extra_mib": 3074.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3047.0,
+     "low": 3043.0,
+     "high": 3058.0,
+     "ms": 0.1734,
+     "extra_mib": 56.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3057.0,
+     "low": 3052.0,
+     "high": 3061.0,
+     "ms": 0.3458,
+     "extra_mib": 112.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3058.0,
+     "low": 3056.0,
+     "high": 3059.0,
+     "ms": 0.6914,
+     "extra_mib": 224.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2990.0,
+     "low": 2983.0,
+     "high": 2999.0,
+     "ms": 0.1768,
+     "extra_mib": 56.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3001.0,
+     "low": 2997.0,
+     "high": 3006.0,
+     "ms": 0.3523,
+     "extra_mib": 112.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3008.0,
+     "low": 3006.0,
+     "high": 3010.0,
+     "ms": 0.7027,
+     "extra_mib": 224.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 307.7,
+     "low": 306.6,
+     "high": 308.2,
+     "ms": 1.717,
+     "extra_mib": 1344.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 316.8,
+     "low": 316.4,
+     "high": 317.2,
+     "ms": 3.337,
+     "extra_mib": 2689.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 320.6,
+     "low": 320.4,
+     "high": 320.8,
+     "ms": 6.593,
+     "extra_mib": 5378.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3025.0,
+     "low": 3020.0,
+     "high": 3034.0,
+     "ms": 0.1747,
+     "extra_mib": 56.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 3038.0,
+     "low": 3033.0,
+     "high": 3042.0,
+     "ms": 0.3479,
+     "extra_mib": 112.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 3042.0,
+     "low": 3040.0,
+     "high": 3043.0,
+     "ms": 0.695,
+     "extra_mib": 224.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2976.0,
+     "low": 2972.0,
+     "high": 2983.0,
+     "ms": 0.1776,
+     "extra_mib": 56.0,
+     "errors": {
+      "out": 0.001663
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2994.0,
+     "low": 2991.0,
+     "high": 2996.0,
+     "ms": 0.3531,
+     "extra_mib": 112.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2990.0,
+     "low": 2988.0,
+     "high": 2991.0,
+     "ms": 0.7071,
+     "extra_mib": 224.0,
+     "errors": {
+      "out": 0.001662
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "forward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 307.7,
+     "low": 307.1,
+     "high": 308.3,
+     "ms": 1.718,
+     "extra_mib": 1344.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 8192,
+     "value": 316.5,
+     "low": 315.8,
+     "high": 316.8,
+     "ms": 3.34,
+     "extra_mib": 2689.0,
+     "errors": {
+      "out": 0.001662
+     }
+    },
+    {
+     "x": 16384,
+     "value": 320.7,
+     "low": 320.2,
+     "high": 320.9,
+     "ms": 6.592,
+     "extra_mib": 5378.0,
+     "errors": {
+      "out": 0.001663
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 3009.0,
+     "low": 2977.0,
+     "high": 3031.0,
+     "ms": 0.05018,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2931.0,
+     "low": 2920.0,
+     "high": 2939.0,
+     "ms": 0.103,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2875.0,
+     "low": 2869.0,
+     "high": 2884.0,
+     "ms": 0.21,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2994.0,
+     "low": 2964.0,
+     "high": 3019.0,
+     "ms": 0.05043,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2896.0,
+     "low": 2885.0,
+     "high": 2909.0,
+     "ms": 0.1043,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2845.0,
+     "low": 2839.0,
+     "high": 2851.0,
+     "ms": 0.2123,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 281.7,
+     "low": 281.2,
+     "high": 282.2,
+     "ms": 0.5361,
+     "extra_mib": 384.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 294.6,
+     "low": 294.4,
+     "high": 294.9,
+     "ms": 1.025,
+     "extra_mib": 768.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 296.5,
+     "low": 296.3,
+     "high": 296.6,
+     "ms": 2.037,
+     "extra_mib": 1536.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2952.0,
+     "low": 2925.0,
+     "high": 2981.0,
+     "ms": 0.05115,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2881.0,
+     "low": 2871.0,
+     "high": 2890.0,
+     "ms": 0.1048,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2851.0,
+     "low": 2845.0,
+     "high": 2856.0,
+     "ms": 0.2118,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2938.0,
+     "low": 2907.0,
+     "high": 2962.0,
+     "ms": 0.05139,
+     "extra_mib": 128.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2856.0,
+     "low": 2839.0,
+     "high": 2870.0,
+     "ms": 0.1057,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2801.0,
+     "low": 2794.0,
+     "high": 2809.0,
+     "ms": 0.2156,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 2048,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 280.5,
+     "low": 280.0,
+     "high": 280.7,
+     "ms": 0.5384,
+     "extra_mib": 384.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 293.9,
+     "low": 293.7,
+     "high": 294.2,
+     "ms": 1.027,
+     "extra_mib": 768.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 295.9,
+     "low": 295.8,
+     "high": 296.0,
+     "ms": 2.041,
+     "extra_mib": 1536.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2911.0,
+     "low": 2902.0,
+     "high": 2923.0,
+     "ms": 0.1037,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2875.0,
+     "low": 2869.0,
+     "high": 2880.0,
+     "ms": 0.21,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2858.0,
+     "low": 2853.0,
+     "high": 2861.0,
+     "ms": 0.4226,
+     "extra_mib": 1024.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2943.0,
+     "low": 2925.0,
+     "high": 2960.0,
+     "ms": 0.1026,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2868.0,
+     "low": 2856.0,
+     "high": 2876.0,
+     "ms": 0.2106,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2830.0,
+     "low": 2824.0,
+     "high": 2834.0,
+     "ms": 0.4269,
+     "extra_mib": 1024.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 300.8,
+     "low": 300.4,
+     "high": 301.2,
+     "ms": 1.004,
+     "extra_mib": 768.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 304.8,
+     "low": 304.6,
+     "high": 304.9,
+     "ms": 1.982,
+     "extra_mib": 1536.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 302.0,
+     "low": 301.9,
+     "high": 302.1,
+     "ms": 4.0,
+     "extra_mib": 3072.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2874.0,
+     "low": 2863.0,
+     "high": 2884.0,
+     "ms": 0.1051,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2843.0,
+     "low": 2838.0,
+     "high": 2849.0,
+     "ms": 0.2124,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2820.0,
+     "low": 2815.0,
+     "high": 2823.0,
+     "ms": 0.4284,
+     "extra_mib": 1024.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2923.0,
+     "low": 2903.0,
+     "high": 2937.0,
+     "ms": 0.1033,
+     "extra_mib": 256.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2840.0,
+     "low": 2831.0,
+     "high": 2849.0,
+     "ms": 0.2126,
+     "extra_mib": 512.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2800.0,
+     "low": 2794.0,
+     "high": 2804.0,
+     "ms": 0.4314,
+     "extra_mib": 1024.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 4096,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 299.4,
+     "low": 299.1,
+     "high": 299.7,
+     "ms": 1.009,
+     "extra_mib": 768.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 304.2,
+     "low": 304.0,
+     "high": 304.4,
+     "ms": 1.985,
+     "extra_mib": 1536.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 301.9,
+     "low": 301.8,
+     "high": 302.0,
+     "ms": 4.001,
+     "extra_mib": 3072.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2831.0,
+     "low": 2824.0,
+     "high": 2839.0,
+     "ms": 0.1867,
+     "extra_mib": 448.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2806.0,
+     "low": 2801.0,
+     "high": 2810.0,
+     "ms": 0.3767,
+     "extra_mib": 896.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2797.0,
+     "low": 2794.0,
+     "high": 2800.0,
+     "ms": 0.7557,
+     "extra_mib": 1792.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2832.0,
+     "low": 2817.0,
+     "high": 2842.0,
+     "ms": 0.1866,
+     "extra_mib": 448.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2790.0,
+     "low": 2785.0,
+     "high": 2797.0,
+     "ms": 0.3789,
+     "extra_mib": 896.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2767.0,
+     "low": 2764.0,
+     "high": 2770.0,
+     "ms": 0.764,
+     "extra_mib": 1792.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 8
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 308.6,
+     "low": 308.5,
+     "high": 308.8,
+     "ms": 1.713,
+     "extra_mib": 1344.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 308.7,
+     "low": 308.6,
+     "high": 308.8,
+     "ms": 3.424,
+     "extra_mib": 2688.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 304.4,
+     "low": 304.4,
+     "high": 304.5,
+     "ms": 6.944,
+     "extra_mib": 5376.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "d9d",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2823.0,
+     "low": 2817.0,
+     "high": 2830.0,
+     "ms": 0.1872,
+     "extra_mib": 448.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2778.0,
+     "low": 2774.0,
+     "high": 2782.0,
+     "ms": 0.3804,
+     "extra_mib": 896.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2782.0,
+     "low": 2780.0,
+     "high": 2785.0,
+     "ms": 0.7598,
+     "extra_mib": 1792.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "megatron-te",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 2813.0,
+     "low": 2800.0,
+     "high": 2826.0,
+     "ms": 0.1879,
+     "extra_mib": 448.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 2749.0,
+     "low": 2744.0,
+     "high": 2756.0,
+     "ms": 0.3844,
+     "extra_mib": 896.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 2752.0,
+     "low": 2747.0,
+     "high": 2756.0,
+     "ms": 0.7683,
+     "extra_mib": 1792.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  },
+  {
+   "provider": "torch-eager",
+   "mode": "backward",
+   "config": {
+    "hidden_size": 7168,
+    "num_experts": 32
+   },
+   "points": [
+    {
+     "x": 4096,
+     "value": 308.2,
+     "low": 308.1,
+     "high": 308.4,
+     "ms": 1.715,
+     "extra_mib": 1344.0,
+     "errors": {
+      "out": 0.001663,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 8192,
+     "value": 307.5,
+     "low": 307.3,
+     "high": 307.5,
+     "ms": 3.438,
+     "extra_mib": 2688.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    },
+    {
+     "x": 16384,
+     "value": 304.2,
+     "low": 304.1,
+     "high": 304.3,
+     "ms": 6.949,
+     "extra_mib": 5376.0,
+     "errors": {
+      "out": 0.001662,
+      "y": 0.0
+     }
+    }
+   ]
+  }
+ ]
+}
