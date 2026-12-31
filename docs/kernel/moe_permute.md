@@ -150,6 +150,118 @@ out.sum().backward()
     {"data": "moe_unpermute/nvidia-geforce-rtx-3090.json", "mode": "backward", "config": {"hidden_size": 7168, "num_experts": 32}}
     ```
 
+## Benchmarks (bf16, H100 80GB HBM3)
+
+The same sweep on an NVIDIA H100 80GB HBM3, with torch 2.16.0 and triton 3.9.0. Its copy is about three times faster than the one of the RTX 3090, which leaves the row map of the permute visible: the forward pass reaches 1821 GB/s against 3019 GB/s in the backward pass, which gets its row map from the forward one.
+
+=== "H = 2048, 8 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 2048, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 2048, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 2048, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 2048, "num_experts": 8}}
+    ```
+
+=== "H = 2048, 32 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 2048, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 2048, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 2048, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 2048, "num_experts": 32}}
+    ```
+
+=== "H = 4096, 8 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 4096, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 4096, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 4096, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 4096, "num_experts": 8}}
+    ```
+
+=== "H = 4096, 32 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 4096, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 4096, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 4096, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 4096, "num_experts": 32}}
+    ```
+
+=== "H = 7168, 8 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 7168, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 7168, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 7168, "num_experts": 8}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 7168, "num_experts": 8}}
+    ```
+
+=== "H = 7168, 32 experts"
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 7168, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_permute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 7168, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "forward", "config": {"hidden_size": 7168, "num_experts": 32}}
+    ```
+
+    ```benchmark
+    {"data": "moe_unpermute/nvidia-h100-80gb-hbm3.json", "mode": "backward", "config": {"hidden_size": 7168, "num_experts": 32}}
+    ```
+
 ## API Reference
 
 ::: d9d_kernel.moe_permute
