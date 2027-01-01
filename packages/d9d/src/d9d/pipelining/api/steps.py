@@ -117,8 +117,8 @@ class ForwardSteps:
             The output of the module, as the executor supplies it at the finishing boundary.
 
         Raises:
-            ValueError: If a region opened with ``enter()`` is still open, or if an ordinary module has descendants that
-                ``mark_parameter_group()`` marked.
+            ValueError: If a region opened with ``enter()`` is still open, or if, without ``eager``, an ordinary module
+                has descendants that ``mark_parameter_group()`` marked.
         """
         if self._active:
             raise ValueError("A region is still open. Call finish() before call().")

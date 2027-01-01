@@ -13,7 +13,6 @@ from d9d_dev.parallel.runtime.helpers import (
     MESHES,
     TRAINING,
     assert_grads_match,
-    entered,
     forward_pass,
     place_hsdp,
 )
@@ -71,14 +70,14 @@ def _microbatch(binding, model, inputs, final):
         for index, root in enumerate(model.region_roots()):
             # Each region gets its own graph, as a pipeline stage does, so the backward pass can run region by region.
             region_inputs = hidden.detach().requires_grad_(index > 0)
-            with entered(forward.enter(root)):
+            with forward.enter(root):
                 hidden = model.region(index, region_inputs)
             regions.append((region_inputs, hidden))
 
     backward = binding.start_backward(final=final)
     grad = None
     for region_inputs, outputs in reversed(regions):
-        with entered(backward.enter()):
+        with backward.enter():
             torch.autograd.backward(outputs, grad)
         grad = region_inputs.grad
 
@@ -204,14 +203,14 @@ def test_modules_share_one_step(dist_ctx_factory, mesh):
         for _ in range(2):
             batch = torch.randn(8 * 3, _HIDDEN, device="cuda")
             bound.zero_grad()
-            with forward_pass(bound.module(first)) as forward, entered(forward.enter(first)):
+            with forward_pass(bound.module(first)) as forward, forward.enter(first):
                 hidden = torch.tanh(first(shard_batch_dim(batch, dist_ctx)))
             stage_inputs = hidden.detach().requires_grad_()
-            with forward_pass(bound.module(second)) as forward, entered(forward.enter(second)):
+            with forward_pass(bound.module(second)) as forward, forward.enter(second):
                 loss = second(stage_inputs).square().sum()
-            with entered(bound.module(second).start_backward(final=True).enter()):
+            with bound.module(second).start_backward(final=True).enter():
                 loss.backward()
-            with entered(bound.module(first).start_backward(final=True).enter()):
+            with bound.module(first).start_backward(final=True).enter():
                 hidden.backward(stage_inputs.grad)
             bound.wait()
 

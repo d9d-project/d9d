@@ -222,7 +222,7 @@ The `event_bus` calls mark the points where your code can hook in (see [Events](
 
 Each distributed parameter records its placements. The loop components read these placements instead of asking the model. A new model or a new strategy therefore needs no change in the loop:
 
-*   **Gradient sync**: The parameter runtime sums each gradient over the data-parallel dimensions where its parameter is replicated. Along the data-parallel shard dimension, it reduce-scatters the gradient.
+*   **Gradient sync**: The parameter runtime sums each gradient along the dimensions where its parameter computes with `Replicate()` and gets a `Partial()` gradient. Along a gathered dimension, it reduce-scatters the gradient.
 *   **Gradient clipping**: The clipper sums the squared norms of sharded gradients over the dimensions they are sharded along. A replicated gradient is the same on every rank and counts once. With pipeline parallelism, the clipper also sums over the pipeline ranks.
 *   **Training checkpoints**: Every rank writes its own shards. A replicated tensor is written once.
 *   **Loading pretrained weights**: The job shards each loaded tensor to match the placements of its parameter.

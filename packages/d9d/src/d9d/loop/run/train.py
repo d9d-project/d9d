@@ -377,7 +377,7 @@ class Trainer:
 
         self._state.gradient_accumulator.finish()
 
-        # The norm must cover the synced gradients, so clip only after the sync.
+        # The norm must cover the reduced gradients, so clip only after finish().
         grad_norm = self._state.gradient_clipper.clip()
 
         # The optimizer does not reduce gradients: the parameter runtime already did.

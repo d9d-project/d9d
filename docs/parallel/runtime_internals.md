@@ -27,10 +27,10 @@ The unsharded parameter has the dtype of the sharded one, and its gradient has `
 
 The runtime puts the parameters into buckets, so that one collective serves many parameters:
 
-*   **Gathered bucket**: Parameters with `Shard(0)` along one mesh dimension, which the module computes with as `Replicate()`. Each region all-gathers the bucket, and each backward pass reduce-scatters its gradients. A bucket holds the parameters of the same groups, so it usually covers one layer.
+*   **Gathered bucket**: Parameters with `Shard(0)` or `_StridedShard(0)` along one mesh dimension, which the module computes with as `Replicate()`. Each region all-gathers the bucket, and each backward pass reduce-scatters its gradients. A bucket holds the parameters of the same groups, so it usually covers one layer.
 *   **Local bucket**: Trainable parameters without a gather. Regions compute with their local tensors. Autograd accumulates their gradients over the whole step, and the bucket fills up to `GradientBuckets.local_size_mib`.
 
-The parameters of a bucket also share their process groups and dtypes. After the final backward pass of a step, every trainable bucket sums its gradients over the `Replicate` dimensions of its mesh with `Partial()` compute gradient placements. A `Shard` that the module computes with, e.g. of the experts of expert parallelism, needs no collective. `distribute_parameters()` marks these region placements of each parameter on the modules that hold it.
+The parameters of a bucket also share their process groups and dtypes. After the final backward pass of a step, a trainable bucket sums its gradients along each `Replicate` dimension with a `Partial()` compute gradient placement. A `Shard` that the module computes with, e.g. of the experts of expert parallelism, needs no collective. `distribute_parameters()` marks these region placements of each parameter on the modules that hold it.
 
 ## Buffer Layout
 
@@ -96,7 +96,7 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 *   Every microbatch and every rank must use the same group order. Every forward pass must enter the group of every parameter.
 *   Every rank of a gather group must enter and exit the regions of its passes in the same order. A region gathers only the weights that no other pass holds, so another order would issue other collectives.
 *   The regions of one pass run one after the other. A backward pass runs from its first region until its last one, until a region raises or until `zero_grad()`.
-*   Every region must exit, also when its code raises, unless the bind closes. `Region.exit(error)` ends the pass of the region. `wait()` and `zero_grad()` raise while a region is open.
+*   Every region must exit, also when its code raises, unless the bind closes. `Region.exit(error)` ends the pass of the region. A `with` block on a region exits it with the error of the block. `wait()` and `zero_grad()` raise while a region is open.
 *   A pass writes a bucket from its first region of the bucket until it exits its last one, and the bucket reduces when no pass writes it. So the final backward pass must exit its last region of each bucket after every other pass that writes the bucket entered its first one.
 *   A pass of `start_backward_input()` must not write weight gradients. While another pass writes the same bucket, the runtime cannot detect such a write, which adds to the gradients.
 *   Every backward pass must run inside the regions of a `BackwardPass`. Outside them, the unsharded weights that autograd saved have no memory.
@@ -127,17 +127,15 @@ with runtime.bind() as bound:
     for index, root in enumerate(roots):
         # A graph per region, so that the backward pass can run region by region.
         region_inputs = hidden.detach().requires_grad_(index > 0)
-        region = forward.enter(root)
-        hidden = model.region(index, region_inputs)
-        region.exit()
+        with forward.enter(root):
+            hidden = model.region(index, region_inputs)
         regions.append((region_inputs, hidden))
     forward.finish()
 
     backward, grad = binding.start_backward(final=True), None
     for region_inputs, outputs in reversed(regions):
-        region = backward.enter()
-        torch.autograd.backward(outputs, grad)
-        region.exit()
+        with backward.enter():
+            torch.autograd.backward(outputs, grad)
         # The input gradient of a region seeds the backward pass of the region before it.
         grad = region_inputs.grad
 

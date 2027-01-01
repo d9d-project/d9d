@@ -122,8 +122,8 @@ def stored_placements(
         The placements to store.
 
     Raises:
-        ValueError: If a kept ``Shard(0)`` follows the gathered dimension and dimension 0 does not divide by the
-            product of the sizes of the kept ``Shard(0)`` dimensions.
+        ValueError: If a kept ``Shard(0)`` follows a gathered dimension of several ranks and dimension 0 does not
+            divide by the product of the sizes of the kept ``Shard(0)`` dimensions.
     """
     if DimCollective.GATHER not in collectives:
         return tuple(placements)
@@ -137,7 +137,8 @@ def stored_placements(
     split_factor = math.prod(mesh.size(mesh_dim) for mesh_dim in kept if mesh_dim > gathered)
     stored = list(placements)
     stored[gathered] = Shard(0)
-    if split_factor == 1:
+    # One gathered rank holds all rows of the region in any nesting order.
+    if split_factor == 1 or mesh.size(gathered) == 1:
         return tuple(stored)
     # _StridedShard chunks the rows into split_factor pieces, and each piece into the gathered ranks. This gives the
     # nested chunks of DTensor when every kept shard gets the same number of rows.

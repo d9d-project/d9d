@@ -1,4 +1,6 @@
 from collections.abc import Callable
+from types import TracebackType
+from typing import Self
 
 from torch import nn
 
@@ -7,7 +9,10 @@ from .group import BoundGroup
 
 
 class Region:
-    """A region that a pass entered: its modules hold the unsharded weights of its group until ``exit()``."""
+    """A region that a pass entered: its modules hold the unsharded weights of its group until ``exit()``.
+
+    As a context manager, it exits at the end of the block, with the error of the block if it raises.
+    """
 
     def __init__(self, on_exit: Callable[[BaseException | None], None], group: BoundGroup | None):
         """Constructs the ``Region`` object.
@@ -19,6 +24,14 @@ class Region:
         self._on_exit = on_exit
         self._group = group
         self._open = True
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ):
+        self.exit(exc_value)
 
     @property
     def unsharded_parameters(self) -> tuple[nn.Parameter, ...]:

@@ -23,7 +23,6 @@ from d9d_dev.parallel.runtime.helpers import (
     MESHES,
     TRAINING,
     assert_grads_match,
-    entered,
     forward_pass,
     local_grad,
     local_part,
@@ -193,6 +192,9 @@ _TP_MESH = DeviceMeshParameters(data_parallel=4, tensor_parallel=2, dense=DenseD
 _WIDE_GATHER_MESH = DeviceMeshParameters(
     data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=4)
 )
+_ONE_RANK_GATHER_MESH = DeviceMeshParameters(
+    data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=1)
+)
 
 
 @pytest.mark.distributed
@@ -244,6 +246,16 @@ _WIDE_GATHER_MESH = DeviceMeshParameters(
             (Shard(0), Shard(0)),
             11,
             id="kept_rows_before_the_gather",
+        ),
+        pytest.param(
+            # One gathered rank holds every row, so the odd rows need no _StridedShard.
+            _ONE_RANK_GATHER_MESH,
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(0)],
+            [Replicate(), Shard(0)],
+            (Shard(0), Shard(0)),
+            11,
+            id="kept_rows_after_a_gather_of_one_rank",
         ),
     ],
 )
@@ -312,7 +324,7 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
     inputs = shard_batch_dim(_batch(), dist_ctx)
     with runtime.bind() as bound:
         binding = bound.module(model)
-        with forward_pass(binding) as forward, entered(forward.enter(model)):
+        with forward_pass(binding) as forward, forward.enter(model):
             pass
         # An input pass must not write weight gradients, so the full backward() in it fails.
         backward = (
@@ -320,16 +332,16 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
         )
         # With create_graph=True, autograd replaces the gradient instead of adding into the buffer of the runtime.
         with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients|was replaced"):
-            with entered(backward.enter()):
+            with backward.enter():
                 model(inputs).square().sum().backward(create_graph=failure == "replaced_gradient")
                 if failure == "inside_region":
                     raise RuntimeError("Injected failure inside the region.")
             raise RuntimeError("Injected failure before wait().")
 
         # Without zero_grad(), a retry would add to the partial, stray or already summed gradients.
-        retries = [lambda: entered(binding.start_backward(final=True).enter())]
+        retries = [lambda: binding.start_backward(final=True).enter()]
         if failure != "after_reduction":
-            retries.append(lambda: entered(backward.enter()))
+            retries.append(backward.enter)
         for retry in retries:
             with pytest.raises(ValueError, match=r"zero_grad\(\)"), retry():
                 pass

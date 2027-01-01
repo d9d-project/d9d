@@ -8,8 +8,8 @@ from .placement import distribute_parameters
 def parallelize_hsdp(module: nn.Module, mesh: DeviceMesh, shard_dim: str):
     """Places the parameters of a module for Hybrid Sharded Data Parallel (HSDP).
 
-    The parameters are sharded along ``shard_dim`` and replicated along every other mesh dimension. Dimensions of size 1
-    are skipped. The ``ParameterRuntime`` gathers the shards and reduces the gradients.
+    It shards the parameters along ``shard_dim`` and replicates them along every other mesh dimension. It skips
+    dimensions of size 1. The ``ParameterRuntime`` gathers the shards and reduces the gradients.
 
     Args:
         module: The module to parallelize.

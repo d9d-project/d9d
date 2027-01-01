@@ -239,7 +239,7 @@ def _collectives(parameter: ParameterPlan, region: RegionPlacements | None) -> _
 
     replica_process_groups: tuple[ProcessGroup, ...] = ()
     if summed:
-        # From the innermost mesh dimension to the outermost, so that every rank rounds the sums the same way.
+        # Every rank sums along the dimensions in the same order, so that all ranks round the sums the same way.
         replica_process_groups = tuple(data.device_mesh[tuple(summed)].get_all_groups()[::-1])
     return _Collectives(
         gather_group=data.device_mesh[gathered[0]].get_group() if gathered else None,

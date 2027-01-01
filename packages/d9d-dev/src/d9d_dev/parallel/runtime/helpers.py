@@ -10,7 +10,6 @@ from d9d.parallel.runtime import (
     ForwardPass,
     GradientBuckets,
     ModuleBinding,
-    Region,
 )
 from torch import nn
 from torch.distributed.tensor import DTensor, distribute_tensor
@@ -34,17 +33,6 @@ TRAINING = GradientBuckets(local_size_mib=32)
 
 
 @contextmanager
-def entered(region: Region) -> Generator[None, None, None]:
-    """Exits a region at the end of the block, with the error of the block if it raises."""
-    try:
-        yield
-    except BaseException as error:
-        region.exit(error)
-        raise
-    region.exit()
-
-
-@contextmanager
 def forward_pass(binding: ModuleBinding) -> Generator[ForwardPass, None, None]:
     """Runs a forward pass for the block and finishes it, with the error of the block if it raises."""
     forward = binding.start_forward()
@@ -63,9 +51,9 @@ def run_passes(bound: BoundParameters, module: nn.Module, closure: Callable[[], 
     backward region.
     """
     binding = bound.module(module)
-    with forward_pass(binding) as forward, entered(forward.enter(module)):
+    with forward_pass(binding) as forward, forward.enter(module):
         pass
-    with entered(binding.start_backward(final=True).enter()):
+    with binding.start_backward(final=True).enter():
         closure()
 
 

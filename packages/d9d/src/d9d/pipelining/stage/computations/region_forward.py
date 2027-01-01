@@ -9,7 +9,7 @@ from d9d.parallel.runtime import ForwardPass, ModuleBinding, Region
 from d9d.pipelining.api import ForwardSteps, ModuleSupportsResumableForward
 from d9d.pipelining.api.steps import ForwardBoundary, drive_steps
 
-from .graph import Cut, RegionGraph, RegionSegments, Segment, entered
+from .graph import Cut, RegionGraph, RegionSegments, Segment
 from .inputs import StageInputs
 
 
@@ -108,7 +108,7 @@ class _ForwardRun:
             TypeError: If ``forward_steps()`` yields an object other than a ``ForwardBoundary``.
         """
         if not isinstance(module, ModuleSupportsResumableForward):
-            with entered(self._enter(module)):
+            with self._enter(module):
                 return self._cut(module(inputs, shared))
         self._start_segment(in_region=False)
         outputs = self._cut(

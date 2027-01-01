@@ -247,15 +247,15 @@ with runtime.bind() as bound:
 ## Backward Compatibility
 
 *   **Configs**: `TrainerConfig.gradient_manager` (`GradientManagerConfig`) becomes `gradients` (`GradientsConfig`), with `dtype` for `grad_dtype` and `local_bucket_size_mib` for `bucket_size_mb`. The size limits only the local buckets.
-*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone. A placed module is no `FSDPModule` and computes with plain tensors only inside regions.
-*   **Placement**: Placing a parameter that is already a `DTensor` raises, e.g. `parallelize_replicate()` and then `parallelize_fsdp()`. `bind()` rejects a parameter that only `distribute_tensor()` placed.
+*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone. A placed module is no `FSDPModule` and computes with plain tensors only inside regions. `parallelize_fsdp()` needs a mesh with one named dimension, and `parallelize_hsdp()` raises if `shard_dim` is not in the mesh.
+*   **Placement**: Placing a parameter that is already a `DTensor` raises, e.g. `parallelize_replicate()` and then `parallelize_fsdp()`. `bind()` rejects a parameter that only `distribute_tensor()` placed. Building a model stage raises if `parallelize_model_stage()` splits a tied tensor, e.g. with a separate call per holder.
 *   **Expert parallelism**: `parallelize_expert_parallel()` places only the experts. Place the router and the shared expert like other dense layers.
 *   **Hooks**: A post-accumulate-grad hook runs once per step. The forward hooks of resumable modules do not run.
 *   **Model code**: A stage that holds a d9d backbone needs `forward_steps()`. `compute_loss()` and the shared inputs follow [Stages](#stages). A module outside the stages cannot be placed for data parallelism yet.
-*   **Schedules**: `PipelineSchedule.step()` takes the bound parameters. `ForwardSteps()` takes the root module and a keyword-only `eager`.
-*   **Optimizers**: `OptimizerProtocol` loses `zero_grad()`, because only the runtime zeroes the gradients.
+*   **Schedules**: `PipelineSchedule.step()` takes the bound parameters. `ForwardSteps()` takes the root module and a required keyword-only `eager`.
+*   **Optimizers**: `OptimizerProtocol` and `PipelinedOptimizer` lose `zero_grad()`, because only the runtime zeroes the gradients.
 *   **Loop components**: `GradientManager` becomes `GradientAccumulator`, with `finish()` for `sync_and_scale()`, and the train state field becomes `gradient_accumulator`. `ModelStageFactory` takes a required `grad_dtype`. `TrainSleeper` and the task operators take the `ParameterBinding`, and `JobState` gets a `parameter_binding` field.
-*   **Removed**: `d9d.parallel.grad_sync`, `ToLocalParallel` and `GradientManager.set_required_accumulations()`.
+*   **Removed**: `d9d.parallel.grad_sync`, `d9d.parallel.style` with `ToLocalParallel`, and `GradientManager.set_required_accumulations()`.
 
 Checkpoints keep their format, because every rank still saves the local shards of its `DTensor` parameters.
 

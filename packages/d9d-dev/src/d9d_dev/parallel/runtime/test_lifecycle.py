@@ -8,7 +8,7 @@ from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
 from torch import nn
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 
-from d9d_dev.parallel.runtime.helpers import TRAINING, entered, forward_pass, run_one_region
+from d9d_dev.parallel.runtime.helpers import TRAINING, forward_pass, run_one_region
 
 
 def _parameters():
@@ -97,20 +97,20 @@ def test_wait_preconditions_can_be_corrected():
     with runtime.bind() as bound:
         binding = bound.module(parameters)
         # A backward pass inside the forward pass writes gradients outside the regions of a backward pass.
-        with forward_pass(binding) as forward, entered(forward.enter(parameters)):
+        with forward_pass(binding) as forward, forward.enter(parameters):
             _backward(parameters, use_optional=False)
         with pytest.raises(ValueError, match=r"wrote the gradients of the parameters \(\['used'\]\)"):
             bound.wait()
 
         # A pass that writes no weight gradients reduces nothing.
         bound.zero_grad()
-        with entered(binding.start_backward_input().enter()):
+        with binding.start_backward_input().enter():
             pass
         with pytest.raises(ValueError, match="did not reduce the parameter groups"):
             bound.wait()
 
         bound.zero_grad()
-        with entered(binding.start_backward(final=True).enter()):
+        with binding.start_backward(final=True).enter():
             _backward(parameters, use_optional=False)
         expected = parameters["used"].grad
         parameters["used"].grad = torch.empty_like(expected)
@@ -132,7 +132,7 @@ class _Groups(nn.Module):
 def _forward(bound, model, roots):
     with forward_pass(bound.module(model)) as forward:
         for root in roots:
-            with entered(forward.enter(root)):
+            with forward.enter(root):
                 pass
 
 
@@ -145,7 +145,7 @@ def _step(bound, model):
     _forward(bound, model, (model, model.first, model.second))
     backward = bound.module(model).start_backward(final=True)
     for _ in range(3):
-        with entered(backward.enter()):
+        with backward.enter():
             pass
     return backward
 
@@ -174,7 +174,7 @@ def _wait_after_failed_backward(runtime, bound, model):
     _forward(bound, model, (None, model, model.first, model.second))
     backward = bound.module(model).start_backward(final=True)
     for _ in range(3):
-        with entered(backward.enter()):
+        with backward.enter():
             pass
     # The pass already reduced every bucket when its last region, which has no group, raises.
     backward.enter().exit(RuntimeError("Injected failure."))
@@ -204,7 +204,7 @@ def _enter_after_finish(runtime, bound, model):
 def _weights_in_input_pass(runtime, bound, model):
     _forward(bound, model, (model, model.first, model.second))
     # The first region of the backward pass is the last one of the forward pass.
-    with entered(bound.module(model).start_backward_input().enter()):
+    with bound.module(model).start_backward_input().enter():
         model.second(torch.ones(1, 4, device="cuda")).sum().backward()
 
 
@@ -218,7 +218,7 @@ def _hook_drops_the_gradient(runtime, bound, model):
 
 
 def _region_after_the_last(runtime, bound, model):
-    with entered(_step(bound, model).enter()):
+    with _step(bound, model).enter():
         pass
 
 
@@ -536,10 +536,10 @@ def test_gradients_written_follows_the_passes_that_write_gradients():
     inputs = torch.ones(2, 4, device="cuda", requires_grad=True)
     with runtime.bind() as bound:
         binding = bound.module(module)
-        with forward_pass(binding) as forward, entered(forward.enter(module)):
+        with forward_pass(binding) as forward, forward.enter(module):
             pass
         # An input pass writes no gradients.
-        with entered(binding.start_backward_input().enter()):
+        with binding.start_backward_input().enter():
             torch.autograd.grad(module(inputs).sum(), inputs)
         assert not bound.gradients_written
 

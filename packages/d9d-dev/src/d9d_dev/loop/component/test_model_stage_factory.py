@@ -118,11 +118,24 @@ def test_parallelization_keeps_tied_parameters_and_buffers(dist_ctx_factory, par
     _assert_tied(_build(_TiedProvider(parallelize), dist_ctx_factory(_HSDP_MESH)))
 
 
+def _copy_buffer(model, dist_context):
+    model.second.scale = model.second.scale.clone()
+    place_hsdp(model, dist_context)
+
+
 @pytest.mark.distributed
-def test_build_rejects_parallelization_that_splits_a_tie(dist_ctx_factory):
-    # Each parallelize_fsdp() call makes its own parameters, so the tie of first.weight and second.weight breaks.
-    with pytest.raises(ValueError, match=r"split the tied tensor \(first.weight\)"):
-        _build(_TiedProvider(_fsdp_each_module), dist_ctx_factory(_HSDP_MESH))
+@pytest.mark.parametrize(
+    ("parallelize", "tensor"),
+    [
+        # Each parallelize_fsdp() call makes its own parameters, so the tie of first.weight and second.weight breaks.
+        (_fsdp_each_module, "first.weight"),
+        (_copy_buffer, "first.scale"),
+    ],
+    ids=["parameter", "buffer"],
+)
+def test_build_rejects_parallelization_that_splits_a_tie(dist_ctx_factory, parallelize, tensor):
+    with pytest.raises(ValueError, match=rf"split the tied tensor \({tensor}\)"):
+        _build(_TiedProvider(parallelize), dist_ctx_factory(_HSDP_MESH))
 
 
 class _PartlyFrozen(nn.Module):

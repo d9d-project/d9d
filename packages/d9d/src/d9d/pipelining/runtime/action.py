@@ -258,7 +258,8 @@ class BackwardFullInputComputeAction(ActionBase):
     stage_idx: int
     microbatch_idx: int
     full_backward: bool
-    final: bool = False
+    # Outside the comparison, so that the builders match actions before PipelineProgramCache marks them.
+    final: bool = dataclasses.field(default=False, compare=False)
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]
@@ -311,7 +312,8 @@ class BackwardWeightComputeAction(ActionBase):
 
     stage_idx: int
     microbatch_idx: int
-    final: bool = False
+    # Outside the comparison, so that the builders match actions before PipelineProgramCache marks them.
+    final: bool = dataclasses.field(default=False, compare=False)
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]

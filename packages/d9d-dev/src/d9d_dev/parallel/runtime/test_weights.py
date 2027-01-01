@@ -7,7 +7,6 @@ from torch import nn
 from d9d_dev.parallel.runtime.helpers import (
     MESHES,
     TRAINING,
-    entered,
     forward_pass,
     place_hsdp,
     run_one_region,
@@ -22,7 +21,7 @@ def _forward(bound, model, training):
         for index, layer in enumerate(model):
             # A graph per region, so that the backward pass can run region by region.
             region_inputs = hidden.detach().requires_grad_(training and index > 0)
-            with entered(forward.enter(layer)):
+            with forward.enter(layer):
                 hidden = layer(region_inputs)
             regions.append((region_inputs, hidden))
     return regions
@@ -52,7 +51,7 @@ def _after_failed_pass(runtime, bound, model, training):
     with (
         pytest.raises(RuntimeError, match="Injected"),
         forward_pass(bound.module(model)) as forward,
-        entered(forward.enter(model[0])),
+        forward.enter(model[0]),
     ):
         raise RuntimeError("Injected failure.")
     _write_weights(model)
@@ -81,7 +80,7 @@ def _after_wait(runtime, bound, model, training):
         backward = bound.module(model).start_backward(final=True)
         grad = torch.ones_like(regions[-1][1])
         for region_inputs, outputs in reversed(regions):
-            with entered(backward.enter()):
+            with backward.enter():
                 if training:
                     torch.autograd.backward(outputs, grad)
             grad = region_inputs.grad
@@ -173,7 +172,7 @@ def test_one_parameter_has_one_unsharded_parameter(build):
         with forward_pass(bound.module(model)) as forward:
             for root, owners in uses:
                 region = forward.enter(root)
-                with entered(region):
+                with region:
                     param, *others = owners()
                     # The region computes with the unsharded parameter, which every owner holds.
                     assert id(param) not in originals
@@ -206,10 +205,10 @@ def test_backward_pass_frees_its_gradient_buffers(dist_ctx_factory, mesh):
     runtime.register(model, [])
     with runtime.bind() as bound:
         binding = bound.module(model)
-        with forward_pass(binding) as forward, entered(forward.enter(model)):
+        with forward_pass(binding) as forward, forward.enter(model):
             pass
         allocated = torch.cuda.memory_allocated()
         # The forward passes that follow a pass that is not final, e.g. in 1F1B, must not keep its gradient buffers.
-        with entered(binding.start_backward(final=False).enter()):
+        with binding.start_backward(final=False).enter():
             model(torch.ones(2, 1024, device="cuda")).sum().backward()
         assert torch.cuda.memory_allocated() == allocated

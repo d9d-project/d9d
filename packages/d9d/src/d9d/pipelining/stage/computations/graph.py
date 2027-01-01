@@ -1,6 +1,4 @@
 import dataclasses
-from collections.abc import Generator
-from contextlib import contextmanager
 from typing import Any, Generic, cast
 
 import d9d_pytree as pytree
@@ -101,25 +99,6 @@ def _accumulate(grads: dict[torch.Tensor, torch.Tensor], tensors: list[torch.Ten
         grads[tensor] = value if previous is None else previous + value
 
 
-@contextmanager
-def entered(region: Region) -> Generator[Region, None, None]:
-    """Exits a region at the end of the block, with the error of the block if it raises.
-
-    Args:
-        region: The region that a pass entered.
-
-    Yields:
-        The region.
-    """
-    # A region that raises must exit with the error, so that the runtime ends its pass.
-    try:
-        yield region
-    except BaseException as error:
-        region.exit(error)
-        raise
-    region.exit()
-
-
 class PendingWeights:
     """The weight parts of the regions of a split backward pass, which a later pass runs."""
 
@@ -144,7 +123,7 @@ class PendingWeights:
             return
         backward = binding.start_backward(final=final)
         for part in self._parts:
-            with entered(backward.enter()):
+            with backward.enter():
                 if part is not None:
                     stage_backward_weight(part)
 
@@ -235,7 +214,7 @@ class RegionGraph:
         backward = binding.start_backward_input() if split else binding.start_backward(final=final)
         parts = []
         for part in reversed(self._regions):
-            with entered(backward.enter()) as region:
+            with backward.enter() as region:
                 if part is self._regions[-1]:
                     # The seed reads no weights either, so it runs inside the first region of the pass.
                     grads.update(self._seed(seed))

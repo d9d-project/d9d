@@ -13,7 +13,7 @@ d9d requires every trainable parameter in a distributed run to be a `DTensor`. T
 *   **Data parallelism**: The [parameter runtime](./runtime_internals.md) gathers the sharded weights for each region of a module and reduces the gradients. It serves replicate parallelism, FSDP and HSDP.
 *   **Checkpointing**: The checkpointing engine reads `DTensor.placements` to gather, deduplicate and save each tensor.
 
-Each strategy also sets the [region placements](#your-own-strategy) of the parameters: what the module computes with, and what its gradients are before the runtime reduces them. The strategies of data parallelism reduce the gradients along every dimension of their mesh. So pass them only the dimensions whose ranks take different data, not `PP` or `TP`. A `Shard` that the module computes with needs no collective, e.g. the experts along `ExpertDim.EP_SHARD`.
+Each strategy also sets the [region placements](#your-own-strategy) of the parameters: what the module computes with, and what its gradients are before the runtime reduces them. The strategies of data parallelism reduce the gradients along every dimension of their mesh. So pass them exactly the dimensions whose ranks take different data: not `PP` or `TP`, and no data-parallel dimension left out. The runtime does not sum along a left-out dimension, e.g. `DP_REPLICATE` under `parallelize_fsdp` over `DP_CP_SHARD` when `data_parallel` is larger than `dense.data_parallel_shard`. A `Shard` that the module computes with needs no collective, e.g. the experts along `ExpertDim.EP_SHARD`.
 
 ### Composition over Monoliths
 
