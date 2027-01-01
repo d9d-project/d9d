@@ -1,5 +1,6 @@
 import dataclasses
 from collections.abc import Iterable, Sequence
+from enum import Enum, auto
 
 from ..bucket import BucketGradients, ParameterHandle, PendingGradientBuffers, Reduction
 
@@ -15,6 +16,20 @@ class _Window:
 
     writers: int = 0
     final: bool = False
+
+
+class _StepState(Enum):
+    """What the backward passes did to the gradients since ``zero_grad()``.
+
+    Attributes:
+        ZEROED: No backward pass that writes gradients started.
+        WRITTEN: Such a pass started, and none raised.
+        BROKEN: Such a pass raised, so the gradients are partial.
+    """
+
+    ZEROED = auto()
+    WRITTEN = auto()
+    BROKEN = auto()
 
 
 class SharedGradients:
@@ -38,8 +53,12 @@ class SharedGradients:
         self._windows = {reduction: _Window() for reduction in self._reductions}
         # The number of running backward passes that write gradients.
         self._writing = 0
-        # Whether a backward pass that writes gradients raised, so the gradients are partial.
-        self._broken = False
+        self._state = _StepState.ZEROED
+
+    @property
+    def written(self) -> bool:
+        """Whether a backward pass that writes gradients started since ``zero_grad()``."""
+        return self._state is not _StepState.ZEROED
 
     @property
     def buckets(self) -> list[BucketGradients]:
@@ -54,7 +73,7 @@ class SharedGradients:
         """
         # A failed pass can leave no bucket open, e.g. if it raised in a region without a group, while another pass
         # reduced every bucket.
-        if self._broken:
+        if self._state is _StepState.BROKEN:
             raise ValueError(
                 f"A backward pass of the module ({self._name}) raised, so its gradients are partial. Call zero_grad() "
                 "and run the step again."
@@ -73,6 +92,7 @@ class SharedGradients:
         self.require_not_broken()
         if writes:
             self._writing += 1
+            self._state = _StepState.WRITTEN
 
     def end_backward(self, writes: bool, failed: bool):
         """Marks the end of a backward pass.
@@ -88,7 +108,8 @@ class SharedGradients:
         if not writes:
             return
         self._writing -= 1
-        self._broken = self._broken or failed
+        if failed:
+            self._state = _StepState.BROKEN
         if self._writing == 0:
             self._pending.free_all()
 
@@ -139,7 +160,7 @@ class SharedGradients:
         if written:
             raise ValueError(
                 f"A backward pass of the module ({self._name}) wrote the gradients of the parameters ({written}) "
-                "outside the regions of a pass that writes gradients, e.g. in a pass of the kind BackwardKind.inputs. "
+                "outside the regions of a pass that writes gradients, e.g. in a pass of start_backward_input(). "
                 "Compute only input gradients there, e.g. with torch.autograd.grad(), and call zero_grad()."
             )
 
@@ -154,7 +175,7 @@ class SharedGradients:
         for window in self._windows.values():
             window.writers, window.final = 0, False
         self._writing = 0
-        self._broken = False
+        self._state = _StepState.ZEROED
 
     def close(self):
         """Frees the gradients and sets the gradients of the sharded parameters to ``None``."""

@@ -1,4 +1,3 @@
-import dataclasses
 from typing import Generic
 
 from torch import nn
@@ -6,24 +5,7 @@ from torch import nn
 from d9d.parallel.runtime import ModuleBinding
 from d9d.pipelining.api import TPipelineInput, TPipelineOutput, TSharedInput, TStageTransfer
 
-from .regions import RegionGraph
-
-
-@dataclasses.dataclass(slots=True)
-class ForwardCache(Generic[TPipelineInput, TStageTransfer, TPipelineOutput]):
-    """Inputs and outputs of a forward pass, kept for the backward pass.
-
-    Attributes:
-        inputs: The stage's incoming ``StageTransfer`` (or ``PipelineInput`` on the first stage) as a
-            PyTree.
-        outputs: The stage's produced ``StageTransfer`` (or ``PipelineOutput`` on the last stage) as a
-            PyTree.
-        graph: The autograd graph of the pass, cut into its regions.
-    """
-
-    inputs: TPipelineInput | TStageTransfer
-    outputs: TStageTransfer | TPipelineOutput
-    graph: RegionGraph
+from .region_forward import StageForward, run_forward
 
 
 class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
@@ -42,7 +24,7 @@ class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput
         self._stage_idx = stage_index
         self._module = module
 
-        self._cache: dict[int, ForwardCache[TPipelineInput, TStageTransfer, TPipelineOutput]] = {}
+        self._cache: dict[int, StageForward] = {}
 
     def run(
         self,
@@ -57,26 +39,22 @@ class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput
             microbatch_index: Identifier for the current microbatch.
             inputs: The stage's ``PipelineInput`` (first stage) or incoming ``StageTransfer``.
             shared: The ``SharedInput`` passed to every stage.
-            binding: The binding of the module, which starts the forward pass.
+            binding: The binding of the module, which runs the forward pass.
 
         Raises:
             RuntimeError: If the module forward pass raises. The original exception is chained.
         """
-        forward = binding.start_forward()
-        graph = RegionGraph(inputs)
         try:
-            output = graph.forward(forward, self._module, shared)
+            forward = run_forward(binding, self._module, inputs, shared)
         except Exception as e:
-            forward.finish(e)
             raise RuntimeError(
                 f"The forward pass failed on stage ({self._stage_idx}) for microbatch_index ({microbatch_index})."
             ) from e
-        forward.finish()
 
-        self._cache[microbatch_index] = ForwardCache(inputs=inputs, outputs=output, graph=graph)
+        self._cache[microbatch_index] = forward
 
     def reset(self):
-        """Releases cached forward inputs and outputs."""
+        """Releases the cached forward passes."""
         self._cache.clear()
 
     def get_outputs(self, microbatch_index: int) -> TStageTransfer | TPipelineOutput:
@@ -90,7 +68,7 @@ class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput
         """
         return self._cache[microbatch_index].outputs
 
-    def pop(self, microbatch_index: int) -> ForwardCache[TPipelineInput, TStageTransfer, TPipelineOutput]:
+    def pop(self, microbatch_index: int) -> StageForward:
         """Retrieves and removes the cached forward pass of a microbatch.
 
         The backward pass calls it.
@@ -99,6 +77,6 @@ class ForwardComputeHandler(Generic[TPipelineInput, TStageTransfer, TSharedInput
             microbatch_index: Identifier for the microbatch.
 
         Returns:
-            The inputs, the outputs and the cut autograd graph of the forward pass.
+            The outputs and the cut autograd graph of the forward pass.
         """
         return self._cache.pop(microbatch_index)

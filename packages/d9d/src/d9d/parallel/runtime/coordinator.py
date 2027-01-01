@@ -1,4 +1,4 @@
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 
 from torch import nn
 
@@ -14,12 +14,10 @@ class ParameterRuntime:
     A region is a part of the forward pass that needs the parameters of one group.
     """
 
-    def __init__(self, gather_dims: Collection[str], gradients: GradientBuckets | None):
+    def __init__(self, gradients: GradientBuckets | None):
         """Constructs the ``ParameterRuntime`` object.
 
         Args:
-            gather_dims: The mesh dimensions along which data parallelism shards parameters. The runtime leaves a
-                ``Shard`` along any other dimension to the layer.
             gradients: How to keep the gradients, or ``None`` for a job without gradients, which only gathers weights.
 
         Raises:
@@ -29,7 +27,6 @@ class ParameterRuntime:
             raise ValueError(
                 f"The local bucket size gradients.local_size_mib ({gradients.local_size_mib}) must be positive."
             )
-        self._gather_dims = frozenset(gather_dims)
         self._gradients = gradients
         self._group_roots: dict[nn.Module, tuple[nn.Module, ...]] = {}
         self._bound: BoundParameters | None = None
@@ -72,22 +69,23 @@ class ParameterRuntime:
         self._group_roots[module] = tuple(group_roots)
 
     def bind(self) -> BoundParameters:
-        """Builds the unsharded parameters and the buffers of the registered modules.
+        """Builds the unsharded parameters and the buffers of the registered modules, and starts the first step.
 
-        The steps must run on the current stream.
+        The gradients of the first step start at zero, so it needs no ``zero_grad()``. The steps must run on the current
+        stream.
 
         Returns:
             The bound parameters.
 
         Raises:
             ValueError: If the runtime is already bound, if a parameter is shared by several modules, if a trainable
-                parameter has no ``grad_dtype``, if the placements of a parameter are not supported, or if a shard does
-                not match ``torch.chunk``.
+                parameter has no ``grad_dtype``, if a ``DTensor`` parameter has no region placements, if the runtime
+                does not support the placements of a parameter, or if a shard does not match ``torch.chunk``.
         """
         if self._is_bound():
             raise ValueError("The runtime is already bound. Close the BoundParameters first.")
 
-        plans = plan_modules(self._group_roots, self._gradients, self._gather_dims)
+        plans = plan_modules(self._group_roots, self._gradients)
         streams = SideStreams()
         modules: dict[nn.Module, BoundModule] = {}
         try:

@@ -53,7 +53,7 @@ Different parts of a model need different parallelism, e.g. dense layers and Mix
 *   **Base domain**: Its dimensions are the four degrees. Their order defines how the ranks lie in the world: the ranks of one tensor-parallel group are neighbors.
 *   **Dense domain**: It splits `dp` into `DP_REPLICATE` and a shard, and `cp` into a shard and `CP_REPLICATE`, as the `dense` section says. `DP_CP_SHARD` merges the two shards.
 *   **Expert domain**: The context builds it only if the `expert` section is set. Otherwise `mesh_for(EXPERT_DOMAIN)` raises and asks to set the section. `EP_REPLICATE` and `EP_SHARD` split the ranks of `dp * cp`. So an expert-parallel group never holds two ranks of one tensor-parallel group, which hold the same tokens.
-*   **Metric domain**: `PP_DP_CP` holds all ranks with their own tokens or pipeline stage. The gradient manager and the metrics sum over it, so the ranks of one tensor-parallel group count once.
+*   **Metric domain**: `PP_DP_CP` holds all ranks with their own tokens or pipeline stage. The gradient accumulator and the metrics sum over it, so the ranks of one tensor-parallel group count once.
 
 Each domain names its dimensions with a `StrEnum`, e.g. `DenseDim.DP_REPLICATE`, so the type checker catches a dimension of another domain.
 

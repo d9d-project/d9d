@@ -1,8 +1,8 @@
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 
-from .placement import distribute_parameters, require_data_shard_dim
+from .placement import distribute_parameters
 
 
 def parallelize_fsdp(module: nn.Module, mesh: DeviceMesh):
@@ -13,16 +13,17 @@ def parallelize_fsdp(module: nn.Module, mesh: DeviceMesh):
 
     Args:
         module: The module to shard.
-        mesh: The device mesh to shard over. Its only dimension must be in ``DATA_SHARD_DIMS``.
+        mesh: The device mesh to shard over, with one dimension whose ranks take different data.
 
     Raises:
-        ValueError: If the mesh does not have exactly one named dimension, or if the dimension is not in
-            ``DATA_SHARD_DIMS``.
+        ValueError: If the mesh does not have exactly one named dimension, or if a parameter is already a ``DTensor``.
     """
     names = mesh.mesh_dim_names
     if mesh.ndim != 1 or names is None:
         raise ValueError(
-            f"The mesh ({names}) must have exactly one named dimension for FSDP. For HSDP, use parallelize_hsdp()."
+            f"The mesh ({None if names is None else [str(name) for name in names]}) must have exactly one named "
+            "dimension for FSDP. For HSDP, use parallelize_hsdp()."
         )
-    require_data_shard_dim(names[0])
-    distribute_parameters(module, mesh, (Shard(0),))
+    distribute_parameters(
+        module, mesh, [Shard(0)], compute_placements=[Replicate()], compute_grad_placements=[Partial()]
+    )

@@ -13,6 +13,7 @@ from d9d.pipelining.runtime.action import ActionContext
 from d9d.pipelining.runtime.callback import PipelineLossHandler
 from torch import nn
 
+from d9d_dev.parallel.runtime.helpers import TRAINING
 from d9d_dev.pipelining.binding import bind_stages
 
 
@@ -38,16 +39,16 @@ class _FakeStage:
         self.info = PipelineStageInfo(num_stages=1, current_stage=0)
         self._recorder = recorder
 
-    def forward_one_chunk(self, microbatch_index, pipeline_inputs, pipeline_shared, binding):
+    def forward_one_chunk(self, microbatch_index, pipeline_inputs, pipeline_shared, parameters):
         self._recorder.events.append(("forward", microbatch_index))
 
     def get_pipeline_output(self, microbatch_index):
         return torch.ones(2)
 
-    def backward_one_chunk(self, microbatch_index, kind, binding, loss):
+    def backward_one_chunk(self, microbatch_index, full_backward, final, parameters, loss):
         self._recorder.events.append(("backward", microbatch_index))
 
-    def backward_weight_one_chunk(self, microbatch_index, kind, binding):
+    def backward_weight_one_chunk(self, microbatch_index, final, parameters):
         self._recorder.events.append(("backward_weight", microbatch_index))
 
 
@@ -61,8 +62,7 @@ def test_compute_actions_open_the_compute_context_without_process_outputs():
         communications=None,
         handler=recorder,
         callback=PipelineLossHandler(recorder),
-        bindings={0: None},
-        final_actions=frozenset(),
+        parameters=None,
     )
 
     ForwardComputeAction(stage_idx=0, microbatch_idx=0).apply(ctx)
@@ -101,12 +101,12 @@ def test_offline_executor_opens_the_compute_context_without_process_outputs():
     recorder = _Recorder()
     model = _Model(recorder)
     schedule = OfflinePipelineExecutor(model=model, do_backward=True)
-    with bind_stages({0: model}) as (_, bindings):
+    with bind_stages({0: model}, TRAINING) as bound:
         schedule.step(
             inputs_microbatches=(torch.ones(2, device="cuda"), torch.ones(2, device="cuda")),
             shared_microbatches=(None, None),
             handler=recorder,
-            bindings=bindings,
+            parameters=bound,
         )
 
     assert recorder.events == [

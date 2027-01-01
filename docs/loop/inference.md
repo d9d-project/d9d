@@ -34,6 +34,7 @@ You build the `Inference` engine with the `InferenceConfigurator`. It combines t
     *   You can reuse the `ModelProvider` from training. An inference-only provider can skip `prepare_export_model_stage()`.
     *   The pipeline schedule is always `PipelineScheduleInferenceConfig`. `InferenceConfig` has no pipelining settings.
     *   Triggers the `EVENT_INFERENCE_MODEL_STAGES_READY` event.
+    *   Registers the stages with the [parameter runtime](../parallel/runtime_internals.md).
 
 7.  **State Assembly**:
     *   The components are packed into the `InferenceJobState`.
@@ -55,6 +56,7 @@ Before the loop starts:
     *   This restores the model state, the `JobSchedule` and the data stream position, so an interrupted job resumes where it stopped.
 3.  **Context Entry**:
     *   Enters the UI, garbage collector and profiler contexts. The profiler works as in [training](./train.md#profiling).
+    *   Binds the [parameter runtime](../parallel/runtime_internals.md), which gathers the weights for each region.
 4.  **Ready Hook Trigger**: Triggers the `EVENT_INFERENCE_READY` event.
 
 ### 2. The Step Loop

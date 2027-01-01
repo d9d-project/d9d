@@ -16,6 +16,7 @@ from d9d_dev.nn.helper import (
     copy_params_local_to_dist,
     microbatch_slice,
 )
+from d9d_dev.parallel.runtime.helpers import TRAINING
 from d9d_dev.pipelining.binding import bind_stages
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
 
@@ -111,12 +112,12 @@ def test_consistent_to_itself_dist(
         )
         for i in range(n_microbatches)
     )
-    with bind_stages(models_dist) as (bound, bindings):
+    with bind_stages(models_dist, TRAINING) as bound:
         schedule_info.schedule.step(
             inputs_microbatches=inputs_microbatches,
             shared_microbatches=shared_microbatches,
             handler=FunctionStepHandler(_callback),
-            bindings=bindings,
+            parameters=bound,
         )
         bound.wait()
 

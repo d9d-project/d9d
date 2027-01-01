@@ -11,8 +11,7 @@ from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
 from d9d.model_state.io import load_model_state
 from d9d.nn import ModuleLateInit
 from d9d.offload import Offloadable, OffloadContext, OffloadedTensor, OnloadContext, offload_tensor, onload_tensor
-from d9d.parallel.runtime import ParameterRuntime
-from d9d.pipelining.api import ModuleSupportsResumableForward, PipelineStageInfo, parameter_group_roots
+from d9d.pipelining.api import PipelineStageInfo
 from d9d.pipelining.factory import PipelineScheduleInfo, build_program_builder, build_schedule
 from d9d.rng import fork_rng_child
 
@@ -179,102 +178,99 @@ class TrackedModules(Stateful, Offloadable):
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class _TensorSlot:
-    """A place that holds a parameter or a buffer: a module and the name of the tensor in it.
+class _TensorPath:
+    """The place of a parameter or a buffer in a model.
 
     Attributes:
-        module: The module that holds the tensor.
-        name: The name of the tensor in the module.
-        is_buffer: Whether the tensor is a buffer rather than a parameter.
+        path: The path of the tensor in the model. The parallelization can replace a module by another one that holds
+            the same tensor, so a path stays valid where a module does not.
+        is_buffer: Whether the tensor is a buffer here rather than a parameter.
     """
 
-    module: nn.Module
-    name: str
+    path: str
     is_buffer: bool
 
-    def get(self) -> torch.Tensor:
-        """Returns the tensor that the slot holds now."""
-        return self.module.get_buffer(self.name) if self.is_buffer else self.module.get_parameter(self.name)
+    def get(self, model: nn.Module) -> torch.Tensor:
+        """Returns the tensor at the path."""
+        return model.get_buffer(self.path) if self.is_buffer else model.get_parameter(self.path)
+
+    def set(self, model: nn.Module, tensor: torch.Tensor):
+        """Puts a tensor at the path."""
+        module_path, _, name = self.path.rpartition(".")
+        # nn.Module.__setattr__() replaces a registered parameter or buffer and keeps the persistence of a buffer.
+        setattr(model.get_submodule(module_path), name, tensor)
 
 
-def _tied_slots(model: nn.Module) -> list[list[_TensorSlot]]:
-    """Returns the slots of each parameter or buffer held in several places, one list per tensor."""
-    slots: dict[int, list[_TensorSlot]] = {}
-    for module in model.modules():
-        for name, parameter in module.named_parameters(recurse=False, remove_duplicate=False):
-            slots.setdefault(id(parameter), []).append(_TensorSlot(module, name, is_buffer=False))
-        for name, buffer in module.named_buffers(recurse=False, remove_duplicate=False):
-            slots.setdefault(id(buffer), []).append(_TensorSlot(module, name, is_buffer=True))
-    return [tensor_slots for tensor_slots in slots.values() if len(tensor_slots) > 1]
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Tie:
+    """A tensor that several modules hold.
+
+    Attributes:
+        places: The places of the tensor in the model.
+    """
+
+    places: tuple[_TensorPath, ...]
+
+    def tensors(self, model: nn.Module) -> list[torch.Tensor]:
+        """Returns the tensor at each place."""
+        return [place.get(model) for place in self.places]
+
+    def restore(self, model: nn.Module):
+        """Puts the tensor of the first place at the other places."""
+        shared = self.places[0].get(model)
+        for place in self.places[1:]:
+            place.set(model, shared)
 
 
-def _tied_names(model: nn.Module) -> list[tuple[list[str], bool]]:
-    """Returns the paths of each parameter or buffer held in several places, and whether it is a buffer."""
-    # Paths, not modules: the parallelization can replace a module by another one that holds the same tensor.
-    names: dict[int, tuple[list[str], bool]] = {}
+def _ties(model: nn.Module) -> list[_Tie]:
+    """Returns each tensor that several modules hold."""
+    places: dict[int, list[_TensorPath]] = {}
     for name, parameter in model.named_parameters(remove_duplicate=False):
-        names.setdefault(id(parameter), ([], False))[0].append(name)
+        places.setdefault(id(parameter), []).append(_TensorPath(name, is_buffer=False))
     for name, buffer in model.named_buffers(remove_duplicate=False):
-        names.setdefault(id(buffer), ([], True))[0].append(name)
-    return [(paths, is_buffer) for paths, is_buffer in names.values() if len(paths) > 1]
+        places.setdefault(id(buffer), []).append(_TensorPath(name, is_buffer=True))
+    return [_Tie(tuple(tensor_places)) for tensor_places in places.values() if len(tensor_places) > 1]
 
 
-def _require_ties(model: nn.Module, ties: list[tuple[list[str], bool]]):
+def _require_ties(model: nn.Module, ties: list[_Tie]):
     """Checks that every path of each tie still leads to one tensor.
 
     Args:
         model: The model.
-        ties: The paths of each tied tensor, and whether it is a buffer.
+        ties: The ties of the model before the parallelization.
 
     Raises:
         ValueError: If the paths of a tie lead to different tensors.
     """
-    for paths, is_buffer in ties:
-        tensors = [model.get_buffer(path) if is_buffer else model.get_parameter(path) for path in paths]
+    for tie in ties:
+        tensors = tie.tensors(model)
         if any(tensor is not tensors[0] for tensor in tensors):
+            paths = [place.path for place in tie.places]
             raise ValueError(
-                f"parallelize_model_stage() split the tied tensor ({paths[0]}) into separate tensors in ({paths}). "
-                "Parallelize the modules that hold it in one call on a module that contains all of them, e.g. "
-                "parallelize_fsdp(), parallelize_hsdp() or parallelize_replicate()."
+                f"parallelize_model_stage() split the tied tensor ({paths[0]}) into separate tensors in "
+                f"({paths}). Parallelize the modules that hold it in one call on a module that contains all "
+                "of them, e.g. parallelize_fsdp(), parallelize_hsdp() or parallelize_replicate()."
             )
 
 
-def _to_empty_keeping_ties(model: nn.Module, device: torch.device):
-    """Moves the model to a device with uninitialized storage, like ``nn.Module.to_empty()``, and keeps its ties.
+def _materialize(model: nn.Module, device: torch.device, ties: list[_Tie]):
+    """Moves the model to a device with uninitialized storage, like ``nn.Module.to_empty()``.
+
+    The ties and the gradient dtypes of the parameters stay.
 
     Args:
         model: The model to move.
         device: The device to allocate the parameters and buffers on.
+        ties: The ties of the model, which ``to_empty()`` breaks.
     """
-    # to_empty() replaces the tensors of each module on its own, so it unties a tensor that several modules hold.
-    ties = _tied_slots(model)
+    # to_empty() replaces the tensors of each module on its own, so it unties a tensor that several modules hold. It
+    # also resets the gradient dtype of each parameter to its dtype.
+    grad_dtypes = {name: param.grad_dtype for name, param in model.named_parameters()}
     model.to_empty(device=device)
-    for first, *others in ties:
-        shared = first.get()
-        for slot in others:
-            # nn.Module.__setattr__() replaces a registered parameter or buffer and keeps the persistence of a buffer.
-            setattr(slot.module, slot.name, shared)
-
-
-def _group_roots(model: nn.Module) -> list[nn.Module]:
-    """Returns the roots of the other parameter groups of a model stage.
-
-    Args:
-        model: The model stage.
-
-    Returns:
-        The marked modules of a resumable stage. Another stage is one group.
-
-    Raises:
-        ValueError: If a stage without ``forward_steps()`` has marked modules.
-    """
-    roots = parameter_group_roots(model)
-    if roots and not isinstance(model, ModuleSupportsResumableForward):
-        raise ValueError(
-            f"The model stage ({type(model).__name__}) marks parameter groups, but has no forward_steps(), so it runs "
-            "as one region. Implement forward_steps(), or remove the marks."
-        )
-    return roots
+    for tie in ties:
+        tie.restore(model)
+    for name, grad_dtype in grad_dtypes.items():
+        model.get_parameter(name).grad_dtype = grad_dtype
 
 
 class ModelStageFactory:
@@ -286,7 +282,6 @@ class ModelStageFactory:
     2.  Place the parameters for horizontal parallelism (DP, FSDP, HSDP, etc.).
     3.  Materialize weights on the target device.
     4.  Load the initial model state from a checkpoint.
-    5.  Register the stage and its parameter groups with the parameter runtime.
     """
 
     def __init__(
@@ -295,7 +290,7 @@ class ModelStageFactory:
         dist_context: DistributedContext,
         config_model: ModelStageFactoryConfig,
         config_pipelining: PipeliningConfig,
-        parameter_runtime: ParameterRuntime,
+        grad_dtype: torch.dtype | None,
     ):
         """Constructs the ``ModelStageFactory`` object.
 
@@ -304,13 +299,14 @@ class ModelStageFactory:
             dist_context: The distributed context.
             config_model: The model initialization configuration.
             config_pipelining: The pipeline parallelism configuration.
-            parameter_runtime: The runtime that the stages register with.
+            grad_dtype: The dtype of the gradients of the parameters, or ``None`` to keep the gradient dtype of each
+                parameter.
         """
         self._model_provider = model_provider
         self._dist_context = dist_context
         self._config_model = config_model
         self._config_pipelining = config_pipelining
-        self._parameter_runtime = parameter_runtime
+        self._grad_dtype = grad_dtype
 
     def _build_model_stage(self, stage: PipelineStageInfo) -> nn.Module:
         stage_index = stage.current_stage
@@ -332,7 +328,7 @@ class ModelStageFactory:
             )
 
         # Before the parallelization, which replaces the tensors and can untie them.
-        ties = _tied_names(model)
+        ties = _ties(model)
         if self._dist_context.is_distributed:
             with fork_rng_child("parallelize_model_stage", stage_index):
                 self._model_provider.parallelize_model_stage(
@@ -340,7 +336,7 @@ class ModelStageFactory:
                 )
             _require_ties(model, ties)
 
-        _to_empty_keeping_ties(model, self._dist_context.current_device)
+        _materialize(model, self._dist_context.current_device, ties)
 
         # to_empty allocates uninitialized storage, so initialize the parameters.
         with torch.no_grad(), fork_rng_child("reset_parameters", stage_index):
@@ -357,7 +353,11 @@ class ModelStageFactory:
 
         model.train()
 
-        self._parameter_runtime.register(model, _group_roots(model))
+        if self._grad_dtype is not None:
+            # The runtime reads the gradient dtype when it binds. Frozen parameters get it too, because a handler of
+            # the stages-ready event can unfreeze them before the bind.
+            for param in model.parameters():
+                param.grad_dtype = self._grad_dtype
 
         return model
 

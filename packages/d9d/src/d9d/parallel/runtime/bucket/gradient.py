@@ -36,7 +36,7 @@ def _attach_grads(views: Iterable[GradientView]):
         if view.handle.unsharded.grad is not None:
             raise ValueError(
                 f"The parameter ({view.handle.plan.name}) got a gradient outside the regions of a backward pass that "
-                "writes gradients, e.g. in a pass of the kind BackwardKind.inputs. Compute only input gradients there, "
+                "writes gradients, e.g. in a pass of start_backward_input(). Compute only input gradients there, "
                 "e.g. with torch.autograd.grad(), and call zero_grad()."
             )
         view.handle.unsharded.grad = view.grad
@@ -116,7 +116,8 @@ class BucketGradients:
             names = [view.handle.plan.name for view in self._views]
             raise ValueError(
                 f"The final backward pass of this step already reduced the gradients of the parameters ({names}). "
-                "Mark only the last backward pass of the step as final, and call zero_grad() before the next step."
+                "Pass final=True to start_backward() only for the last backward pass of the module in the step, and "
+                "call zero_grad() before the next step."
             )
 
     def reduce_replicas(self):
@@ -255,9 +256,8 @@ class GatheredReduction(Reduction):
         self._buffer = ManagedBuffer(plan.numel, grad_dtype, torch.cuda.current_stream())
         self._buffer.acquire()
         self._slots: list[_GradientSlot] = []
-        for handle, place in zip(handles, chunk_places(plan, self._buffer.tensor), strict=True):
-            sharded = handle.plan.sharded
-            grad = place[: sharded.numel()].view(sharded.shape)
+        for handle, slot, place in zip(handles, plan.slots, chunk_places(plan, self._buffer.tensor), strict=True):
+            grad = place[: slot.shape.numel()].view(slot.shape)
             self._slots.append(_GradientSlot(view=GradientView(handle=handle, grad=grad), chunks=place.view(parts, -1)))
         self._buffer.release(after=None)
 

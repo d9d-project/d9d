@@ -4,7 +4,7 @@
 ![PyPI - License](https://img.shields.io/pypi/l/d9d)
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white)](https://discord.gg/sNRjDbxVrg) [![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://d9d-project.github.io/d9d/)
 
-**d9d** is a composable framework for distributed training in PyTorch. You do not fit your model into a framework's template: you write it in plain PyTorch and compose the job from d9d parts. d9d runs the job on one GPU or on a multi-node cluster. It combines data, fully sharded, tensor, context, expert and pipeline parallelism in one N-dimensional device mesh.
+**d9d** is a composable framework for distributed training in PyTorch. You do not fit your model into a framework's template: you write it in plain PyTorch and compose the job from d9d parts. d9d runs the job on one GPU or on a multi-node cluster. It combines data, fully sharded, context, expert and pipeline parallelism in one N-dimensional device mesh.
 
 d9d is for researchers and engineers who change the model, the parallelism or the training method itself. Each change stays in their own code.
 
@@ -35,7 +35,7 @@ d9d runs the same job code from a quick experiment on one consumer GPU, such as 
 *   **Reinforcement learning**: Hand the GPUs to a rollout engine between training steps and take them back. See [Colocated RL](https://d9d-project.github.io/d9d/loop/train/#sleep-and-wake-colocated-rl).
 *   **Classifiers, embedding models and multi-head models**: Put classification, embedding or several heads on a language model backbone, and track metrics such as AUROC and F1 across ranks. See [Model Heads](https://d9d-project.github.io/d9d/nn/head/).
 *   **New architectures**: A model that no framework ships yet: a new attention variant, a recurrent or state-space model, or something that is not a transformer at all. Write it in plain PyTorch, reuse d9d blocks where they fit, and train it like any other d9d model. See [Model Design](https://d9d-project.github.io/d9d/models/model_design/).
-*   **New parallelism strategies**: A way to split a model that no framework offers yet, e.g. a new expert placement or a custom tensor-parallel layout for your own layer. Write it as a function that turns the parameters of a submodule into `DTensor`s with your placements. Gradient synchronization and checkpointing read the placements, so the rest of d9d works with it unchanged. See [Horizontal Parallelism](https://d9d-project.github.io/d9d/parallel/).
+*   **New parallelism strategies**: A way to split a model that no framework offers yet, e.g. a new expert placement for your own layer. Write it as a function that places the parameters of a submodule with `distribute_parameters()`, which takes your placements. Data parallelism and checkpointing read the placements, so the rest of d9d works with it unchanged. See [Horizontal Parallelism](https://d9d-project.github.io/d9d/parallel/).
 *   **Evaluation and batch inference**: Run a model over a dataset with the same data, model and parallelism code. See [Inference Loop](https://d9d-project.github.io/d9d/loop/inference/).
 *   **Anything else that trains with a loss**: The model, the data and the loss are your code, e.g. the regression model of the [Quickstart](https://d9d-project.github.io/d9d/getting_started/quickstart/).
 
@@ -226,7 +226,7 @@ Features converge between training frameworks, so d9d differs in how it is built
 *   **The model is yours**: It is a standard `nn.Module` in your project that inherits no framework class and never reads a device mesh. With pipeline parallelism, it builds only the layers of its stage.
 *   **Checkpoints are graphs**: Other frameworks convert Hugging Face checkpoints with a hand-written key map per model, or load the whole model on every rank. In d9d, a graph of state mappers streams checkpoints in and out without loading them into memory.
 *   **Built on PyTorch primitives**: Parallelism is `DTensor` placements on a `DeviceMesh`, set with `distribute_tensor`, and training checkpoints are PyTorch Distributed Checkpoints. What you know about PyTorch distributed applies directly.
-*   **Small components, wired explicitly**: The training loop is a sequence of small components, such as the gradient manager, the clipper and the checkpointer. Each gets its collaborators and the `DistributedContext` through its constructor, with no global process groups and no patches of PyTorch. Configs are Pydantic models, every hook gets a typed context, and all core code passes strict type checking, so you can follow a training step through a few files.
+*   **Small components, wired explicitly**: The training loop is a sequence of small components, such as the gradient accumulator, the clipper and the checkpointer. Each gets its collaborators and the `DistributedContext` through its constructor, with no global process groups and no patches of PyTorch. Configs are Pydantic models, every hook gets a typed context, and all core code passes strict type checking, so you can follow a training step through a few files.
 
 [d9d and Other Frameworks](https://d9d-project.github.io/d9d/concepts/comparison/) compares these choices with Megatron-Core, torchtitan, DeepSpeed, Accelerate and others, lists the trade-offs of d9d and says when to choose another tool.
 

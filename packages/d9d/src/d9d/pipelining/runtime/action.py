@@ -1,10 +1,9 @@
 import abc
 import dataclasses
-from collections.abc import Mapping
 from enum import StrEnum
 from typing import Generic
 
-from d9d.parallel.runtime import BackwardKind, ModuleBinding
+from d9d.parallel.runtime import BoundParameters
 from d9d.pipelining.api import (
     PipelineComputeKind,
     PipelineStepHandler,
@@ -30,8 +29,7 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         communications: The handler for P2P communications.
         handler: The step handler that gives the context of each model compute.
         callback: The handler for either loss computation or result processing.
-        bindings: The binding of the module of each stage on this rank, by stage index.
-        final_actions: The last action of each stage that writes weight gradients. Its backward pass is final.
+        parameters: The bound parameters, with the modules of the stages of this rank registered.
     """
 
     pipeline_inputs_microbatches: tuple[TPipelineInput, ...]
@@ -41,19 +39,7 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
     communications: PipelineCommunicationHandler
     handler: PipelineStepHandler[TPipelineOutput]
     callback: PipelineLossHandler[TPipelineOutput] | PipelineResultHandler[TPipelineOutput]
-    bindings: Mapping[int, ModuleBinding]
-    final_actions: frozenset["ActionBase"]
-
-    def weight_kind(self, action: "ActionBase") -> BackwardKind:
-        """Returns the kind of a backward pass that writes weight gradients.
-
-        Args:
-            action: The action that runs the pass.
-
-        Returns:
-            ``BackwardKind.final`` for the last such action of its stage, ``BackwardKind.intermediate`` otherwise.
-        """
-        return BackwardKind.final if action in self.final_actions else BackwardKind.intermediate
+    parameters: BoundParameters
 
 
 class ActionWorkType(StrEnum):
@@ -89,14 +75,6 @@ class ActionBase(abc.ABC):
     def work_type(self) -> ActionWorkType:
         """The type of work this action performs."""
         ...
-
-    @property
-    def weight_gradient_stage(self) -> int | None:
-        """The stage whose weight gradients the backward pass of the action writes, or ``None``.
-
-        The last such action of each stage runs the final backward pass of the stage.
-        """
-        return None
 
     @property
     @abc.abstractmethod
@@ -241,7 +219,7 @@ class ForwardComputeAction(ActionBase):
                 microbatch_index=self.microbatch_idx,
                 pipeline_inputs=ctx.pipeline_inputs_microbatches[self.microbatch_idx],
                 pipeline_shared=ctx.pipeline_shared_microbatches[self.microbatch_idx],
-                binding=ctx.bindings[self.stage_idx],
+                parameters=ctx.parameters,
             )
 
         if stage.info.is_current_stage_last:
@@ -273,11 +251,14 @@ class BackwardFullInputComputeAction(ActionBase):
         full_backward: If ``True``, computes gradients for the inputs and the weights. If ``False``,
             computes input gradients and defers the weight gradients to a
             ``BackwardWeightComputeAction``.
+        final: Whether no later action of the stage writes weight gradients in the step. It matters only with
+            ``full_backward``. ``PipelineProgramCache`` sets it.
     """
 
     stage_idx: int
     microbatch_idx: int
     full_backward: bool
+    final: bool = False
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]
@@ -293,8 +274,9 @@ class BackwardFullInputComputeAction(ActionBase):
         with ctx.handler.compute_context(PipelineComputeKind.backward, self.stage_idx, self.microbatch_idx):
             stage.backward_one_chunk(
                 microbatch_index=self.microbatch_idx,
-                kind=ctx.weight_kind(self) if self.full_backward else BackwardKind.inputs,
-                binding=ctx.bindings[self.stage_idx],
+                full_backward=self.full_backward,
+                final=self.final,
+                parameters=ctx.parameters,
                 loss=loss,
             )
 
@@ -306,10 +288,6 @@ class BackwardFullInputComputeAction(ActionBase):
     @property
     def work_type(self) -> ActionWorkType:
         return ActionWorkType.compute
-
-    @property
-    def weight_gradient_stage(self) -> int | None:
-        return self.stage_idx if self.full_backward else None
 
     @property
     def has_backward_work(self) -> bool:
@@ -327,10 +305,13 @@ class BackwardWeightComputeAction(ActionBase):
     Attributes:
         stage_idx: The index of the pipeline stage.
         microbatch_idx: The index of the microbatch.
+        final: Whether no later action of the stage writes weight gradients in the step. ``PipelineProgramCache``
+            sets it.
     """
 
     stage_idx: int
     microbatch_idx: int
+    final: bool = False
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]
@@ -338,17 +319,13 @@ class BackwardWeightComputeAction(ActionBase):
         with ctx.handler.compute_context(PipelineComputeKind.backward_weight, self.stage_idx, self.microbatch_idx):
             stage.backward_weight_one_chunk(
                 microbatch_index=self.microbatch_idx,
-                kind=ctx.weight_kind(self),
-                binding=ctx.bindings[self.stage_idx],
+                final=self.final,
+                parameters=ctx.parameters,
             )
 
     @property
     def work_type(self) -> ActionWorkType:
         return ActionWorkType.compute
-
-    @property
-    def weight_gradient_stage(self) -> int | None:
-        return self.stage_idx
 
     @property
     def has_backward_work(self) -> bool:

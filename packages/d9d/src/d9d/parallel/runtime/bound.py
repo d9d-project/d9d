@@ -40,6 +40,11 @@ class BoundParameters:
         """Whether ``close()`` ran."""
         return self._closed
 
+    @property
+    def gradients_written(self) -> bool:
+        """Whether a backward pass that writes gradients started since ``bind()`` or ``zero_grad()``."""
+        return any(bound.gradients.written for bound in self._modules.values())
+
     def _require_open(self):
         if self._closed:
             raise ValueError("The bound parameters are closed. Call bind() again.")
@@ -86,9 +91,9 @@ class BoundParameters:
             missing = bound.unreduced_groups()
             if missing:
                 raise ValueError(
-                    f"The backward passes of the module ({bound.name}) did not reduce the parameter "
-                    f"groups ({missing}). Run a backward pass of the kind BackwardKind.final over every region of the "
-                    "module before wait()."
+                    f"The backward passes of the module ({bound.name}) did not reduce the parameter groups "
+                    f"({missing}). Run a pass of start_backward(final=True) over every region of the module before "
+                    "wait()."
                 )
 
         gradients = self._gradients()

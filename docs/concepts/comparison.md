@@ -42,7 +42,7 @@ Where the parallelism code lives is the central design decision. To shard one su
 
 In most of these frameworks, the model code knows the parallel layout. In Megatron-Core, a layer reads the tensor-parallel group in its constructor and computes its share of attention heads. In torchtitan, some `forward()` methods carry SPMD annotations for the `dp`, `cp` and `tp` mesh axes. Its parallel linear layers also run their collectives in `forward()`.
 
-In d9d, the model provider is a class in your job that builds the model and calls the `parallelize_*` functions. Some d9d layers have a distributed code path, e.g. the DeepEP token exchange of `MoELayer`, and the `parallelize_*` function switches it on. Every parameter that such a function distributes becomes a `DTensor`, which records in its placements how the tensor is split across GPUs. Gradient synchronization, gradient clipping and checkpointing read these placements, so they need no code specific to your model.
+In d9d, the model provider is a class in your job that builds the model and calls the `parallelize_*` functions. Some d9d layers have a distributed code path, e.g. the DeepEP token exchange of `MoELayer`, and the `parallelize_*` function switches it on. Every parameter that such a function distributes becomes a `DTensor`, which records in its placements how the tensor is split across GPUs. Data parallelism, gradient clipping and checkpointing read these placements, so they need no code specific to your model.
 
 ### Who Owns the Model
 
@@ -73,7 +73,7 @@ To add a training method, you add a flag, a subclass or a component. The owner o
 *   **A loop that you write**: With Megatron-Core, Accelerate or DeepSpeed, you write the loop. In Accelerate and DeepSpeed, the backend type decides what `prepare()` or an engine call does. The `DeepSpeedEngine` class has about 5,500 lines. With pipeline parallelism, the DeepSpeed engine runs the whole step in `train_batch()`.
 *   **The Transformers trainer**: Halo stacks mixins onto the Transformers and TRL trainers and patches methods of their `Accelerator` at runtime. It picks its strategy in one `if` chain.
 *   **A loop that you configure**: torchtitan and OLMo-core provide the loop. torchtitan builds every part from a dataclass config tree, and an external package can replace any node by its fully qualified name. A new step order needs a subclass of its `Trainer`. OLMo-core extends the loop with callbacks and a replaceable train module.
-*   **A loop of small components**: d9d provides the loop as a sequence of small components, e.g. the gradient manager, the clipper and the checkpointer. You add a model, task, data pipeline or optimizer as a class in your project, behind a typed interface. An event bus calls your code at fixed points of the loop. [How d9d Works](./how_d9d_works.md#the-training-loop) shows the step loop of `Trainer.train()`.
+*   **A loop of small components**: d9d provides the loop as a sequence of small components, e.g. the gradient accumulator, the clipper and the checkpointer. You add a model, task, data pipeline or optimizer as a class in your project, behind a typed interface. An event bus calls your code at fixed points of the loop. [How d9d Works](./how_d9d_works.md#the-training-loop) shows the step loop of `Trainer.train()`.
 
 ## How You Know a Change Is Right
 

@@ -49,8 +49,7 @@ class WeightGather:
         self._buffer.acquire()
         self._slots: list[_WeightSlot] = []
         for slot, place in zip(plan.slots, chunk_places(plan, self._buffer.tensor), strict=True):
-            sharded = slot.parameter.sharded
-            handle = ParameterHandle.over_buffer(slot.parameter, place[: sharded.numel()].view(sharded.shape))
+            handle = ParameterHandle.over_buffer(slot.parameter, place[: slot.shape.numel()].view(slot.shape))
             # Views of .data, because a write to the weights bumps the version that saved graphs check.
             self._slots.append(_WeightSlot(handle=handle, chunks=place.data.view(self._gather_group.size(), -1)))
         self._buffer.release(after=None)

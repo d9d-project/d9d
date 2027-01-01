@@ -90,7 +90,7 @@ class BaseTask(abc.ABC, Stateful, typing.Generic[TBatch, TPipelineInput, TShared
     ) -> BuildForwardInputsResult[TPipelineInput, TSharedInput, TState]:
         """Transforms one raw microbatch into arguments for the model.
 
-        Called once per microbatch in the step's pack.
+        Called once per microbatch in the step's pack. The tensors of ``shared`` must not require gradients.
 
         Args:
             ctx: Context object.
@@ -199,6 +199,8 @@ class TrainTask(
     @abc.abstractmethod
     def compute_loss(self, ctx: ComputeLossContext[TPipelineOutput, TState]) -> ComputeLossResult:
         """Calculates the loss based on model outputs.
+
+        The loss must not read the parameters of the model, and must not change the model outputs in place.
 
         Args:
             ctx: Context object.

@@ -5,8 +5,8 @@ class SleepTag(StrEnum):
     """Subsystems that ``Trainer.sleep`` and ``Trainer.wake`` act on.
 
     Attributes:
-        TENSOR_STATES: All GPU tensor state: model parameters and buffers, optimizer state, gradient buckets and
-            the residual loss accumulator. They are always offloaded together.
+        TENSOR_STATES: All GPU tensor state, always together: the model parameters and buffers and the optimizer
+            state are offloaded, and the buffers of the parameter runtime are released and built again on wake.
         COMMS: NCCL process groups. Opt-in. It is not implemented yet, so requesting it raises
             ``NotImplementedError``.
     """

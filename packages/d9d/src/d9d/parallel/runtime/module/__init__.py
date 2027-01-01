@@ -3,10 +3,9 @@
 from .binding import ModuleBinding, bind_module
 from .bound_module import BoundModule
 from .group import module_path
-from .regions import BackwardKind, BackwardPass, ForwardPass, Region
+from .regions import BackwardPass, ForwardPass, Region
 
 __all__ = [
-    "BackwardKind",
     "BackwardPass",
     "BoundModule",
     "ForwardPass",

@@ -79,12 +79,12 @@ def test_inference_e2e(dist_ctx_factory, microbatch_sizes: list[int]):
     # The second pack can be smaller, so it does not overwrite every cached microbatch of the first one.
     for pack_size in (len(microbatch_sizes), 1):
         collected_results.clear()
-        with bind_stages(modules, training=False) as (_, bindings):
+        with bind_stages(modules, gradients=None) as bound:
             schedule_info.schedule.step(
                 inputs_microbatches=tuple(Transfer(x=x) for x in microbatch_xs[:pack_size]),
                 shared_microbatches=tuple(Shared(y=y) for y in microbatch_ys[:pack_size]),
                 handler=FunctionStepHandler(_result_fn),
-                bindings=bindings,
+                parameters=bound,
             )
 
         if pp_mesh.get_local_rank() == pp_mesh.size() - 1:
@@ -128,12 +128,12 @@ def test_inference_e2e_local():
 
     assert isinstance(schedule_info.schedule, OfflinePipelineExecutor)
 
-    with bind_stages(modules, training=False) as (_, bindings):
+    with bind_stages(modules, gradients=None) as bound:
         schedule_info.schedule.step(
             inputs_microbatches=(Transfer(x=x),),
             shared_microbatches=(Shared(y=y),),
             handler=FunctionStepHandler(_result_fn),
-            bindings=bindings,
+            parameters=bound,
         )
 
     # trace should have exactly one result at index 0 because OfflineExecutor does not shard

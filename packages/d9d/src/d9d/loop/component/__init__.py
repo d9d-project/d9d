@@ -3,8 +3,8 @@
 from .checkpointer import StateCheckpointer
 from .data_parallel_stream import DataParallelMicrobatchPackStream
 from .garbage_collector import ManualGarbageCollector
+from .gradient_accumulator import GradientAccumulator
 from .gradient_clipper import GradientClipper
-from .gradient_manager import GradientManager
 from .job_logger import JobLogger
 from .job_profiler import JobProfiler
 from .job_schedule import JobSchedule
@@ -21,8 +21,8 @@ from .train_sleeper import TrainSleeper
 
 __all__ = [
     "DataParallelMicrobatchPackStream",
+    "GradientAccumulator",
     "GradientClipper",
-    "GradientManager",
     "InferenceTaskOperator",
     "JobLogger",
     "JobProfiler",

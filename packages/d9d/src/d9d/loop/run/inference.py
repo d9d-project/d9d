@@ -6,8 +6,9 @@ import torch
 from tqdm import tqdm
 
 from d9d.data import MicrobatchPack, build_device_pack_stream
-from d9d.dist_context import BASE_DOMAIN, DATA_SHARD_DIMS, BaseDim, DistributedContext, build_dist_logger
+from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext, build_dist_logger
 from d9d.parallel.runtime import ParameterRuntime
+from d9d.pipelining.api import parameter_group_roots
 from d9d.pipelining.factory import PipelineScheduleInferenceConfig
 from d9d.rng import SeedScope, fork_rng, fork_rng_child
 
@@ -138,17 +139,19 @@ class InferenceConfigurator:
 
         pipeline_state_handler = PipelineStateHandler()
 
-        # Inference computes no gradients, so the runtime only gathers the weights.
-        parameter_runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=None)
         pipeline_schedule, modules = ModelStageFactory(
             model_provider=self._model_provider,
             dist_context=dist_context,
             config_model=self._parameters.model_stage_factory,
             config_pipelining=pipelining_config,
-            parameter_runtime=parameter_runtime,
+            grad_dtype=None,
         ).build_pipeline_and_modules()
         event_bus.trigger(EVENT_INFERENCE_MODEL_STAGES_READY, EventModelStagesReadyContext(modules=modules.modules))
-        parameter_binding = ParameterBinding(runtime=parameter_runtime, tracked_modules=modules)
+        # Inference computes no gradients, so the runtime only gathers the weights.
+        parameter_runtime = ParameterRuntime(gradients=None)
+        for module in modules.modules.values():
+            parameter_runtime.register(module, parameter_group_roots(module))
+        parameter_binding = ParameterBinding(runtime=parameter_runtime)
 
         task_operator = InferenceTaskOperator(
             dist_context=dist_context,

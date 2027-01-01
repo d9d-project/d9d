@@ -85,7 +85,7 @@ class InferenceTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput,
             task: The user-defined inference task logic.
             pipeline: Information about the pipeline schedule.
             pipeline_state: Handler for transient per-microbatch state during the step.
-            parameter_binding: The bound parameters, whose bindings the schedule runs its passes on.
+            parameter_binding: The parameter binding, whose bound parameters the schedule runs its passes on.
         """
         self._dp_rank = dist_context.coordinate(BASE_DOMAIN, BaseDim.DP)
         self._task = task
@@ -110,7 +110,7 @@ class InferenceTaskOperator(typing.Generic[TBatch, TPipelineInput, TSharedInput,
                     inputs_microbatches=inputs_microbatches,
                     shared_microbatches=shared_microbatches,
                     handler=self._step_handler,
-                    bindings=self._parameter_binding.stage_bindings(),
+                    parameters=self._parameter_binding.bound,
                 )
             finally:
                 self._pipeline_state.reset()

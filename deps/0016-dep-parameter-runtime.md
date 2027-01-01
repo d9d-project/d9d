@@ -10,17 +10,19 @@ Implemented: #151, #210
 
 ## Abstract
 
-d9d runs data parallelism with hooks that observe module calls or the gradients of single parameters. The hooks cannot see the schedule, which knows the microbatches, the split of the backward pass and the passes that overlap.
+d9d ran data parallelism as wrappers around modules. FSDP2 and the replicate path gather and reduce in the hooks of module calls, so the module call decides when the parameters move. This makes data parallelism hard to combine with other parallelisms: with schedules that split or interleave passes, and with layers that shard their own parameters.
 
-This DEP adds the parameter runtime, which the schedule drives region by region. A region is a part of a pass that needs the parameters of one parameter group. One runtime serves replicate parallelism, FSDP and HSDP, and the `parallelize_*` functions only place the parameters.
+This DEP replaces the wrappers with placements and one parameter runtime. A strategy only places the parameters as `DTensor`s. For each mesh dimension, it states what the module computes with and what its gradient is. The schedule drives the runtime, so the runtime gathers and reduces when the schedule decides, next to the shards of the layer.
 
 ## Motivation
 
-*   **Gathers repeat per microbatch**: FSDP2 gathers a module before each forward call and frees it after. So every microbatch gathers every layer again, unless the whole stage stays gathered.
-*   **Split backward**: FSDP2 reduces when autograd computes the input gradients of a module. Zero Bubble schedules compute the weight gradients later.
-*   **Overlapping passes**: Two-batch overlap alternates the regions of two microbatches to hide the all-to-all of expert parallelism. Such passes must share the gathered weights and the gradient reductions.
-*   **Small collectives**: FSDP2 issues collectives per `fully_shard` unit, and Qwen3 Dense makes four units per layer, two of them norms. In a three-node profile, these collectives lost inter-node bandwidth.
-*   **Two mechanisms**: Replicate parallelism uses `ToLocalParallel` and the `GradientSynchronizer`, FSDP uses FSDP2, and HSDP uses both. Each has its own stream ordering and memory behavior.
+*   **Hooks on the module call**: `fully_shard()` swaps the class of a module and gathers and reduces in hooks of its forward and backward pass. `ToLocalParallel` of the replicate path also swaps classes in forward hooks. So a module computes with plain tensors only inside its own call.
+*   **Split backward**: FSDP2 reduce-scatters when the backward pass reaches the inputs of the module. In a Zero Bubble schedule, the input pass reaches them before the weight pass computes the weight gradients.
+*   **Interleaved passes**: FSDP2 keeps one state per unit and reshards without counting the users of the weights. A pass that interleaves with another one, as in two-batch overlap, can free the weights that the other pass still uses.
+*   **Layers that place their own parameters**: Each parallelizer placed its module over its own mesh. So `parallelize_expert_parallel()` replicated the router and the shared expert over the expert mesh, outside the FSDP of the dense layers.
+*   **Sums inferred from placements**: The gradient synchronizer summed each gradient over every `Replicate()` dimension. Under tensor parallelism without sequence parallelism, a replicated norm has the same gradient on every rank, and the sum multiplies it.
+*   **Collectives set by the placement calls**: FSDP2 runs one collective per `fully_shard()` unit. The Qwen3 parallelizers placed the attention, the MLP and both norms of a layer separately, so each layer took four gathers.
+*   **Two stacked mechanisms**: HSDP stacked the replicate path on FSDP2. The gradient synchronizer waited for writes from the FSDP2 streams and counted accumulations against the microbatch count that the loop announced.
 
 ## Design Proposal
 
@@ -30,8 +32,8 @@ This DEP introduces these entities in `d9d.parallel.runtime`:
 
 ```python
 class ParameterRuntime:
-    def __init__(self, gather_dims: Collection[str], gradients: GradientBuckets | None):
-        """``gather_dims`` are the mesh dimensions of data parallelism. ``None`` gradients only gather weights."""
+    def __init__(self, gradients: GradientBuckets | None):
+        """``None`` gradients only gather weights."""
 
     def register(self, module: nn.Module, group_roots: Sequence[nn.Module]): ...
     def bind(self) -> BoundParameters: ...
@@ -50,11 +52,14 @@ class BoundParameters:
     def scale_grads(self, factor: torch.Tensor): ...
     def zero_grad(self): ...
     def close(self): ...
+    @property
+    def gradients_written(self) -> bool: ...
 
 
 class ModuleBinding:
     def start_forward(self) -> ForwardPass: ...
-    def start_backward(self, kind: BackwardKind) -> BackwardPass: ...
+    def start_backward(self, final: bool) -> BackwardPass: ...
+    def start_backward_input(self) -> BackwardPass: ...
 
 
 class ForwardPass:
@@ -68,52 +73,58 @@ class BackwardPass:
 
 class Region:
     @property
-    def parameters(self) -> tuple[nn.Parameter, ...]: ...
+    def unsharded_parameters(self) -> tuple[nn.Parameter, ...]: ...
     def exit(self, error: BaseException | None = None): ...
-
-
-class BackwardKind(StrEnum):
-    inputs = "inputs"
-    intermediate = "intermediate"
-    final = "final"
 ```
 
-`register()` takes a module, e.g. a pipeline stage, and the roots of its parameter groups, e.g. the decoder layers. A group holds the parameters of its root and its descendants, except those of other roots. The module is the root of the group with the rest.
+`register()` takes a module, e.g. a pipeline stage, and the roots of its parameter groups, e.g. the decoder layers. A group holds the parameters of its root and its descendants, except those of other roots. The module is the root of the rest.
 
-The caller runs each region between `enter()` and `exit()`, and the runtime installs no hooks. The first forward pass records the order of the groups, and later passes prefetch along it. A backward pass runs the regions in reverse.
+A region is a part of a pass that needs the parameters of one group. The caller runs each region between `enter()` and `exit()`, so the runtime installs no hooks. The first forward pass records the order of the groups, later passes prefetch along it, and a backward pass runs it in reverse.
 
-### Placements and Buckets
+Each parameter has a sharded `nn.Parameter`, which modules, optimizers and checkpoints see. Regions compute with an unsharded one, a plain tensor. One collective serves a bucket. A gathered bucket holds the parameters of the same groups, and a local bucket holds trainable parameters without a gather, up to `local_size_mib`. Each running pass holds the weights of at most two groups.
 
-The placement alone does not tell whether data parallelism owns a dimension: the runtime must not gather a `Shard(0)` of tensor parallelism. So `gather_dims` names the dimensions of data parallelism:
+Several passes of a module can run at the same time, and their regions can overlap in any way. A gather runs only if no pass holds the weights. The passes that write a bucket at the same time reduce it once, after the last of them.
 
-*   **`Shard(0)` in `gather_dims`**: Gathered before each region and reduce-scattered after the backward passes.
-*   **`Replicate`**: Summed across replicas after the final backward pass. So a `Replicate` dimension must belong to data parallelism.
-*   **Other `Shard`**: Left to the layer, which computes with its local shard, e.g. the experts.
+### Placements
 
-Regions compute with plain tensors, never with `DTensor`s. One collective serves a bucket of parameters. A gathered bucket holds the parameters of the same parameter groups. A local bucket holds trainable parameters without a gather, up to `local_size_mib`.
+The placement alone does not tell the runtime what to do. A `Shard(0)` of FSDP needs a gather, but a `Shard(0)` of the experts does not. A norm that tensor parallelism replicates needs a sum only under sequence parallelism. So this DEP introduces `distribute_parameters()` in `d9d.parallel`, which also takes region placements: the compute placements and the compute gradient placements of each mesh dimension.
 
-Each parameter has a sharded `nn.Parameter`, which modules, optimizers and checkpoints see, and an unsharded one, which regions compute with. The runtime frees the gathered weights with `untyped_storage().resize_(0)`, so the views that autograd saved stay valid. Each running pass holds the weights of at most two groups, without host synchronization.
+```python
+def distribute_parameters(
+    module: nn.Module,
+    mesh: DeviceMesh,
+    placements: Sequence[Placement],
+    *,
+    compute_placements: Sequence[Placement],
+    compute_grad_placements: Sequence[Placement],
+):
+    """Turns the parameters of a module into ``DTensor``s, once per parameter, so that ties stay."""
+```
+
+Inside a region, the module computes with `param.redistribute(mesh, compute_placements).to_local(grad_placements=compute_grad_placements)`. After the step, the gradient has the placements of the parameter. The runtime supports these combinations along a dimension:
+
+*   **Gather**: `Shard(0)`, computed as `Replicate()` with a `Partial()` gradient. The runtime gathers before each region and reduce-scatters after each backward pass.
+*   **Sum**: `Replicate()`, computed as `Replicate()` with a `Partial()` gradient. The runtime sums after the final backward pass.
+*   **Keep**: The same placement in all three lists, e.g. the experts along `ExpertDim.EP_SHARD`. A `Replicate()` here is a replica that computes the same gradients, e.g. a norm under tensor parallelism without sequence parallelism.
+
+A parameter has at most one gathered dimension, and it can keep shards along the others, e.g. FSDP over the experts. Gathering gives the tensor that the module computes with. DTensor nests the shards in mesh order. So a kept `Shard(0)` along a later dimension makes the gathered one store a `_StridedShard(0)`, as FSDP2 does. This layout holds only if dimension 0 divides by the product of the sizes of the kept `Shard(0)` dimensions, so `distribute_parameters()` requires it.
+
+`distribute_parameters()` rejects other combinations, and `bind()` rejects a `DTensor` parameter without region placements. `distribute_parameters()` marks them on the modules by the name of the parameter, because `to_empty()` and `.to()` drop the attributes of a parameter.
+
+The `parallelize_*` functions of data parallelism compute with `Replicate()` and `Partial()` gradients along every dimension of their mesh. Expert parallelism keeps the shard of the experts.
 
 ### Backward Passes
 
-The schedule knows the last pass of a step, so it passes the kind:
+A pass of `start_backward()` writes weight gradients and reduce-scatters the gathered buckets. The caller passes `final=True` to the last such pass of the module in a step, e.g. the last action of each pipeline stage that writes weight gradients. That pass also sums every bucket across replicas. A pass of `start_backward_input()` writes no weight gradients, e.g. the input pass of a split backward pass.
 
-*   **`inputs`**: The pass writes no weight gradients, e.g. the input pass of a split backward pass.
-*   **`intermediate`**: The pass reduce-scatters the gradients of the gathered buckets.
-*   **`final`**: The last pass also sums every bucket across replicas.
-
-The gradient of a sharded parameter views the gradient shard of its bucket, so the optimizer acts on it in place. Post-accumulate-grad hooks run once per step in `wait()`.
-
-### Concurrent Passes
-
-Several passes of a module can run at the same time, and their regions can overlap in any way. They share the module by counting. A gather runs only if no pass holds the weights. The passes that write a bucket at the same time reduce it once, after the last of them.
+The gradients of the sharded parameters view the gradient shards of their buckets, so the optimizer acts on them in place. Post-accumulate-grad hooks run once per step in `wait()`.
 
 ### Rules
 
 *   **Graph**: The caller must cut the autograd graph at each region boundary and run each backward computation inside its region.
-*   **Order**: Every microbatch must repeat the recorded order and enter every group. All ranks that share a process group must enter and exit regions in the same order.
-*   **Final**: A final pass must exit its last region of a bucket after the other writers of the bucket entered theirs.
-*   **Errors**: A region must exit also when it raises, with the error. A failed backward pass makes `wait()` raise until `zero_grad()`.
+*   **Order**: Every microbatch must repeat the recorded order and enter every group. The ranks of a process group must enter and exit regions in the same order.
+*   **Final**: A final pass must exit its last region of a bucket after the other writers of the bucket entered theirs. Otherwise, the runtime raises.
+*   **Errors**: A region must exit with the error when it raises. A failed backward pass makes `wait()` raise until `zero_grad()`.
 *   **Writes**: The sharded weights must change only while no pass runs, in place on the compute stream. Other code must not replace the gradients.
 
 ### Resumable Forwards
@@ -160,33 +171,49 @@ def run_steps(module: ModuleSupportsResumableForward[TParams, TOutput], *args, *
     """Runs a resumable forward eagerly, with the ordinary autograd graph and without parameter management."""
 ```
 
-`forward_steps()` is a native coroutine, and the executor advances it from one `ForwardBoundary` to the next. A model delegates `forward()` to `run_steps()`, so it defines its computation once. The `prefetch` hint names the group after the next one, and the runtime does not use it yet. A resumable forward follows these rules:
+The executor advances `forward_steps()` from one `ForwardBoundary` to the next. `forward()` delegates to `run_steps()`, so a model defines its computation once. The `prefetch` hint names the group after the next one, and the runtime does not use it yet. A resumable forward follows these rules:
 
 *   **Modules**: `enter()` and `call()` take a marked module or the stage root. A region must read only the parameters of its group.
-*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must use the returned state in place of the passed one. `call()` returns no state for its arguments, so code must not read such an argument after the call.
-*   **Finish**: A region that `enter()` opened must finish before `call()`. The open region finishes when the outer `forward_steps()` returns.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. The code must go on with the returned state. `call()` returns no state for its arguments, so code must not read an argument computed since the previous boundary after the call.
+*   **Finish**: A region from `enter()` must finish before `call()`. The open region finishes when the outer `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread, so their contexts must not span a boundary.
 
-### Stage Execution
+### Stages
 
 The loop registers the modules from `parameter_group_roots()` as the group roots of a stage. A stage without `forward_steps()` is one group, so it must have no marked modules.
 
-The stage drives `forward_steps()` from boundary to boundary. At each boundary, it exits the open region and enters the next group. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. Code outside every region, e.g. between two regions, reads no parameters, so its part of the graph runs backward next to the regions around it. The backward pass of a region starts from the gradients of its outputs. The gradients of its inputs go to the regions that produced them.
+At each boundary, the stage exits the open region and enters the next one. Every differentiable tensor of the state becomes a new leaf, so each region gets its own graph. Code between regions, including `compute_loss()`, must read no parameters. The outputs of the stage are leaves, so `compute_loss()` must not change them in place. The shared inputs must not require gradients.
 
-`compute_loss()` runs outside every region, so it must not read parameters. A split backward pass runs its input part region by region and keeps the weight part of each region for the weight action. `Region.parameters` gives the input part the unsharded weights of its region.
-
-### The Pipeline Program
-
-The forward compute action runs a `ForwardPass`. A full backward or weight action runs a `BackwardPass`. Its kind is `final` if no later action of the stage writes weight gradients, else `intermediate`. An input backward action runs one of the kind `inputs`. `PipelineProgramCache` decides the kinds, and the runtime raises if a bucket gets no final reduction or a write after it.
-
-`PipelineSchedule.step()` gets one more argument, the bindings of the stages: `bindings: Mapping[int, ModuleBinding]`. They are an argument of the step, because the loop binds again after each wake.
+The forward action runs a `ForwardPass`. A full backward or weight action runs a pass of `start_backward()`, final if no later action of the stage writes weight gradients. An input action runs a pass of `start_backward_input()`, with the weights from `Region.unsharded_parameters`. The input action keeps the weight part of each region for the weight action. On the first stage, which sends no input gradients, the input action runs nothing and the weight action runs the whole backward pass. `PipelineSchedule.step()` takes the `BoundParameters`, because the loop binds again after each wake.
 
 ### The Loop
 
-*   **Runtime**: Both loops build a runtime with `DATA_SHARD_DIMS`, a new constant of `d9d.dist_context` with `DenseDim.DP_CP_SHARD`. Inference passes no `GradientBuckets`.
-*   **Binding**: A new component, `ParameterBinding`, binds the runtime at its install and after a wake, and closes it before a sleep.
-*   **Configuration**: `gradient_manager.bucket_size_mib` sets `local_size_mib`.
-*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters as `DTensor`s, through the new `distribute_parameters()` of `d9d.parallel`. They reject a shard dimension outside `DATA_SHARD_DIMS`, which the runtime would leave to the layer.
+This DEP also introduces these entities:
+
+```python
+# d9d.loop.config
+class GradientsConfig(BaseModel):
+    """Configuration for the gradients of the model."""
+
+    dtype: DtypeName | None = None
+    local_bucket_size_mib: int = 32
+
+
+# d9d.loop.component
+class ParameterBinding(Offloadable):
+    """The component that holds the bound parameters of the model stages of a loop while it is installed."""
+
+    def __init__(self, runtime: ParameterRuntime): ...
+    def install(self) -> ContextManager[None]: ...
+    @property
+    def bound(self) -> BoundParameters: ...
+    def require_between_steps(self): ...
+```
+
+*   **Runtime**: Both loops register the built stages with a runtime. Inference passes no `GradientBuckets`.
+*   **Parallelization**: `parallelize_replicate()`, `parallelize_fsdp()` and `parallelize_hsdp()` only place the parameters, through `distribute_parameters()`.
+*   **Binding**: `ParameterBinding` binds the runtime at its install and after a wake, and closes it before a sleep. It refuses a sleep while a step holds gradients.
+*   **Configuration**: The section `gradients` holds `dtype` and `local_bucket_size_mib`. `ModelStageFactory` sets the gradient dtype of the parameters, also of the frozen ones.
 
 ## Usage
 
@@ -205,12 +232,12 @@ class MLP(nn.Module):
         return run_steps(self, inputs, shared)
 
 
-runtime = ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=GradientBuckets(local_size_mib=32))
+runtime = ParameterRuntime(gradients=GradientBuckets(local_size_mib=32))
 runtime.register(model, parameter_group_roots(model))
 
 with runtime.bind() as bound:
     for batch in batches:
-        schedule.step(batch.inputs, batch.shared, handler, {0: bound.module(model)})
+        schedule.step(batch.inputs, batch.shared, handler, bound)
         bound.wait()
         bound.scale_grads(1 / batch.loss_weight)
         optimizer.step()
@@ -219,12 +246,15 @@ with runtime.bind() as bound:
 
 ## Backward Compatibility
 
-*   **Configs**: `gradient_manager.bucket_size_mb` becomes `bucket_size_mib`.
-*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone, and the modules are no longer `FSDPModule`s. FSDP and HSDP reject a shard dimension outside `DATA_SHARD_DIMS`. A placed module computes with plain tensors only inside the regions of the runtime.
+*   **Configs**: `TrainerConfig.gradient_manager` (`GradientManagerConfig`) becomes `gradients` (`GradientsConfig`), with `dtype` for `grad_dtype` and `local_bucket_size_mib` for `bucket_size_mb`. The size limits only the local buckets.
+*   **Parallelizers**: The `fully_shard()` options, e.g. `mp_policy`, are gone. A placed module is no `FSDPModule` and computes with plain tensors only inside regions.
+*   **Placement**: Placing a parameter that is already a `DTensor` raises, e.g. `parallelize_replicate()` and then `parallelize_fsdp()`. `bind()` rejects a parameter that only `distribute_tensor()` placed.
+*   **Expert parallelism**: `parallelize_expert_parallel()` places only the experts. Place the router and the shared expert like other dense layers.
 *   **Hooks**: A post-accumulate-grad hook runs once per step. The forward hooks of resumable modules do not run.
-*   **Model code**: Layers compute with plain tensors, and `compute_loss()` must not read parameters. A stage without `forward_steps()` must have no marked modules.
-*   **Schedules**: `PipelineSchedule.step()` takes the bindings of the stages.
+*   **Model code**: A stage that holds a d9d backbone needs `forward_steps()`. `compute_loss()` and the shared inputs follow [Stages](#stages). A module outside the stages cannot be placed for data parallelism yet.
+*   **Schedules**: `PipelineSchedule.step()` takes the bound parameters. `ForwardSteps()` takes the root module and a keyword-only `eager`.
 *   **Optimizers**: `OptimizerProtocol` loses `zero_grad()`, because only the runtime zeroes the gradients.
+*   **Loop components**: `GradientManager` becomes `GradientAccumulator`, with `finish()` for `sync_and_scale()`, and the train state field becomes `gradient_accumulator`. `ModelStageFactory` takes a required `grad_dtype`. `TrainSleeper` and the task operators take the `ParameterBinding`, and `JobState` gets a `parameter_binding` field.
 *   **Removed**: `d9d.parallel.grad_sync`, `ToLocalParallel` and `GradientManager.set_required_accumulations()`.
 
 Checkpoints keep their format, because every rank still saves the local shards of its `DTensor` parameters.
@@ -233,33 +263,42 @@ Checkpoints keep their format, because every rank still saves the local shards o
 
 ### FSDP2 and Gradient Hooks
 
-FSDP2 observes module calls, and PyTorch DDP and the `GradientSynchronizer` observe gradient accumulation. They do not see the passes, so they cannot share weights across microbatches or delay a reduction. Steering FSDP2 from the schedule, as PyTorch pipelining does, keeps the collectives per `fully_shard` unit and replicate parallelism separate.
-
-### One Graph per Microbatch
-
-FSDP2 keeps one autograd graph per microbatch and gathers in pre-backward hooks. Then the backward pass of a microbatch is one call of autograd. The schedule cannot run another pass between its regions, as two-batch overlap needs.
+FSDP2 observes module calls, and PyTorch DDP and the `GradientSynchronizer` observe gradient accumulation. They do not see the passes, so they cannot share weights across microbatches or delay a reduction. FSDP2 also keeps one autograd graph per microbatch, so no other pass can run between the regions of its backward pass. Steering FSDP2 from the schedule, as PyTorch pipelining does, keeps the collectives per `fully_shard` unit.
 
 ### A Reduce Action in the Program
 
-PyTorch pipelining adds a `REDUCE_GRAD` action after the backward actions of a stage. It starts the sum across replicas only after the whole pass. With `BackwardKind.final`, each bucket starts its sum after its last region.
+PyTorch pipelining adds a `REDUCE_GRAD` action after the backward actions of a stage, so the sum starts after the whole pass. A final pass starts the sum of each bucket after its last region, so the sums overlap the rest of the pass.
 
 ### Regions as Context Managers
 
 `with` blocks in one frame must nest, but two-batch overlap interleaves the regions of two passes in one frame. So `Region.exit()` takes the error, and `BoundParameters.close()` releases the regions that a failure left open.
 
-### An Inferred Gather Dimension
+### Owners of Mesh Dimensions
 
-A runtime could gather along any `Shard(0)` dimension, also a tensor-parallel one. The explicit `gather_dims` leave every other `Shard` to its layer.
+The runtime could gather and sum along the dimensions that a domain marks as data parallelism. But a sum along `TP` depends on the layer, e.g. on sequence parallelism.
+
+### A Placement for Data Parallelism
+
+A subclass of `Shard` could mark the shards of data parallelism. But `distribute_tensor()` returns plain `Shard` placements.
+
+### Fewer Lists of Placements
+
+One list of gradient placements would write a gather as `Partial()` along `Shard(0)`, which mixes the compute placement with its gradient. Compute placements alone cannot tell the two norms of tensor parallelism apart, because both compute with `Replicate()` along `TP`. PyTorch also keeps the gradient placement separate, in `to_local(grad_placements=...)`.
+
+### Reductions in the Layer
+
+A layer could sum the gradients of its replicated weights in its own backward pass. That takes one collective per layer and microbatch, outside the buckets, and the backward pass waits for each.
 
 ## Deferred Work
 
 *   **Windows**: Several microbatches region by region gather each group once, but keep all their activations. They need compute contexts that regions can enter again.
-*   **Overlapping schedules**: The runtime supports two-batch overlap and overlapping forward and backward passes. The program needs actions for them.
+*   **Overlapping schedules**: Program actions for two-batch overlap and overlapping passes, which the runtime already supports.
 *   **Mixed precision**: A compute dtype per parameter, with the master weights in the parameter.
-*   **Fewer gathers**: A weight pass that skips the gather, a prefetch across passes, and the `prefetch` hint of a boundary for the first pass.
-*   **Process groups**: A separate process group for the reduce-scatters, and one all-reduce across all replica dimensions. Both must come from `DistributedContext`.
-*   **Tensor parallelism**: Gathers together with other shard dimensions, and a reduction for parameters that tensor parallelism replicates.
-*   **Memory budget**: Keeping some buckets gathered between passes, which needs the peak memory of a region.
-*   **Validation of the state**: A walk of the region graphs on the first pass, which catches values that skip the state of a boundary.
+*   **Fewer gathers**: A weight pass without a gather, a prefetch across passes, and the `prefetch` hint of a boundary.
+*   **Process groups**: A separate group for the reduce-scatters, and one all-reduce over all replica dimensions. Both must come from `DistributedContext`.
+*   **Unreduced gradients**: `Partial()` gradients for a step, e.g. for an optimizer that reduces them. This is a policy of the step, so the runtime makes it, not the layer.
+*   **Memory budget**: Buckets that stay gathered between passes, which needs the peak memory of a region.
+*   **Validation of the state**: A check on the first pass for values that skip the state of a boundary. They give wrong input gradients silently if the weights of their region are frozen.
+*   **Modules outside the stages**: Registering a placed module that is not a stage, e.g. a reference model.
 *   **Unused parameters**: `None` gradients for parameters that no rank used, which needs a host synchronization.
 *   **Dynamic order, cross-stage ties and CPU offload**: Each needs its own contract.

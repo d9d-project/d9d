@@ -26,9 +26,10 @@ from d9d_autograd_dev.split_backward.definitions import (
     register_grad_hooks,
 )
 
+from d9d_dev.nn.helper.compare import assert_angle_and_norm_close
 from d9d_dev.nn.helper.distributed import shard_batch_dim
-from d9d_dev.nn.helper.tolerances import forward_tolerance_for
-from d9d_dev.parallel.runtime.helpers import assert_grads_match, place_hsdp
+from d9d_dev.nn.helper.tolerances import forward_tolerance_for, grad_tolerance_for
+from d9d_dev.parallel.runtime.helpers import TRAINING, assert_grads_match, place_hsdp
 from d9d_dev.pipelining.binding import bind_stages
 from d9d_dev.pipelining.definitions import PipelineModel, ResumablePipelineModel
 from d9d_dev.pipelining.step_handler import FunctionStepHandler
@@ -56,11 +57,12 @@ def _do_standard_backward(stages: list[PipelineModel], x: torch.Tensor, y: torch
         }
         for stage in stages
     ]
+    x_grad = None if x.grad is None else x.grad.clone()
     for stage in stages:
         stage.zero_grad()
     x.grad = None
     y.grad = None
-    return snapshot
+    return snapshot, x_grad
 
 
 @pytest.mark.distributed
@@ -91,12 +93,13 @@ def test_e2e(
     n_stages = stages_per_rank * pp_mesh.size()
     if n_microbatches < n_stages and isinstance(schedule_config, PipelineScheduleDualPipeVConfig):
         pytest.skip("DualPipeV too small microbatch")
-    x, y = build_inputs(x_with_grad=False)
+    # The inputs of the first stage get their gradients as in an ordinary backward pass.
+    x, y = build_inputs(x_with_grad=True)
     full_stage_modules = [build_model(PipelineModel) for _ in range(n_stages)]
     if freeze_w1:
         for module in full_stage_modules:
             module.w1.requires_grad = False
-    snapshot = _do_standard_backward(full_stage_modules, x, y)
+    snapshot, x_grad = _do_standard_backward(full_stage_modules, x, y)
 
     hooks = [register_grad_hooks(x) for x in full_stage_modules]
 
@@ -121,17 +124,20 @@ def test_e2e(
     inputs_microbatches = tuple(Transfer(x=x_mb) for x_mb in torch.tensor_split(x, n_microbatches, dim=0))
     shared_microbatches = tuple(Shared(y=y_mb) for y_mb in torch.tensor_split(y, n_microbatches, dim=0))
 
-    with bind_stages(modules) as (bound, bindings):
+    with bind_stages(modules, TRAINING) as bound:
         schedule_info.schedule.step(
             inputs_microbatches=inputs_microbatches,
             shared_microbatches=shared_microbatches,
             handler=FunctionStepHandler(_loss_fn),
-            bindings=bindings,
+            parameters=bound,
         )
         bound.wait()
         _check_stages(schedule_info, full_stage_modules, snapshot, hooks, this_rank_stages, freeze_w1)
 
-    assert x.grad is None
+    if 0 in this_rank_stages:
+        assert_angle_and_norm_close(x.grad, x_grad, tol=grad_tolerance_for(torch.float32), name="x")
+    else:
+        assert x.grad is None
     assert y.grad is None
 
     for not_this_stage_i in not_this_rank_stages:
@@ -151,9 +157,15 @@ def _check_stages(schedule_info, full_stage_modules, snapshot, hooks, this_rank_
         if freeze_w1:
             assert this_stage.w1.grad is None
         else:
-            assert torch.allclose(this_stage.w1.grad, this_snapshot["w1"], rtol=1e-3)
-        assert torch.allclose(this_stage.w2.grad, this_snapshot["w2"], rtol=1e-3)
-        assert torch.allclose(this_stage.w3.grad, this_snapshot["w3"], rtol=1e-3)
+            assert_angle_and_norm_close(
+                this_stage.w1.grad, this_snapshot["w1"], tol=grad_tolerance_for(torch.float32), name="w1"
+            )
+        assert_angle_and_norm_close(
+            this_stage.w2.grad, this_snapshot["w2"], tol=grad_tolerance_for(torch.float32), name="w2"
+        )
+        assert_angle_and_norm_close(
+            this_stage.w3.grad, this_snapshot["w3"], tol=grad_tolerance_for(torch.float32), name="w3"
+        )
 
         # check that we have no dangling internal state
         stage_object: PipelineStage = schedule_info.schedule._stages[this_stage_i]
@@ -174,7 +186,7 @@ def test_e2e_local(freeze_w1: bool):
     if freeze_w1:
         model.w1.requires_grad = False
 
-    snapshot = _do_standard_backward([model], x, y)
+    snapshot, _ = _do_standard_backward([model], x, y)
 
     def _model_provider(stage_info: PipelineStageInfo):
         assert stage_info.num_stages == 1
@@ -198,22 +210,24 @@ def test_e2e_local(freeze_w1: bool):
     assert schedule_info.has_first_stage
     assert schedule_info.has_last_stage
 
-    with bind_stages(modules) as (bound, bindings):
+    with bind_stages(modules, TRAINING) as bound:
         schedule_info.schedule.step(
             inputs_microbatches=(Transfer(x=x),),
             shared_microbatches=(Shared(y=y),),
             handler=FunctionStepHandler(_loss_fn),
-            bindings=bindings,
+            parameters=bound,
         )
         bound.wait()
 
         if freeze_w1:
             assert model.w1.grad is None
         else:
-            assert torch.allclose(model.w1.grad, snapshot[0]["w1"], rtol=1e-3)
+            assert_angle_and_norm_close(
+                model.w1.grad, snapshot[0]["w1"], tol=grad_tolerance_for(torch.float32), name="w1"
+            )
 
-        assert torch.allclose(model.w2.grad, snapshot[0]["w2"], rtol=1e-3)
-        assert torch.allclose(model.w3.grad, snapshot[0]["w3"], rtol=1e-3)
+        assert_angle_and_norm_close(model.w2.grad, snapshot[0]["w2"], tol=grad_tolerance_for(torch.float32), name="w2")
+        assert_angle_and_norm_close(model.w3.grad, snapshot[0]["w3"], tol=grad_tolerance_for(torch.float32), name="w3")
 
 
 @pytest.mark.distributed
@@ -221,7 +235,7 @@ def test_e2e_without_pipeline_parallelism(dist_ctx_factory):
     dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8))
     x, y = build_inputs(x_with_grad=False)
     model = build_model(PipelineModel)
-    snapshot = _do_standard_backward([model], x, y)
+    snapshot, _ = _do_standard_backward([model], x, y)
 
     events = []
 
@@ -243,12 +257,12 @@ def test_e2e_without_pipeline_parallelism(dist_ctx_factory):
     assert schedule_info.has_last_stage
 
     n_microbatches = 4
-    with bind_stages(modules) as (bound, bindings):
+    with bind_stages(modules, TRAINING) as bound:
         schedule_info.schedule.step(
             inputs_microbatches=tuple(Transfer(x=x_mb) for x_mb in torch.tensor_split(x, n_microbatches, dim=0)),
             shared_microbatches=tuple(Shared(y=y_mb) for y_mb in torch.tensor_split(y, n_microbatches, dim=0)),
             handler=FunctionStepHandler(_loss_fn),
-            bindings=bindings,
+            parameters=bound,
         )
         bound.wait()
 
@@ -296,7 +310,7 @@ def test_e2e_resumable_stages_with_sharded_weights(dist_ctx_factory, schedule_co
         model_provider=_model_provider,
     )
     x_local, y_local = shard_batch_dim(x, dist_ctx), shard_batch_dim(y, dist_ctx)
-    with bind_stages(modules) as (bound, bindings):
+    with bind_stages(modules, TRAINING) as bound:
         # Two steps, so the second one prefetches along the recorded order.
         for _ in range(2):
             bound.zero_grad()
@@ -304,7 +318,7 @@ def test_e2e_resumable_stages_with_sharded_weights(dist_ctx_factory, schedule_co
                 inputs_microbatches=tuple(Transfer(x=x_mb) for x_mb in torch.tensor_split(x_local, n_microbatches)),
                 shared_microbatches=tuple(Shared(y=y_mb) for y_mb in torch.tensor_split(y_local, n_microbatches)),
                 handler=FunctionStepHandler(lambda outputs, microbatch_idx: outputs.x.sum()),
-                bindings=bindings,
+                parameters=bound,
             )
             bound.wait()
             for stage_index, module in modules.items():

@@ -1,7 +1,17 @@
 import pytest
 import torch
-from d9d.dist_context import BASE_DOMAIN, EXPERT_DOMAIN, BaseDim, DeviceMeshParameters, ExpertDim, ExpertDomainConfig
+from d9d.dist_context import (
+    BASE_DOMAIN,
+    DENSE_DOMAIN,
+    EXPERT_DOMAIN,
+    BaseDim,
+    DenseDim,
+    DeviceMeshParameters,
+    ExpertDim,
+    ExpertDomainConfig,
+)
 from d9d.nn.moe import MoELayer, SharedExpertParameters, parallelize_expert_parallel
+from d9d.parallel import parallelize_hsdp
 
 from d9d_dev.nn.helper import (
     check_grad_distance_all_local_dist,
@@ -9,7 +19,7 @@ from d9d_dev.nn.helper import (
     torch_seed,
 )
 from d9d_dev.nn.moe.batch import MOE_HIDDEN_SIZE, build_moe_inputs, materialize_moe_inputs
-from d9d_dev.parallel.runtime.helpers import run_one_region
+from d9d_dev.parallel.runtime.helpers import TRAINING, run_one_region
 from d9d_dev.pipelining.binding import bind_stages
 
 _NUM_EXPERTS = 32
@@ -65,6 +75,11 @@ def test_consistent_to_itself_expert_parallel(dtype: torch.dtype, dist_ctx_facto
         mesh_experts=ctx.mesh_for(EXPERT_DOMAIN)[ExpertDim.EP_REPLICATE, ExpertDim.EP_SHARD],
         expert_shard_dim=ExpertDim.EP_SHARD,
     )
+    # The router and the shared expert are dense layers.
+    dense_mesh = ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD, DenseDim.CP_REPLICATE]
+    parallelize_hsdp(dist_model.router, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)
+    if dist_model.shared_expert is not None:
+        parallelize_hsdp(dist_model.shared_expert, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)
     copy_params_local_to_dist(local, dist_model)
     dp_size = int(ctx.mesh_for(BASE_DOMAIN)[BaseDim.DP].size())
     outputs = []
@@ -76,7 +91,7 @@ def test_consistent_to_itself_expert_parallel(dtype: torch.dtype, dist_ctx_facto
         loss_dist.backward()
 
     # The parameter runtime puts the local tensors into the layer and sums the gradients across the replicas.
-    with bind_stages({0: dist_model}) as (bound, _):
+    with bind_stages({0: dist_model}, TRAINING) as bound:
         run_one_region(bound, dist_model, _forward_backward)
 
         torch.testing.assert_close(outputs[0], out_local, atol=2e-3, rtol=1e-2)

@@ -3,15 +3,13 @@ from contextlib import contextmanager
 
 import pytest
 import torch
-from d9d.dist_context import DATA_SHARD_DIMS, DENSE_DOMAIN, DenseDim, DistributedContext
+from d9d.dist_context import DENSE_DOMAIN, DenseDim, DistributedContext
 from d9d.parallel import parallelize_hsdp
 from d9d.parallel.runtime import (
-    BackwardKind,
     BoundParameters,
     ForwardPass,
     GradientBuckets,
     ModuleBinding,
-    ParameterRuntime,
     Region,
 )
 from torch import nn
@@ -31,10 +29,8 @@ def place_hsdp(module: nn.Module, dist_ctx: DistributedContext):
     parallelize_hsdp(module, mesh, shard_dim=DenseDim.DP_CP_SHARD)
 
 
-def make_runtime(training: bool = True, local_size_mib: int = 32) -> ParameterRuntime:
-    """Builds a runtime that gathers along the data shard dimension of the dense mesh."""
-    gradients = GradientBuckets(local_size_mib=local_size_mib) if training else None
-    return ParameterRuntime(gather_dims=DATA_SHARD_DIMS, gradients=gradients)
+TRAINING = GradientBuckets(local_size_mib=32)
+"""The gradients of a training job in the tests."""
 
 
 @contextmanager
@@ -60,8 +56,8 @@ def forward_pass(binding: ModuleBinding) -> Generator[ForwardPass, None, None]:
     forward.finish()
 
 
-def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[[], None]):
-    """Runs a module without other groups in one backward region and finishes the gradients of the step.
+def run_passes(bound: BoundParameters, module: nn.Module, closure: Callable[[], None]):
+    """Runs a module without other groups in one backward region.
 
     An empty forward pass records the order. The closure runs the forward and the backward pass with the weights of the
     backward region.
@@ -69,8 +65,13 @@ def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[
     binding = bound.module(module)
     with forward_pass(binding) as forward, entered(forward.enter(module)):
         pass
-    with entered(binding.start_backward(BackwardKind.final).enter()):
+    with entered(binding.start_backward(final=True).enter()):
         closure()
+
+
+def run_one_region(bound: BoundParameters, module: nn.Module, closure: Callable[[], None]):
+    """Runs a module without other groups in one backward region, as ``run_passes()``, and finishes the step."""
+    run_passes(bound, module, closure)
     bound.wait()
 
 

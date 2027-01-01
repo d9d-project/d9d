@@ -2,11 +2,10 @@
 
 from .bound import BoundParameters
 from .coordinator import ParameterRuntime
-from .module import BackwardKind, BackwardPass, ForwardPass, ModuleBinding, Region
+from .module import BackwardPass, ForwardPass, ModuleBinding, Region
 from .plan import GradientBuckets
 
 __all__ = [
-    "BackwardKind",
     "BackwardPass",
     "BoundParameters",
     "ForwardPass",

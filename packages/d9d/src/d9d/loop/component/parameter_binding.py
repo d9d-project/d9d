@@ -2,33 +2,28 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 from d9d.offload import Offloadable, OffloadContext, OnloadContext
-from d9d.parallel.runtime import BoundParameters, ModuleBinding, ParameterRuntime
-
-from .model_stage_factory import TrackedModules
+from d9d.parallel.runtime import BoundParameters, ParameterRuntime
 
 
 class ParameterBinding(Offloadable):
-    """The bound parameters of the model stages of a loop, which the parameter runtime holds while installed.
+    """The component that holds the bound parameters of the model stages of a loop while it is installed.
 
     A sleep releases the buffers of the runtime, and a wake binds it again.
     """
 
-    def __init__(self, runtime: ParameterRuntime, tracked_modules: TrackedModules):
+    def __init__(self, runtime: ParameterRuntime):
         """Constructs the ``ParameterBinding`` object.
 
         Args:
             runtime: The parameter runtime, with the model stages registered.
-            tracked_modules: The model stages of this rank.
         """
         self._runtime = runtime
-        self._tracked_modules = tracked_modules
         self._bound: BoundParameters | None = None
         self._installed = False
         self._offloaded = False
 
     def _bind(self):
         self._bound = self._runtime.bind()
-        self._bound.zero_grad()
 
     def _close(self):
         if self._bound is not None:
@@ -53,20 +48,23 @@ class ParameterBinding(Offloadable):
         """The bound parameters.
 
         Raises:
-            ValueError: If the binding is not installed, or if it sleeps.
+            RuntimeError: If the binding is not installed, or if it is offloaded.
         """
         if self._bound is None:
-            raise ValueError("The parameters are not bound. Install the ParameterBinding, and wake the job first.")
+            raise RuntimeError("The parameters are not bound. Call install() first, and onload() after offload().")
         return self._bound
 
-    def stage_bindings(self) -> dict[int, ModuleBinding]:
-        """Returns the binding of the module of each model stage, keyed by the global index of its stage.
+    def require_between_steps(self):
+        """Checks that no step holds gradients, so that an offload loses none.
 
         Raises:
-            ValueError: If the binding is not installed, or if it sleeps.
+            RuntimeError: If a backward pass wrote gradients since the start of the step.
         """
-        bound = self.bound
-        return {stage_index: bound.module(module) for stage_index, module in self._tracked_modules.modules.items()}
+        if self._bound is not None and self._bound.gradients_written:
+            raise RuntimeError(
+                "A step holds gradients, and an offload would lose them. Offload between steps, e.g. from an "
+                "EVENT_TRAIN_STEP_POST handler."
+            )
 
     def offload(self, ctx: OffloadContext) -> None:
         """Releases the buffers of the runtime.
@@ -75,12 +73,13 @@ class ParameterBinding(Offloadable):
             ctx: Context for this operation.
 
         Raises:
-            RuntimeError: If the binding is already offloaded, or if it is not installed.
+            RuntimeError: If the binding is already offloaded, if it is not installed, or if a step holds gradients.
         """
         if self._offloaded:
             raise RuntimeError("ParameterBinding is already offloaded.")
         if not self._installed:
             raise RuntimeError("ParameterBinding must be installed before it can be offloaded.")
+        self.require_between_steps()
         self._close()
         self._offloaded = True
 

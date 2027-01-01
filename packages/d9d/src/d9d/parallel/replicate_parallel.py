@@ -1,6 +1,6 @@
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Replicate
+from torch.distributed.tensor import Partial, Replicate
 
 from .placement import distribute_parameters
 
@@ -13,6 +13,13 @@ def parallelize_replicate(module: nn.Module, mesh: DeviceMesh):
 
     Args:
         module: The module to parallelize.
-        mesh: The device mesh to replicate the module over.
+        mesh: The device mesh to replicate the module over. The runtime sums the gradients along every dimension,
+            so the ranks of each dimension must take different data.
+
+    Raises:
+        ValueError: If a parameter is already a ``DTensor``.
     """
-    distribute_parameters(module, mesh, tuple(Replicate() for _ in range(mesh.ndim)))
+    replicated = [Replicate()] * mesh.ndim
+    distribute_parameters(
+        module, mesh, replicated, compute_placements=replicated, compute_grad_placements=[Partial()] * mesh.ndim
+    )

@@ -96,7 +96,7 @@ class MySubsystem(Offloadable):
         return self._mirror is not None
 ```
 
-The built-in implementations follow the same pattern: `TrackedModules` (model parameters and buffers), `PipelinedOptimizer` (optimizer state) and `GradientManager` (gradient buckets and the residual loss accumulator).
+`TrackedModules` (model parameters and buffers) and `PipelinedOptimizer` (optimizer state) follow the same pattern. `ParameterBinding` keeps no mirror: it releases the buffers of the parameter runtime and binds it again on wake.
 
 ## API Reference
 

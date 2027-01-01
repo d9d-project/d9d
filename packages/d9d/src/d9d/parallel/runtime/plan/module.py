@@ -27,21 +27,20 @@ class ModulePlan:
 def plan_modules(
     modules: Mapping[nn.Module, Sequence[nn.Module]],
     gradients: GradientBuckets | None,
-    gather_dims: frozenset[str],
 ) -> dict[nn.Module, ModulePlan]:
     """Plans the parameters and buckets of every registered module.
 
     Args:
         modules: The roots of the other groups of each registered module, by module.
         gradients: How to keep the gradients, or ``None`` for a job without gradients.
-        gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:
         The plan of each module.
 
     Raises:
         ValueError: If a parameter is shared by several modules, if a trainable parameter has no ``grad_dtype``, if
-            the placements of a parameter are not supported, or if a shard does not match ``torch.chunk``.
+            a ``DTensor`` parameter has no region placements, if the runtime does not support the placements of a
+            parameter, or if a shard does not match ``torch.chunk``.
     """
     plans: dict[nn.Module, ModulePlan] = {}
     # The first registered module of each parameter.
@@ -61,7 +60,7 @@ def plan_modules(
                     f"The parameter ({parameter.name}) of the module ({name}) is the parameter ({other_name}) of the "
                     f"module ({other.name}) too. Place tied parameters in one registered module."
                 )
-        buckets = plan_buckets(parameters, list(roots), gradients, gather_dims)
+        buckets = plan_buckets(parameters, list(roots), gradients)
         plans[module] = ModulePlan(name=name, roots=roots, parameters=parameters, buckets=buckets)
 
     return plans

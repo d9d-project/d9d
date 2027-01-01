@@ -29,14 +29,17 @@ def mark_parameter_group(module: TModule) -> TModule:
     return module
 
 
-def parameter_group_roots(module: nn.Module) -> list[nn.Module]:
+def marked_descendants(module: nn.Module) -> dict[str, nn.Module]:
     """Returns the modules inside a module that ``mark_parameter_group()`` marked.
 
     Args:
-        module: The module, e.g. a pipeline stage. It is the root of the group of the other parameters, so its own mark
-            does not count.
+        module: The module. Its own mark does not count.
 
     Returns:
-        The marked modules, each once, in the order of ``modules()``.
+        The marked modules by their paths in ``module``, each once, in the order of ``named_modules()``.
     """
-    return [child for child in module.modules() if child is not module and isinstance(child, _MarkedParameterGroup)]
+    return {
+        name: child
+        for name, child in module.named_modules()
+        if child is not module and isinstance(child, _MarkedParameterGroup)
+    }

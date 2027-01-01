@@ -18,12 +18,11 @@ from d9d.loop.control import (
     ParallelizeModelStageContext,
 )
 from d9d.model_state.mapper.adapters import identity_mapper_from_module
-from d9d.parallel import parallelize_fsdp, parallelize_hsdp, parallelize_replicate
-from d9d.pipelining.api import mark_parameter_group
+from d9d.parallel import parallelize_fsdp, parallelize_replicate
 from d9d.rng import SeedScope, fork_rng
 from torch import nn
 
-from d9d_dev.parallel.runtime.helpers import make_runtime
+from d9d_dev.parallel.runtime.helpers import place_hsdp
 
 
 class _Tied(nn.Module):
@@ -55,13 +54,13 @@ class _TiedProvider(ModelProvider[_Tied]):
         self._parallelize(context.model, context.dist_context)
 
 
-def _build(provider, dist_context):
+def _build(provider, dist_context, grad_dtype=None):
     factory = ModelStageFactory(
         model_provider=provider,
         dist_context=dist_context,
         config_model=ModelStageFactoryConfig(),
         config_pipelining=PipeliningConfig(),
-        parameter_runtime=make_runtime(),
+        grad_dtype=grad_dtype,
     )
     with fork_rng(SeedScope.root(0)):
         _, modules = factory.build_pipeline_and_modules()
@@ -93,10 +92,6 @@ def _replicate(model, dist_context):
     parallelize_replicate(model, _dense_mesh(dist_context)[DenseDim.DP_REPLICATE])
 
 
-def _hsdp(model, dist_context):
-    parallelize_hsdp(model, _dense_mesh(dist_context), shard_dim=DenseDim.DP_CP_SHARD)
-
-
 def _fsdp(model, dist_context):
     parallelize_fsdp(model, _dense_mesh(dist_context)[DenseDim.DP_CP_SHARD])
 
@@ -107,7 +102,7 @@ def _swap_module(model, dist_context):
     second.weight = model.second.weight
     second.register_buffer("scale", model.second.scale, persistent=False)
     model.second = second
-    _hsdp(model, dist_context)
+    place_hsdp(model, dist_context)
 
 
 def _fsdp_each_module(model, dist_context):
@@ -117,7 +112,7 @@ def _fsdp_each_module(model, dist_context):
 
 @pytest.mark.distributed
 @pytest.mark.parametrize(
-    "parallelize", [_replicate, _hsdp, _fsdp, _swap_module], ids=["replicate", "hsdp", "fsdp", "swap_module"]
+    "parallelize", [_replicate, place_hsdp, _fsdp, _swap_module], ids=["replicate", "hsdp", "fsdp", "swap_module"]
 )
 def test_parallelization_keeps_tied_parameters_and_buffers(dist_ctx_factory, parallelize):
     _assert_tied(_build(_TiedProvider(parallelize), dist_ctx_factory(_HSDP_MESH)))
@@ -130,20 +125,41 @@ def test_build_rejects_parallelization_that_splits_a_tie(dist_ctx_factory):
         _build(_TiedProvider(_fsdp_each_module), dist_ctx_factory(_HSDP_MESH))
 
 
-class _MarkedWithoutSteps(_Tied):
+class _PartlyFrozen(nn.Module):
     def __init__(self):
         super().__init__()
-        mark_parameter_group(self.first)
+        self.trainable = nn.Linear(4, 4, bias=False)
+        self.frozen = nn.Linear(4, 4, bias=False).requires_grad_(False)
+
+    def reset_parameters(self):
+        self.trainable.reset_parameters()
+        self.frozen.reset_parameters()
 
 
-class _MarkedProvider(_TiedProvider):
-    def initialize_model_stage(self, context: InitializeModelStageContext) -> InitializeModelStageResult[_Tied]:
-        model = _MarkedWithoutSteps()
+class _PartlyFrozenProvider(_TiedProvider):
+    def initialize_model_stage(self, context: InitializeModelStageContext) -> InitializeModelStageResult[_PartlyFrozen]:
+        model = _PartlyFrozen()
         return InitializeModelStageResult(model=model, state_mapper=identity_mapper_from_module(model))
 
 
+class _OwnGradDtypeProvider(_PartlyFrozenProvider):
+    def initialize_model_stage(self, context: InitializeModelStageContext) -> InitializeModelStageResult[_PartlyFrozen]:
+        result = super().initialize_model_stage(context)
+        result.model.trainable.weight.grad_dtype = torch.float64
+        return result
+
+
 @pytest.mark.local
-def test_build_rejects_marks_without_forward_steps(dist_ctx_factory):
-    # Without forward_steps(), the stage runs as one region, which cannot hold the marked group.
-    with pytest.raises(ValueError, match=r"marks parameter groups, but has no forward_steps\(\)"):
-        _build(_MarkedProvider(), dist_ctx_factory(DeviceMeshParameters()))
+@pytest.mark.parametrize(
+    ("provider", "grad_dtype", "frozen_grad_dtype"),
+    [
+        # A handler of the stages-ready event can unfreeze a parameter before the runtime binds and reads its dtype.
+        pytest.param(_PartlyFrozenProvider(), torch.float64, torch.float64, id="from_config"),
+        # The provider sets it on the meta device, and materialization keeps it.
+        pytest.param(_OwnGradDtypeProvider(), None, torch.float32, id="from_provider"),
+    ],
+)
+def test_build_sets_the_gradient_dtype(dist_ctx_factory, provider, grad_dtype, frozen_grad_dtype):
+    model = _build(provider, dist_ctx_factory(DeviceMeshParameters()), grad_dtype=grad_dtype)
+    assert model.trainable.weight.grad_dtype == torch.float64
+    assert model.frozen.weight.requires_grad_(True).grad_dtype == frozen_grad_dtype
