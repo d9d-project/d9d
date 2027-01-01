@@ -169,18 +169,21 @@ class JobLoggerConfig(BaseModel):
     max_pending_steps: int = Field(default=2, gt=0)
 
 
-class GradientManagerConfig(BaseModel):
-    """Configuration for gradient synchronization.
+class GradientsConfig(BaseModel):
+    """Configuration for the gradients of the model.
 
     Attributes:
-        grad_dtype: The dtype of the gradients. If ``None``, gradients use the parameter dtype.
-        bucket_size_mb: The maximum size of a gradient communication bucket, in MiB.
+        dtype: The dtype of the gradients. If ``None``, each parameter keeps its gradient dtype, by default its own
+            dtype.
+        local_bucket_size_mib: The size limit of a local bucket, in MiB. A local bucket holds trainable parameters that
+            the runtime does not gather, and sums their gradients across replicas with one all-reduce per mesh
+            dimension.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    grad_dtype: DtypeName | None = None
-    bucket_size_mb: int = 32
+    dtype: DtypeName | None = None
+    local_bucket_size_mib: int = Field(default=32, gt=0)
 
 
 class TimeoutConfig(BaseModel):
@@ -212,7 +215,7 @@ class TrainerConfig(BaseModel):
         checkpointing: Checkpoint saving settings.
         gradient_clipping: Gradient clipping settings.
         profiling: Profiler settings. If ``None``, profiling is disabled.
-        gradient_manager: Gradient synchronization settings.
+        gradients: Gradient settings.
         timeout: Distributed timeout settings.
     """
 
@@ -229,7 +232,7 @@ class TrainerConfig(BaseModel):
     checkpointing: CheckpointingConfig
     gradient_clipping: GradientClippingConfig
     profiling: ProfilingConfig | None = None
-    gradient_manager: GradientManagerConfig = Field(default_factory=GradientManagerConfig)
+    gradients: GradientsConfig = Field(default_factory=GradientsConfig)
     timeout: TimeoutConfig = Field(default_factory=TimeoutConfig)
 
 

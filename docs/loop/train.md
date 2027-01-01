@@ -45,6 +45,7 @@ It returns a `Trainer` that holds a prepared `TrainJobState`.
         4.  **Parameter Reset**: `model.reset_parameters()` fills the weights with random values on the GPU.
         5.  **Source Loading (Optional)**: If configured, a pretrained checkpoint (e.g. from Hugging Face) is streamed into the model through its `ModelStateMapper`.
     *   Triggers the `EVENT_TRAIN_MODEL_STAGES_READY` event.
+    *   Registers the stages with the [parameter runtime](../parallel/runtime_internals.md).
 
 7.  **Optimizer and LR Scheduler Setup**:
     *   The `OptimizerFactory` calls the `OptimizerProvider` and the `LRSchedulerProvider` once per local model stage.
@@ -71,7 +72,7 @@ Before the loop starts:
     *   **Logging**: Starts a new run in the experiment tracker and logs the run hyperparameters. [More info](../tracker/index.md).
     *   **Garbage Collector**: Disables automatic Python garbage collection.
     *   **Profiler**: Starts the `torch.profiler` hooks (see [Profiling](#profiling)).
-    *   **Gradient Manager**: Installs the backward hooks that all-reduce gradients.
+    *   **Parameter Binding**: Binds the [parameter runtime](../parallel/runtime_internals.md), which gathers the weights and reduces the gradients.
     *   **Gradient Clipper**: Groups the parameters for global gradient norm computation.
     *   **Metric Collector**: Binds the async metric collector to the device.
 4.  **Ready Hook Trigger**: Triggers the `EVENT_TRAIN_READY` event. Its context holds the `TrackerWriter`, so event handlers can log their own values. [More info](../tracker/index.md#logging-your-own-values).
@@ -86,8 +87,8 @@ The loop runs until it reaches `JobSchedule.total_steps` (see [Data Loading](./i
     *   Triggers the `EVENT_TRAIN_FORWARD_BACKWARD_PRE` event.
     *   The `TrainTask` maps each microbatch to model inputs.
     *   The [pipeline program](../pipelining/internals.md) runs the forward and backward passes over all microbatches of the pack. Without pipeline parallelism, each microbatch runs its forward and backward passes in turn.
-    *   Gradients accumulate locally. Between the forward and backward passes, the `TrainTask` computes the loss.
-    *   The last accumulation of each gradient bucket starts its all-reduce, which overlaps with the remaining backward work.
+    *   Between the forward and backward passes, the `TrainTask` computes the loss.
+    *   The [parameter runtime](../parallel/runtime_internals.md) reduce-scatters the sharded gradients after each backward pass. The final backward pass of each stage starts the sums across replicas. Both overlap with the remaining backward work.
     *   The `TrainTask` updates the local metrics (e.g. token counts, accuracy) for each microbatch.
     *   Triggers the `EVENT_TRAIN_FORWARD_BACKWARD_POST` event.
 
@@ -95,7 +96,7 @@ The loop runs until it reaches `JobSchedule.total_steps` (see [Data Loading](./i
     *   `JobLogger` starts an async reduction of all metrics across the ranks. [More info](../metric/overview.md).
 
 4.  **Gradient Synchronization**
-    *   **Wait & Scale**: The `GradientManager` waits for all backward hooks to finish. It then sums the loss weights across the ranks and divides all gradients by this total. This gives a correct average when the number of tokens varies, e.g. due to masking or packing. [More info](../parallel/grad_sync.md).
+    *   **Wait & Scale**: The `GradientAccumulator` waits for the gradient reductions. It then sums the loss weights across the ranks and divides all gradients by this total. This gives a correct average when the number of tokens varies, e.g. due to masking or packing.
 
 5.  **Gradient Clipping**
     *   The `GradientClipper` computes the global L2 norm of all gradients.
@@ -110,7 +111,7 @@ The loop runs until it reaches `JobSchedule.total_steps` (see [Data Loading](./i
 
 7.  **Logging & Maintenance**
     *   **Log**: `JobLogger` logs the loss and the gradient norm of the step and, on logging steps, the metrics. The values reach the tracker after the GPU has computed them, so the step does not wait for the GPU.
-    *   **Zero Grad**: The `GradientManager` clears the gradients for the next step.
+    *   **Zero Grad**: The `GradientAccumulator` clears the gradients for the next step.
     *   **GC**: `ManualGarbageCollector` runs if the current step matches the GC period.
     *   **Event-Based Logic**: Triggers the `EVENT_TRAIN_STEP_POST` event.
     *   **Advance**: The `JobSchedule` increments the step counter.
@@ -158,7 +159,7 @@ trainer.wake()                  # Restore the training state, resume stepping
 
 *   **Model** parameters and buffers (`TrackedModules`),
 *   **Optimizer** state (`PipelinedOptimizer`),
-*   **Gradient** buckets and the residual loss accumulator (`GradientManager`).
+*   **Parameter runtime** buffers of the gathered weights and the gradients (`ParameterBinding`). They are released, not offloaded, and the runtime binds again on wake.
 
 Data packs are not offloaded. The pack of the finished step and up to `prefetch_factor` [prefetched](#data-prefetching) packs stay on the device.
 
@@ -171,10 +172,10 @@ The round trip keeps object identity, optimizer state dict keys and `DTensor` me
 `sleep()` runs, in order:
 
 1.  Triggers `EVENT_TRAIN_SLEEP_PRE` (the state is still on the GPU), then a barrier.
-2.  Offloads the gradient state, then the optimizer state, then the model parameters and buffers.
+2.  Releases the buffers of the parameter runtime, then offloads the optimizer state and the model parameters and buffers.
 3.  A barrier, then triggers `EVENT_TRAIN_SLEEP_POST`.
 
-`wake()` restores in the reverse order (model, optimizer, gradient state). Barriers and the `EVENT_TRAIN_WAKE_PRE` / `EVENT_TRAIN_WAKE_POST` events surround it.
+`wake()` restores in the reverse order (model, optimizer) and binds the runtime last. Barriers and the `EVENT_TRAIN_WAKE_PRE` / `EVENT_TRAIN_WAKE_POST` events surround it.
 
 ## Usage
 

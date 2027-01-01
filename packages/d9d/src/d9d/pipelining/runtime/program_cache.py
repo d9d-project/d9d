@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 from torch.distributed import ProcessGroup
 
-from .action import ActionBase
+from .action import ActionBase, BackwardFullInputComputeAction, BackwardWeightComputeAction, ComposeAction
 
 if TYPE_CHECKING:
     from d9d.pipelining.program.builder import PipelineProgramBuilder
@@ -14,12 +14,34 @@ class CachedPipelineProgram:
     """A composed pipeline program for one microbatch count.
 
     Attributes:
-        program_this_rank: The action sequence this rank executes.
+        program_this_rank: The action sequence this rank executes. The last action of each stage that writes weight
+            gradients has ``final`` set.
         has_backward: Whether the program contains backward work (derived from the composed actions).
     """
 
     program_this_rank: list[ActionBase]
     has_backward: bool
+
+
+def _mark_final(program: list[ActionBase]) -> list[ActionBase]:
+    # The executor runs the actions of a rank in order, also the sub-actions of a ComposeAction. So the last action of a
+    # stage that writes weight gradients runs its last backward pass. The walk goes backwards and marks the first such
+    # action of each stage that it meets.
+    marked: set[int] = set()
+
+    def mark(action: ActionBase) -> ActionBase:
+        match action:
+            case ComposeAction(actions=actions):
+                return ComposeAction(tuple(reversed([mark(sub) for sub in reversed(actions)])))
+            case BackwardFullInputComputeAction(full_backward=True) | BackwardWeightComputeAction() if (
+                action.stage_idx not in marked
+            ):
+                marked.add(action.stage_idx)
+                return dataclasses.replace(action, final=True)
+            case _:
+                return action
+
+    return list(reversed([mark(action) for action in reversed(program)]))
 
 
 class PipelineProgramCache:
@@ -48,7 +70,8 @@ class PipelineProgramCache:
             num_microbatches: The number of microbatches in the step.
 
         Returns:
-            The cached program for this rank and whether it contains backward work.
+            The cached program for this rank, with the last action of each stage that writes weight gradients marked
+            as ``final``, and whether it contains backward work.
         """
         cache_value = self._cache.get(num_microbatches)
         if cache_value is None:
@@ -57,7 +80,7 @@ class PipelineProgramCache:
                 any(action.has_backward_work for action in sub_program) for sub_program in program_all_ranks.values()
             )
             cache_value = CachedPipelineProgram(
-                program_this_rank=program_all_ranks[self._pp_rank], has_backward=has_backward
+                program_this_rank=_mark_final(program_all_ranks[self._pp_rank]), has_backward=has_backward
             )
             self._cache[num_microbatches] = cache_value
 

@@ -1,22 +1,31 @@
 import pytest
 import torch
 import torch.distributed as dist
-from d9d.dist_context import DENSE_DOMAIN, DenseDim
-from d9d.parallel.runtime import BackwardKind
+from d9d.dist_context import (
+    DENSE_DOMAIN,
+    EXPERT_DOMAIN,
+    DenseDim,
+    DenseDomainConfig,
+    DeviceMeshParameters,
+    ExpertDim,
+    ExpertDomainConfig,
+)
+from d9d.parallel import distribute_parameters
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
 from torch import nn
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Partial, Replicate, Shard, distribute_tensor
 
-from d9d_dev.models.meshes import DENSE_MODEL_MESHES
+# ruff: ignore[import-private-name] - torch has no public placement for shards nested in another mesh order
+from torch.distributed.tensor.placement_types import _StridedShard
+
 from d9d_dev.nn.helper.distributed import shard_batch_dim
 from d9d_dev.parallel.runtime.helpers import (
     MESHES,
+    TRAINING,
     assert_grads_match,
-    distribute_parameters,
-    entered,
     forward_pass,
     local_grad,
     local_part,
-    make_runtime,
     place_hsdp,
     run_one_region,
 )
@@ -50,11 +59,10 @@ def test_gradients_match_one_device(dist_ctx_factory, mesh, out_features):
     place_hsdp(model, dist_ctx)
     for param in (*model.parameters(), *reference.parameters()):
         param.grad_dtype = torch.float32
-    runtime = make_runtime(local_size_mib=1)
+    runtime = ParameterRuntime(gradients=GradientBuckets(local_size_mib=1))
     runtime.register(model, [])
     batch = _batch()
     with runtime.bind() as bound:
-        bound.zero_grad()
         run_one_region(bound, model, lambda: model(shard_batch_dim(batch, dist_ctx)).square().sum().backward())
         reference(batch).square().sum().backward()
         # The bf16 half of the model rounds its products, so the gradients match only to bf16 tolerances.
@@ -68,7 +76,7 @@ def _linear(dist_ctx):
     reference = nn.Linear(16, 17, bias=False, device="cuda")
     reference.load_state_dict(model.state_dict())
     place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     return model, reference, runtime
 
@@ -128,11 +136,11 @@ def test_unused_parameters_get_zero_gradients(dist_ctx_factory, mesh):
     reference = _ConditionalHead()
     reference.load_state_dict(model.state_dict())
     place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     with runtime.bind() as bound:
-        # The first step uses the head on rank 0 only, the second step on no rank. As in the gradient synchronizer,
-        # a parameter gets the sum of the ranks that used it, and zeros if none did.
+        # The first step uses the head on rank 0 only, the second step on no rank. A parameter gets the sum of the
+        # ranks that used it, and zeros if none did.
         for uses_head in ([True] + [False] * 7, [False] * 8):
             model.use_head = uses_head[dist.get_rank()]
             bound.zero_grad()
@@ -147,15 +155,14 @@ def test_unused_parameters_get_zero_gradients(dist_ctx_factory, mesh):
 
 @pytest.mark.distributed
 def test_layer_sharded_parameter_keeps_the_rows_of_each_rank(dist_ctx_factory):
-    dist_ctx = dist_ctx_factory(DENSE_MODEL_MESHES["ddp"])
-    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_REPLICATE]
+    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, expert=ExpertDomainConfig(expert_parallel=8)))
+    mesh = dist_ctx.mesh_for(EXPERT_DOMAIN)[ExpertDim.EP_SHARD]
     model = nn.Linear(4, 8 * 4, bias=False, device="cuda")
-    # Shard(0) outside the data shard dimensions: each rank holds its own rows, as expert parallelism does.
-    distribute_parameters(model, mesh, (Shard(0),))
-    runtime = make_runtime()
+    # A Shard(0) that the regions keep: each rank holds its own rows, as expert parallelism does.
+    distribute_parameters(model, mesh, [Shard(0)], compute_placements=[Shard(0)], compute_grad_placements=[Shard(0)])
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     with runtime.bind() as bound:
-        bound.zero_grad()
 
         def _backward():
             if dist.get_rank() == 0:
@@ -165,6 +172,115 @@ def test_layer_sharded_parameter_keeps_the_rows_of_each_rank(dist_ctx_factory):
         # Only rank 0 used its rows, and the runtime leaves the rows of a layer-sharded parameter to their rank.
         expected = 2.0 if dist.get_rank() == 0 else 0.0
         torch.testing.assert_close(local_grad(model.weight), torch.full_like(model.weight.to_local(), expected))
+
+
+class _KeptRows(nn.Module):
+    """A layer that computes with the part of its weight that its rank keeps, as tensor or expert parallelism do."""
+
+    def __init__(self, rows, scale):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(rows, 6, device="cuda"))
+        # The part of the scale that matches the part of the weight, so that a misplaced row changes the gradient.
+        self.scale = scale
+
+    def forward(self, factor):
+        return (self.weight.square() * self.scale).sum() * factor
+
+
+# Three mesh dimensions of two ranks each, and a gather over four ranks next to a kept dimension of two.
+_TP_MESH = DeviceMeshParameters(data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=2))
+_WIDE_GATHER_MESH = DeviceMeshParameters(
+    data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=4)
+)
+_ONE_RANK_GATHER_MESH = DeviceMeshParameters(
+    data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=1)
+)
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize(
+    ("mesh_parameters", "dims", "placements", "compute_placements", "stored", "rows"),
+    [
+        pytest.param(
+            _TP_MESH,
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(1)],
+            [Replicate(), Shard(1)],
+            (Shard(0), Shard(1)),
+            11,
+            id="kept_columns",
+        ),
+        pytest.param(
+            # The region has 5 rows, which the 4 gathered ranks split unevenly.
+            _WIDE_GATHER_MESH,
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(0)],
+            [Replicate(), Shard(0)],
+            (_StridedShard(0, split_factor=2), Shard(0)),
+            10,
+            id="kept_rows",
+        ),
+        pytest.param(
+            _TP_MESH,
+            (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(0), Shard(0)],
+            [Replicate(), Shard(0), Shard(0)],
+            (_StridedShard(0, split_factor=4), Shard(0), Shard(0)),
+            12,
+            id="two_kept_rows",
+        ),
+        pytest.param(
+            _TP_MESH,
+            (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(0), Shard(0)],
+            [Shard(0), Replicate(), Shard(0)],
+            (Shard(0), _StridedShard(0, split_factor=2), Shard(0)),
+            12,
+            id="kept_rows_around_the_gather",
+        ),
+        pytest.param(
+            _TP_MESH,
+            (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD),
+            [Shard(0), Shard(0)],
+            [Shard(0), Replicate()],
+            (Shard(0), Shard(0)),
+            11,
+            id="kept_rows_before_the_gather",
+        ),
+        pytest.param(
+            # One gathered rank holds every row, so the odd rows need no _StridedShard.
+            _ONE_RANK_GATHER_MESH,
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Shard(0)],
+            [Replicate(), Shard(0)],
+            (Shard(0), Shard(0)),
+            11,
+            id="kept_rows_after_a_gather_of_one_rank",
+        ),
+    ],
+)
+def test_gathered_next_to_kept_shards_matches_one_device(
+    dist_ctx_factory, mesh_parameters, dims, placements, compute_placements, stored, rows
+):
+    dist_ctx = dist_ctx_factory(mesh_parameters)
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[dims]
+    scale = torch.randn(rows, 6, device="cuda")
+    reference = _KeptRows(rows, scale)
+    model = _KeptRows(rows, distribute_tensor(scale, mesh, compute_placements).to_local())
+    model.load_state_dict(reference.state_dict())
+    gathered = next(dim for dim, placement in zip(dims, compute_placements, strict=True) if placement == Replicate())
+    grads = [Partial() if placement == Replicate() else placement for placement in compute_placements]
+    distribute_parameters(model, mesh, placements, compute_placements=compute_placements, compute_grad_placements=grads)
+    assert model.weight.placements == stored
+
+    runtime = ParameterRuntime(gradients=TRAINING)
+    runtime.register(model, [])
+    # Each rank of the gathered dimension has its own data, so the runtime sums their gradients.
+    factor = float(mesh.get_local_rank(gathered) + 1)
+    reference(sum(range(1, mesh.size(dims.index(gathered)) + 1))).backward()
+    with runtime.bind() as bound:
+        run_one_region(bound, model, lambda: model(factor).backward())
+        assert_grads_match(model, reference)
 
 
 @pytest.mark.local
@@ -179,7 +295,7 @@ def test_post_accumulate_hook_can_remove_itself():
 
     handles.append(model.weight.register_post_accumulate_grad_hook(first))
     model.weight.register_post_accumulate_grad_hook(lambda _param: calls.append("second"))
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     with runtime.bind() as bound:
         for _ in range(2):
@@ -195,7 +311,7 @@ def test_post_accumulate_hook_can_remove_itself():
     [
         "inside_region",
         "after_reduction",
-        "weights_in_inputs_pass",
+        "weights_in_input_pass",
         pytest.param(
             "replaced_gradient",
             marks=pytest.mark.filterwarnings("ignore:Using backward\\(\\) with create_graph=True"),
@@ -207,26 +323,25 @@ def test_zero_grad_recovers_from_a_failed_backward(dist_ctx_factory, mesh, failu
     model, reference, runtime = _linear(dist_ctx)
     inputs = shard_batch_dim(_batch(), dist_ctx)
     with runtime.bind() as bound:
-        bound.zero_grad()
         binding = bound.module(model)
-        with forward_pass(binding) as forward, entered(forward.enter(model)):
+        with forward_pass(binding) as forward, forward.enter(model):
             pass
-        # A pass of the kind inputs must not write weight gradients, so the full backward() in it fails.
-        backward = binding.start_backward(
-            BackwardKind.inputs if failure == "weights_in_inputs_pass" else BackwardKind.final
+        # An input pass must not write weight gradients, so the full backward() in it fails.
+        backward = (
+            binding.start_backward_input() if failure == "weights_in_input_pass" else binding.start_backward(final=True)
         )
         # With create_graph=True, autograd replaces the gradient instead of adding into the buffer of the runtime.
         with pytest.raises((RuntimeError, ValueError), match=r"Injected|wrote the gradients|was replaced"):
-            with entered(backward.enter()):
+            with backward.enter():
                 model(inputs).square().sum().backward(create_graph=failure == "replaced_gradient")
                 if failure == "inside_region":
                     raise RuntimeError("Injected failure inside the region.")
             raise RuntimeError("Injected failure before wait().")
 
         # Without zero_grad(), a retry would add to the partial, stray or already summed gradients.
-        retries = [lambda: entered(binding.start_backward(BackwardKind.final).enter())]
+        retries = [lambda: binding.start_backward(final=True).enter()]
         if failure != "after_reduction":
-            retries.append(lambda: entered(backward.enter()))
+            retries.append(backward.enter)
         for retry in retries:
             with pytest.raises(ValueError, match=r"zero_grad\(\)"), retry():
                 pass

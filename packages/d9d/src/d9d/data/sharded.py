@@ -177,7 +177,7 @@ def shard_dataset_data_parallel(
 ) -> Dataset[_T_co]:
     """Wraps a dataset into a ``ShardedDataset`` over the data-parallel ranks.
 
-    The shard count and index come from the ``"dp"`` dimension of the batch domain mesh. Without distributed
+    The shard count and index come from the ``BaseDim.DP`` dimension of ``BASE_DOMAIN``. Without distributed
     training, the dataset has a single shard.
 
     Args:

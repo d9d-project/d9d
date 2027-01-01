@@ -6,7 +6,7 @@ from ..bucket import GatheredReduction, LocalReduction, ParameterHandle, Reducti
 from ..plan import AnyBucketPlan, GatheredBucketPlan, GroupName, LocalBucketPlan, ModulePlan
 from .bound_module import BoundModule
 from .group import BoundGroup
-from .regions import BackwardKind, BackwardPass, ForwardPass
+from .regions import BackwardPass, ForwardPass
 
 
 class ModuleBinding:
@@ -31,11 +31,14 @@ class ModuleBinding:
         """
         return ForwardPass(self._bound)
 
-    def start_backward(self, kind: BackwardKind) -> BackwardPass:
-        """Starts a backward pass over the recorded order.
+    def start_backward(self, final: bool) -> BackwardPass:
+        """Starts a backward pass that writes weight gradients, over the recorded order.
+
+        A gathered bucket reduce-scatters its gradients once no running pass writes them.
 
         Args:
-            kind: The kind of the pass.
+            final: Whether no later pass of the module in the step writes weight gradients. The final pass also sums
+                the gradients across replicas.
 
         Returns:
             The backward pass.
@@ -43,7 +46,20 @@ class ModuleBinding:
         Raises:
             ValueError: If the bound parameters are closed, or if no forward pass recorded the order.
         """
-        return BackwardPass(self._bound, kind)
+        return BackwardPass(self._bound, writes=True, final=final)
+
+    def start_backward_input(self) -> BackwardPass:
+        """Starts a backward pass that writes no weight gradients, over the recorded order.
+
+        The pass reduces nothing, e.g. the input pass of a split backward pass.
+
+        Returns:
+            The backward pass.
+
+        Raises:
+            ValueError: If the bound parameters are closed, or if no forward pass recorded the order.
+        """
+        return BackwardPass(self._bound, writes=False, final=False)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

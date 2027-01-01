@@ -8,12 +8,14 @@ from tqdm import tqdm
 from d9d.data import MicrobatchPack, build_device_pack_stream
 from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext, build_dist_logger
 from d9d.metric.catalogue.container import ComposeMetric
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
+from d9d.pipelining.api import parameter_group_roots
 from d9d.rng import SeedScope, fork_rng, fork_rng_child
 
 from ..component import (
     DataParallelMicrobatchPackStream,
+    GradientAccumulator,
     GradientClipper,
-    GradientManager,
     JobLogger,
     JobProfiler,
     JobSchedule,
@@ -21,13 +23,14 @@ from ..component import (
     ModelStageExporter,
     ModelStageFactory,
     OptimizerFactory,
+    ParameterBinding,
     PipelineStateHandler,
     StateCheckpointer,
     TimeoutManager,
     TrainSleeper,
     TrainTaskOperator,
 )
-from ..config import TrainerConfig
+from ..config import TrainerConfig, dtype_from_name
 from ..control import (
     CreateMetricsContext,
     DataProvider,
@@ -156,29 +159,34 @@ class TrainingConfigurator:
 
         pipeline_state_handler = PipelineStateHandler()
 
+        grad_dtype = self._parameters.gradients.dtype
         pipeline_schedule, modules = ModelStageFactory(
             model_provider=self._model_provider,
             dist_context=dist_context,
             config_model=self._parameters.model_stage_factory,
             config_pipelining=self._parameters.pipelining,
+            grad_dtype=None if grad_dtype is None else dtype_from_name(grad_dtype),
         ).build_pipeline_and_modules()
         event_bus.trigger(EVENT_TRAIN_MODEL_STAGES_READY, EventModelStagesReadyContext(modules=modules.modules))
+        parameter_runtime = ParameterRuntime(
+            gradients=GradientBuckets(local_size_mib=self._parameters.gradients.local_bucket_size_mib)
+        )
+        for module in modules.modules.values():
+            parameter_runtime.register(module, parameter_group_roots(module))
+        parameter_binding = ParameterBinding(runtime=parameter_runtime)
 
         with fork_rng_child("create_metrics"):
             metrics = ComposeMetric(task.create_metrics(CreateMetricsContext()).metrics)
 
-        gradient_manager = GradientManager(
-            dist_context=dist_context,
-            tracked_modules=modules,
-            config=self._parameters.gradient_manager,
-        )
+        gradient_accumulator = GradientAccumulator(dist_context=dist_context, parameter_binding=parameter_binding)
 
         task_operator = TrainTaskOperator(
             dist_context=dist_context,
             task=task,
             pipeline=pipeline_schedule,
             pipeline_state=pipeline_state_handler,
-            gradient_manager=gradient_manager,
+            parameter_binding=parameter_binding,
+            gradient_accumulator=gradient_accumulator,
             job_schedule=schedule,
             metrics=metrics,
         )
@@ -229,6 +237,7 @@ class TrainingConfigurator:
             microbatch_pack_stream=device_pack_stream,
             schedule=schedule,
             tracked_modules=modules,
+            parameter_binding=parameter_binding,
             garbage_collector=gc,
             checkpointer=checkpointer,
             optimizer=optimizer,
@@ -239,7 +248,7 @@ class TrainingConfigurator:
             exporter=exporter,
             metrics=metrics,
             logger=job_logger,
-            gradient_manager=gradient_manager,
+            gradient_accumulator=gradient_accumulator,
             timeout_manager=timeout_manager,
             task_operator=task_operator,
             event_bus=event_bus,
@@ -283,7 +292,7 @@ class Trainer:
             dist_context=state.dist_context,
             tracked_modules=state.tracked_modules,
             optimizer=state.optimizer,
-            gradient_manager=state.gradient_manager,
+            parameter_binding=state.parameter_binding,
             event_bus=state.event_bus,
         )
 
@@ -319,7 +328,7 @@ class Trainer:
             self._state.logger.new_run(context={"stage": "train"}) as writer,
             self._state.garbage_collector,
             self._state.profiler.open() as profiler,
-            self._state.gradient_manager.install(),
+            self._state.parameter_binding.install(),
             self._state.gradient_clipper.install(),
             self._state.logger.install(),
             contextlib.closing(iter(self._state.microbatch_pack_stream)) as packs,
@@ -359,27 +368,27 @@ class Trainer:
         with self._state.event_bus.bounded(
             EVENT_TRAIN_FORWARD_BACKWARD_PRE, EVENT_TRAIN_FORWARD_BACKWARD_POST, step_ctx
         ):
-            # The installed GradientManager overlaps gradient sync with compute. The step handler
+            # The parameter runtime overlaps the gradient reductions with compute. The step handler
             # accumulates the loss and its weight per microbatch.
             self._state.task_operator.forward_backward(device_pack)
 
         # Metrics are complete for this step, so their sync can start and overlap with the work below.
         self._state.logger.trigger_sync()
 
-        self._state.gradient_manager.sync_and_scale()
+        self._state.gradient_accumulator.finish()
 
-        # The norm must cover the synced gradients, so clip only after the sync.
+        # The norm must cover the reduced gradients, so clip only after finish().
         grad_norm = self._state.gradient_clipper.clip()
 
-        # The optimizer does not sync gradients: they are already replicated.
+        # The optimizer does not reduce gradients: the parameter runtime already did.
         with self._state.event_bus.bounded(EVENT_TRAIN_OPTIMIZER_STEP_PRE, EVENT_TRAIN_OPTIMIZER_STEP_POST, step_ctx):
             self._state.optimizer.step()
 
         self._state.lr_scheduler.step()
 
-        self._state.logger.log(loss=self._state.gradient_manager.compute_global_loss(), grad_norm=grad_norm)
+        self._state.logger.log(loss=self._state.gradient_accumulator.compute_global_loss(), grad_norm=grad_norm)
 
-        self._state.gradient_manager.zero_grad()
+        self._state.gradient_accumulator.zero_grad()
 
         self._state.garbage_collector.collect_periodic()
 
@@ -399,7 +408,7 @@ class Trainer:
 
         Raises:
             NotImplementedError: If ``SleepTag.COMMS`` is requested. It is not implemented yet.
-            RuntimeError: If called during an in-flight gradient accumulation.
+            RuntimeError: If a step holds gradients.
         """
         self._sleeper.sleep(tags)
 

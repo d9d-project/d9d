@@ -3,6 +3,7 @@ import dataclasses
 from enum import StrEnum
 from typing import Generic
 
+from d9d.parallel.runtime import BoundParameters
 from d9d.pipelining.api import (
     PipelineComputeKind,
     PipelineStepHandler,
@@ -28,6 +29,7 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         communications: The handler for P2P communications.
         handler: The step handler that gives the context of each model compute.
         callback: The handler for either loss computation or result processing.
+        parameters: The bound parameters, with the modules of the stages of this rank registered.
     """
 
     pipeline_inputs_microbatches: tuple[TPipelineInput, ...]
@@ -37,6 +39,7 @@ class ActionContext(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
     communications: PipelineCommunicationHandler
     handler: PipelineStepHandler[TPipelineOutput]
     callback: PipelineLossHandler[TPipelineOutput] | PipelineResultHandler[TPipelineOutput]
+    parameters: BoundParameters
 
 
 class ActionWorkType(StrEnum):
@@ -216,6 +219,7 @@ class ForwardComputeAction(ActionBase):
                 microbatch_index=self.microbatch_idx,
                 pipeline_inputs=ctx.pipeline_inputs_microbatches[self.microbatch_idx],
                 pipeline_shared=ctx.pipeline_shared_microbatches[self.microbatch_idx],
+                parameters=ctx.parameters,
             )
 
         if stage.info.is_current_stage_last:
@@ -247,11 +251,15 @@ class BackwardFullInputComputeAction(ActionBase):
         full_backward: If ``True``, computes gradients for the inputs and the weights. If ``False``,
             computes input gradients and defers the weight gradients to a
             ``BackwardWeightComputeAction``.
+        final: Whether no later action of the stage writes weight gradients in the step. It matters only with
+            ``full_backward``. ``PipelineProgramCache`` sets it.
     """
 
     stage_idx: int
     microbatch_idx: int
     full_backward: bool
+    # Outside the comparison, so that the builders match actions before PipelineProgramCache marks them.
+    final: bool = dataclasses.field(default=False, compare=False)
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]
@@ -265,7 +273,13 @@ class BackwardFullInputComputeAction(ActionBase):
             loss = None
 
         with ctx.handler.compute_context(PipelineComputeKind.backward, self.stage_idx, self.microbatch_idx):
-            stage.backward_one_chunk(microbatch_index=self.microbatch_idx, full_backward=self.full_backward, loss=loss)
+            stage.backward_one_chunk(
+                microbatch_index=self.microbatch_idx,
+                full_backward=self.full_backward,
+                final=self.final,
+                parameters=ctx.parameters,
+                loss=loss,
+            )
 
         if not stage.info.is_current_stage_first and self.stage_idx - 1 in ctx.stages:
             ctx.stages[self.stage_idx - 1].set_local_bwd_input(
@@ -292,16 +306,24 @@ class BackwardWeightComputeAction(ActionBase):
     Attributes:
         stage_idx: The index of the pipeline stage.
         microbatch_idx: The index of the microbatch.
+        final: Whether no later action of the stage writes weight gradients in the step. ``PipelineProgramCache``
+            sets it.
     """
 
     stage_idx: int
     microbatch_idx: int
+    # Outside the comparison, so that the builders match actions before PipelineProgramCache marks them.
+    final: bool = dataclasses.field(default=False, compare=False)
 
     def apply(self, ctx: ActionContext[TPipelineInput, TStageTransfer, TSharedInput, TPipelineOutput]):
         stage = ctx.stages[self.stage_idx]
 
         with ctx.handler.compute_context(PipelineComputeKind.backward_weight, self.stage_idx, self.microbatch_idx):
-            stage.backward_weight_one_chunk(microbatch_index=self.microbatch_idx)
+            stage.backward_weight_one_chunk(
+                microbatch_index=self.microbatch_idx,
+                final=self.final,
+                parameters=ctx.parameters,
+            )
 
     @property
     def work_type(self) -> ActionWorkType:

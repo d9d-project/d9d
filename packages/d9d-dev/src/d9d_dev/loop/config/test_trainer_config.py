@@ -24,8 +24,8 @@ def test_fills_defaults_for_optional_sections():
     assert not config.model_stage_factory.checkpoint_only_trainable_parameters
     assert config.checkpointing.num_to_keep is None
     assert config.profiling is None
-    assert config.gradient_manager.grad_dtype is None
-    assert config.gradient_manager.bucket_size_mb == 32
+    assert config.gradients.dtype is None
+    assert config.gradients.local_bucket_size_mib == 32
 
 
 @pytest.mark.local
@@ -42,8 +42,13 @@ def test_rejects_unknown_keys(config):
 
 
 @pytest.mark.local
-def test_rejects_unknown_grad_dtype():
-    config = {**_REQUIRED, "gradient_manager": {"grad_dtype": "nn"}}
+@pytest.mark.parametrize(
+    ("gradients", "match"),
+    [({"dtype": "nn"}, "dtype"), ({"local_bucket_size_mib": 0}, "local_bucket_size_mib")],
+    ids=["dtype", "bucket_size"],
+)
+def test_rejects_invalid_gradients(gradients, match):
+    config = {**_REQUIRED, "gradients": gradients}
 
-    with pytest.raises(ValidationError, match="grad_dtype"):
+    with pytest.raises(ValidationError, match=match):
         TrainerConfig.model_validate(config)

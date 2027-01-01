@@ -1,30 +1,25 @@
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Replicate
-from torch.distributed.tensor.parallel import parallelize_module
+from torch.distributed.tensor import Partial, Replicate
 
-from d9d.parallel.style import ToLocalParallel
+from .placement import distribute_parameters
 
 
-def parallelize_replicate(
-    module: nn.Module,
-    mesh: DeviceMesh,
-):
-    """Applies Replicate Parallelism to a module.
+def parallelize_replicate(module: nn.Module, mesh: DeviceMesh):
+    """Replicates the parameters of a module for data parallelism.
 
-    Parameters become ``DTensor`` objects with ``Replicate`` placements on every mesh dimension.
-    During the forward pass, the module computes with plain local tensors (see ``ToLocalParallel``).
-    This is data parallelism expressed with ``DTensor``.
+    Each parameter becomes a ``DTensor`` with ``Replicate`` placements on every mesh dimension. The
+    ``ParameterRuntime`` sums the gradients across the replicas.
 
     Args:
         module: The module to parallelize.
-        mesh: The device mesh to replicate the module over.
+        mesh: The device mesh to replicate the module over. The runtime sums the gradients along every dimension,
+            so the ranks of each dimension must take different data.
+
+    Raises:
+        ValueError: If a parameter is already a ``DTensor``.
     """
-    parallelize_module(
-        module,
-        mesh,
-        ToLocalParallel(
-            param_placement=tuple(Replicate() for _ in range(mesh.ndim)),
-            grad_placement=tuple(Replicate() for _ in range(mesh.ndim)),
-        ),
+    replicated = [Replicate()] * mesh.ndim
+    distribute_parameters(
+        module, mesh, replicated, compute_placements=replicated, compute_grad_placements=[Partial()] * mesh.ndim
     )

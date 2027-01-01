@@ -1,13 +1,21 @@
 import dataclasses
+import math
 from collections.abc import Sequence
 from typing import TypeAlias
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor import DTensor, Shard
 
-from d9d.parallel.placement import local_tensor, split_placement_dims
+from d9d.parallel.placement import (
+    DimCollective,
+    RegionPlacements,
+    dim_collectives,
+    local_tensor,
+    marked_region_placements,
+    stored_placements,
+)
 
 from .parameter import GroupName, ParameterPlan
 
@@ -27,11 +35,10 @@ class GradientBuckets:
 class _Collectives:
     """The process groups of the collectives of a parameter.
 
-    A mesh dimension that neither gathers nor sums the gradients shards the parameter for its layer, e.g. for expert
-    parallelism. The runtime leaves it alone.
+    A ``Shard`` that the module computes with, e.g. of the experts, needs no collective.
 
     Attributes:
-        gather_group: The process group of the gather dimension, or ``None`` without a gather.
+        gather_group: The process group of the gathered dimension, or ``None`` without a gather.
         replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
     """
 
@@ -68,11 +75,14 @@ class BucketSlot:
             bucket, or the gradients of a local bucket.
         width: The number of elements of the parameter in that buffer. In a gathered bucket, it is the padded chunk
             that every rank holds, so the collectives need no uneven variants.
+        shape: The shape of the tensor that the regions compute with: the gathered tensor of a gathered bucket, or the
+            local tensor of a local bucket.
     """
 
     parameter: ParameterPlan
     offset: int
     width: int
+    shape: torch.Size
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True)
@@ -82,7 +92,7 @@ class GatheredBucketPlan:
     Attributes:
         slots: The parameters, in buffer order.
         groups: The groups that hold the parameters.
-        gather_group: The process group of the gather dimension.
+        gather_group: The process group of the gathered dimension.
         replica_process_groups: The process groups that sum the gradients across replicas, in reduction order.
         dtype: The dtype of the weights.
         grad_dtype: The dtype of the gradients, or ``None`` in a frozen bucket.
@@ -173,43 +183,87 @@ def local_places(plan: LocalBucketPlan, flat: Tensor) -> list[Tensor]:
     Returns:
         The local tensor of each slot: a view of ``flat`` in the shape of the local data.
     """
-    return [
-        flat[slot.offset : slot.offset + slot.width].view(local_tensor(slot.parameter.sharded.data).shape)
-        for slot in plan.slots
-    ]
+    return [flat[slot.offset : slot.offset + slot.width].view(slot.shape) for slot in plan.slots]
 
 
-def _collectives(parameter: ParameterPlan, gather_dims: frozenset[str]) -> _Collectives:
+def _region_placements(parameter: ParameterPlan) -> RegionPlacements | None:
+    # distribute_parameters() marks every module that holds the parameter. The order of the owners differs between
+    # ranks, so the marks must agree.
+    marks = {
+        region
+        for owner in parameter.owners
+        if (region := marked_region_placements(owner.module, owner.name)) is not None
+    }
+    if len(marks) > 1:
+        raise ValueError(
+            f"The modules that hold the parameter ({parameter.name}) mark different region placements "
+            f"({', '.join(sorted(map(str, marks)))}). Tie the parameters before you place them."
+        )
+    return next(iter(marks), None)
+
+
+def _collectives(parameter: ParameterPlan, region: RegionPlacements | None) -> _Collectives:
     data = parameter.sharded.data
     if not isinstance(data, DTensor):
+        if region is not None:
+            # The mark is stale, e.g. a module replaced its placed parameter, so a trainable replacement would keep
+            # unreduced gradients.
+            raise ValueError(
+                f"The parameter ({parameter.name}) is not a DTensor, but its module marks region placements for "
+                "it. Place the new parameter with distribute_parameters()."
+            )
         return _Collectives(gather_group=None, replica_process_groups=())
 
-    # It raises if the mesh has no dimension names.
-    dims = split_placement_dims(data)
-    placements = dict(zip(data.device_mesh.mesh_dim_names or (), data.placements, strict=True))
-    gathered = [name for name in dims.shard_dim_names if name in gather_dims]
-
-    if len(gathered) > 1 or any(placements[name] != Shard(0) for name in gathered):
+    if data.device_mesh.mesh_dim_names is None:
         raise ValueError(
-            f"The placements ({data.placements}) of the parameter ({parameter.name}) shard it along the gather "
-            f"dimensions ({gathered}) in a way the runtime cannot gather. Use Shard(0) along one gather dimension."
+            f"The device mesh of the parameter ({parameter.name}) has no dimension names. Build the mesh with "
+            "mesh_dim_names."
         )
-    if gathered and len(dims.shard_dim_names) > 1:
-        # The gather would rebuild the global row count, but the layer needs only its own part.
+    if region is None:
         raise ValueError(
-            f"The placements ({data.placements}) of the parameter ({parameter.name}) shard it along a gather "
-            "dimension and along another mesh dimension. Shard it along gather dimensions or other ones, not both."
+            f"The parameter ({parameter.name}) has no region placements. Place it with distribute_parameters() or "
+            "a parallelize_*() function."
         )
+    # Code can assign another DTensor to a placed name, which keeps the mark of the placed parameter, so check again.
+    subject = f"the parameter ({parameter.name})"
+    collectives = dim_collectives(subject, data.placements, region)
+    expected = stored_placements(subject, data.placements, collectives, data.device_mesh, data.shape)
+    if tuple(data.placements) != expected:
+        raise ValueError(
+            f"The placements ({list(data.placements)}) of {subject} do not nest its shards as its region "
+            f"placements need ({list(expected)}). Place it with distribute_parameters()."
+        )
+    names = [str(name) for name in data.device_mesh.mesh_dim_names]
+    gathered = [name for name, collective in zip(names, collectives, strict=True) if collective == DimCollective.GATHER]
+    summed = [name for name, collective in zip(names, collectives, strict=True) if collective == DimCollective.SUM]
 
     replica_process_groups: tuple[ProcessGroup, ...] = ()
-    if dims.replicate_dim_names:
-        # From the innermost mesh dimension to the outermost, the order of the gradient synchronizer, so the sums
-        # round the same way.
-        replica_process_groups = tuple(data.device_mesh[dims.replicate_dim_names].get_all_groups()[::-1])
+    if summed:
+        # Every rank sums along the dimensions in the same order, so that all ranks round the sums the same way.
+        replica_process_groups = tuple(data.device_mesh[tuple(summed)].get_all_groups()[::-1])
     return _Collectives(
         gather_group=data.device_mesh[gathered[0]].get_group() if gathered else None,
         replica_process_groups=replica_process_groups,
     )
+
+
+def _region_shape(parameter: ParameterPlan, region: RegionPlacements | None) -> torch.Size:
+    # The local tensor of the compute placements, which DTensor splits with torch.chunk in mesh order.
+    data = parameter.sharded.data
+    if not isinstance(data, DTensor) or region is None:
+        return data.shape
+    coordinate = data.device_mesh.get_coordinate()
+    if coordinate is None:
+        raise ValueError(
+            f"The parameter ({parameter.name}) is on a device mesh without this rank. Place it on a mesh that "
+            "contains every rank that registers it."
+        )
+    shape = list(data.shape)
+    for mesh_dim, placement in enumerate(region.compute_placements):
+        if isinstance(placement, Shard):
+            sizes = _chunk_sizes(shape[placement.dim], data.device_mesh.size(mesh_dim))
+            shape[placement.dim] = sizes[coordinate[mesh_dim]]
+    return torch.Size(shape)
 
 
 @dataclasses.dataclass(slots=True)
@@ -218,20 +272,30 @@ class _BucketDraft:
 
     Attributes:
         key: The properties that the parameters share.
-        parameters: The parameters, in buffer order.
+        slots: The parameters, in buffer order.
         nbytes: The size of the gradients of a local bucket, which closes at the size limit.
     """
 
     key: _GatheredKey | _LocalKey
-    parameters: list[ParameterPlan]
+    slots: list[BucketSlot] = dataclasses.field(default_factory=list)
     nbytes: int = 0
+
+    def add(self, parameter: ParameterPlan, shape: torch.Size, width: int):
+        """Puts a parameter after the others in the buffers.
+
+        Args:
+            parameter: The parameter.
+            shape: The shape of the tensor that the regions compute with.
+            width: The number of elements of the parameter in the flat buffer of this rank.
+        """
+        offset = self.slots[-1].offset + self.slots[-1].width if self.slots else 0
+        self.slots.append(BucketSlot(parameter=parameter, offset=offset, width=width, shape=shape))
 
 
 def plan_buckets(
     parameters: Sequence[ParameterPlan],
     groups: Sequence[GroupName],
     gradients: GradientBuckets | None,
-    gather_dims: frozenset[str],
 ) -> tuple[AnyBucketPlan, ...]:
     """Puts the parameters of a module into buckets.
 
@@ -243,14 +307,13 @@ def plan_buckets(
         parameters: The parameters, in the order of ``plan_parameters()``.
         groups: The names of the groups, in the order of their roots.
         gradients: How to keep the gradients, or ``None`` for a job without gradients.
-        gather_dims: The mesh dimensions along which data parallelism shards parameters.
 
     Returns:
         The buckets in reduction order, the buckets of the last group first.
 
     Raises:
-        ValueError: If the placements of a parameter are not supported, or if the shard of a gathered parameter does
-            not match ``torch.chunk``.
+        ValueError: If a ``DTensor`` parameter has no region placements, if the runtime does not support the
+            placements of a parameter, or if the shard of a gathered parameter does not match ``torch.chunk``.
     """
     drafts: list[_BucketDraft] = []
     gathered: dict[_GatheredKey, _BucketDraft] = {}
@@ -259,10 +322,12 @@ def plan_buckets(
     # Without gradients, no parameter is trainable, so none gets a local bucket.
     max_bytes = 0 if gradients is None else gradients.local_size_mib * 1024 * 1024
     for parameter in _reduction_order(parameters, groups):
-        collectives = _collectives(parameter, gather_dims)
+        region = _region_placements(parameter)
+        collectives = _collectives(parameter, region)
+        shape = _region_shape(parameter, region)
         grad_dtype = parameter.sharded.grad_dtype if parameter.trainable else None
         if collectives.gather_group is not None:
-            _check_shard(collectives.gather_group, parameter)
+            _check_shard(collectives.gather_group, parameter, shape)
             # Gathered weights live only in their groups, so a bucket holds the parameters of the same groups,
             # whatever their size.
             gathered_key = _GatheredKey(
@@ -274,19 +339,19 @@ def plan_buckets(
             )
             draft = gathered.get(gathered_key)
             if draft is None:
-                draft = _BucketDraft(key=gathered_key, parameters=[])
+                draft = _BucketDraft(key=gathered_key)
                 gathered[gathered_key] = draft
                 drafts.append(draft)
-            draft.parameters.append(parameter)
+            draft.add(parameter, shape, _chunk_width(shape, collectives.gather_group.size()))
         elif grad_dtype is not None:
             local_key = _LocalKey(replica_process_groups=collectives.replica_process_groups, grad_dtype=grad_dtype)
-            nbytes = local_tensor(parameter.sharded.data).numel() * grad_dtype.itemsize
+            nbytes = shape.numel() * grad_dtype.itemsize
             draft = local.get(local_key)
             if draft is None or draft.nbytes + nbytes > max_bytes:
-                draft = _BucketDraft(key=local_key, parameters=[])
+                draft = _BucketDraft(key=local_key)
                 local[local_key] = draft
                 drafts.append(draft)
-            draft.parameters.append(parameter)
+            draft.add(parameter, shape, shape.numel())
             draft.nbytes += nbytes
     return tuple(_build_bucket(draft) for draft in drafts)
 
@@ -294,11 +359,8 @@ def plan_buckets(
 def _build_bucket(draft: _BucketDraft) -> AnyBucketPlan:
     match draft.key:
         case _GatheredKey() as key:
-            parts = key.gather_group.size()
             return GatheredBucketPlan(
-                slots=_slots(
-                    draft.parameters, [_chunk_width(parameter.sharded, parts) for parameter in draft.parameters]
-                ),
+                slots=tuple(draft.slots),
                 groups=key.groups,
                 gather_group=key.gather_group,
                 replica_process_groups=key.replica_process_groups,
@@ -307,24 +369,13 @@ def _build_bucket(draft: _BucketDraft) -> AnyBucketPlan:
             )
         case _LocalKey() as key:
             return LocalBucketPlan(
-                slots=_slots(
-                    draft.parameters,
-                    [local_tensor(parameter.sharded.data).numel() for parameter in draft.parameters],
-                ),
-                groups=frozenset(group for parameter in draft.parameters for group in parameter.groups),
+                slots=tuple(draft.slots),
+                groups=frozenset(group for slot in draft.slots for group in slot.parameter.groups),
                 replica_process_groups=key.replica_process_groups,
                 grad_dtype=key.grad_dtype,
             )
         case _:
             raise ValueError(f"Unknown bucket key ({type(draft.key).__name__}).")
-
-
-def _slots(parameters: Sequence[ParameterPlan], widths: Sequence[int]) -> tuple[BucketSlot, ...]:
-    slots, offset = [], 0
-    for parameter, width in zip(parameters, widths, strict=True):
-        slots.append(BucketSlot(parameter=parameter, offset=offset, width=width))
-        offset += width
-    return tuple(slots)
 
 
 def _reduction_order(parameters: Sequence[ParameterPlan], groups: Sequence[GroupName]) -> list[ParameterPlan]:
@@ -339,43 +390,47 @@ def _reduction_order(parameters: Sequence[ParameterPlan], groups: Sequence[Group
     )
 
 
-def _check_shard(gather_group: ProcessGroup, parameter: ParameterPlan):
+def _check_shard(gather_group: ProcessGroup, parameter: ParameterPlan, shape: torch.Size):
     # The layout of the buffers follows torch.chunk, so another split would put the shards at wrong places.
-    expected = _shard_sizes(parameter.sharded, gather_group.size())[gather_group.rank()]
+    expected = _chunk_numels(shape, gather_group.size())[gather_group.rank()]
     local = local_tensor(parameter.sharded.data).numel()
     if local != expected:
         raise ValueError(
-            f"The shard of the parameter ({parameter.name}) has ({local}) elements, but torch.chunk gives "
-            f"({expected}). Distribute the parameter with distribute_tensor(), whose Shard(0) chunks follow "
-            "torch.chunk."
+            f"The shard of the parameter ({parameter.name}) has {local} elements, but torch.chunk gives "
+            f"{expected}. Place the parameter with distribute_parameters(), whose shards follow torch.chunk."
         )
 
 
-def _chunk_width(sharded: nn.Parameter, parts: int) -> int:
-    """Returns the number of elements of the padded chunk of each rank of a ``Shard(0)`` parameter.
+def _chunk_width(shape: torch.Size, parts: int) -> int:
+    """Returns the number of elements of the padded chunk of each rank of a gathered tensor.
 
     Every rank holds a padded chunk of this size, so the collectives need no uneven variants.
 
     Args:
-        sharded: The sharded parameter.
-        parts: The number of ranks of the gather dimension.
+        shape: The shape of the gathered tensor.
+        parts: The number of ranks of the gathered dimension.
 
     Returns:
         The number of elements of the chunk.
     """
-    return _shard_sizes(sharded, parts)[0]
+    return _chunk_numels(shape, parts)[0]
 
 
-def _shard_sizes(sharded: nn.Parameter, parts: int) -> list[int]:
-    """Returns the number of elements of the ``Shard(0)`` shard of each rank, without padding.
+def _chunk_numels(shape: torch.Size, parts: int) -> list[int]:
+    """Returns the number of elements of the ``torch.chunk`` chunk of dimension 0 of each rank, without padding.
 
     Args:
-        sharded: The sharded parameter.
-        parts: The number of ranks of the gather dimension.
+        shape: The shape of the gathered tensor.
+        parts: The number of ranks of the gathered dimension.
 
     Returns:
-        The number of elements of each shard, by rank.
+        The number of elements of each chunk, by rank.
     """
-    # A DTensor with Shard(0) follows torch.chunk, which returns fewer chunks than parts when the rows run out.
-    sizes = [chunk.numel() for chunk in torch.chunk(torch.empty(sharded.shape, device="meta"), parts)]
+    row = math.prod(shape[1:])
+    return [rows * row for rows in _chunk_sizes(shape[0], parts)]
+
+
+def _chunk_sizes(size: int, parts: int) -> list[int]:
+    # torch.chunk returns fewer chunks than parts when the elements run out, so the last ranks get none.
+    sizes = [len(chunk) for chunk in torch.chunk(torch.empty(size, device="meta"), parts)]
     return sizes + [0] * (parts - len(sizes))

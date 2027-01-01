@@ -9,7 +9,7 @@ from .module import (
     distribute_layers_for_pipeline_stage,
 )
 from .schedule import PipelineSchedule
-from .steps import ForwardSteps, ModuleSupportsResumableForward, run_steps
+from .steps import ForwardSteps, ModuleSupportsResumableForward, parameter_group_roots, run_steps
 from .types import (
     PipelineComputeKind,
     PipelineStepHandler,
@@ -35,5 +35,6 @@ __all__ = [
     "TensorSpec",
     "distribute_layers_for_pipeline_stage",
     "mark_parameter_group",
+    "parameter_group_roots",
     "run_steps",
 ]

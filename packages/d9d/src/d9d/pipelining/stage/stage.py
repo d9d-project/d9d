@@ -1,10 +1,10 @@
 from typing import Generic, cast
 
-import d9d_pytree as pytree
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from d9d.parallel.runtime import BoundParameters
 from d9d.pipelining.api import (
     ModuleSupportsPipelining,
     PipelineStageInfo,
@@ -133,7 +133,6 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         if has_backward:
             self._backward_comp = BackwardComputeHandler(
                 stage_index=self._info.current_stage,
-                module=self._module,
                 has_input_peer=not self._info.is_current_stage_first,
             )
             self._backward_receiver = self._make_receiver(
@@ -322,6 +321,7 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         microbatch_index: int,
         pipeline_inputs: TPipelineInput,
         pipeline_shared: TSharedInput,
+        parameters: BoundParameters,
     ):
         """Runs the forward pass for one microbatch.
 
@@ -332,6 +332,7 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
             microbatch_index: The microbatch index.
             pipeline_inputs: The ``PipelineInput`` of the microbatch. Only the first stage uses it.
             pipeline_shared: The ``SharedInput`` passed to every stage.
+            parameters: The bound parameters, with the module of the stage registered.
 
         Raises:
             ValueError: If the stage is not configured.
@@ -343,17 +344,31 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         else:
             inputs = self._forward_receiver.pop_inputs(microbatch_index)
 
-        self._forward_comp.run(microbatch_index=microbatch_index, inputs=inputs, shared=pipeline_shared)
+        self._forward_comp.run(
+            microbatch_index=microbatch_index,
+            inputs=inputs,
+            shared=pipeline_shared,
+            binding=parameters.module(self._module),
+        )
 
-    def backward_one_chunk(self, microbatch_index: int, loss: torch.Tensor | None = None, full_backward: bool = True):
+    def backward_one_chunk(
+        self,
+        microbatch_index: int,
+        full_backward: bool,
+        final: bool,
+        parameters: BoundParameters,
+        loss: torch.Tensor | None = None,
+    ):
         """Runs the backward pass for one microbatch.
 
         Args:
             microbatch_index: The microbatch index.
+            full_backward: Whether the pass computes the weight gradients too. If ``False``, it computes only the input
+                gradients, and ``backward_weight_one_chunk()`` computes the weight gradients later.
+            final: Whether no later pass of the stage writes weight gradients in the step. It matters only with
+                ``full_backward``.
+            parameters: The bound parameters, with the module of the stage registered.
             loss: The loss tensor. Only the last stage uses it, and there it must be set.
-            full_backward: If ``True``, computes gradients for the inputs and the weights. If
-                ``False``, computes only the input gradients; ``backward_weight_one_chunk`` computes
-                the weight gradients later.
 
         Raises:
             ValueError: If the stage is not configured for backward passes, or if ``loss`` is
@@ -362,7 +377,8 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         self._require_configured()
         backward_comp = self._require_backward()
 
-        inputs, fwd_outputs = self._forward_comp.pop_inputs_outputs(microbatch_index)
+        forward = self._forward_comp.pop(microbatch_index)
+        binding = parameters.module(self._module)
 
         seed: BackwardSeed[TStageTransfer]
         if self._backward_receiver is None:
@@ -372,29 +388,35 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
             seed = BackwardSeedLoss(loss=loss)
         else:
             seed = BackwardSeedTransfer(
-                outputs=cast(TStageTransfer, fwd_outputs),
+                outputs=forward.outputs,
                 output_grads=self._backward_receiver.pop_inputs(microbatch_index),
             )
 
         if full_backward:
-            backward_comp.backward_full(microbatch_index=microbatch_index, inputs=inputs, seed=seed)
+            backward_comp.backward_full(
+                microbatch_index=microbatch_index,
+                graph=forward.graph,
+                seed=seed,
+                binding=binding,
+                final=final,
+            )
         else:
-            backward_comp.backward_input(microbatch_index=microbatch_index, inputs=inputs, seed=seed)
+            backward_comp.backward_input(
+                microbatch_index=microbatch_index,
+                graph=forward.graph,
+                seed=seed,
+                binding=binding,
+            )
 
-        # The last stage no longer needs its outputs for the backward pass. Detaching them frees the
-        # autograd graph early. Views cannot be detached in place. Mirrors torch/distributed/pipelining/stage.py.
-        if self._info.is_current_stage_last and not self._info.is_current_stage_first:
-            for t in pytree.tree_leaves(fwd_outputs):
-                if not t._is_view():  # ruff: ignore[private-member-access] - PyTorch has no public check for views
-                    t.detach_()
-
-    def backward_weight_one_chunk(self, microbatch_index: int):
+    def backward_weight_one_chunk(self, microbatch_index: int, final: bool, parameters: BoundParameters):
         """Runs the deferred weight backward for one microbatch.
 
         ``backward_one_chunk(..., full_backward=False)`` must run first for this microbatch.
 
         Args:
             microbatch_index: The microbatch index.
+            final: Whether no later pass of the stage writes weight gradients in the step.
+            parameters: The bound parameters, with the module of the stage registered.
 
         Raises:
             ValueError: If the stage is not configured for backward passes.
@@ -402,11 +424,15 @@ class PipelineStage(Generic[TPipelineInput, TStageTransfer, TSharedInput, TPipel
         self._require_configured()
         backward_comp = self._require_backward()
 
-        backward_comp.backward_weight(microbatch_index=microbatch_index)
+        backward_comp.backward_weight(
+            microbatch_index=microbatch_index, binding=parameters.module(self._module), final=final
+        )
 
     def reset(self):
-        """Releases the forward cache and live receive buffers of this stage."""
+        """Releases the forward and backward caches and live receive buffers of this stage."""
         self._forward_comp.reset()
+        if self._backward_comp is not None:
+            self._backward_comp.reset()
         if self._forward_receiver is not None:
             self._forward_receiver.reset()
         if self._backward_receiver is not None:

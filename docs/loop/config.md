@@ -110,7 +110,7 @@ You can leave out the fields and sections that have defaults. An unknown key fai
     options:
       heading_level: 4
 
-::: d9d.loop.config.GradientManagerConfig
+::: d9d.loop.config.GradientsConfig
     options:
       heading_level: 4
 

@@ -3,7 +3,6 @@ from .distributed import (
     check_grad_distance_all_local_dist,
     copy_params_local_to_dist,
     microbatch_slice,
-    sync_grads_manually,
 )
 from .seed import torch_seed
 from .state import assert_mapped_gradients_close, clone_module_weights
@@ -23,6 +22,5 @@ __all__ = [
     "grad_tolerance_for",
     "microbatch_slice",
     "sdpa_tolerance_for",
-    "sync_grads_manually",
     "torch_seed",
 ]

@@ -1,10 +1,16 @@
 import pytest
 import torch
 from d9d.offload import offload_tensor, onload_tensor
-from d9d.parallel.runtime import BackwardKind
+from d9d.parallel.runtime import ParameterRuntime
 from torch import nn
 
-from d9d_dev.parallel.runtime.helpers import MESHES, entered, forward_pass, make_runtime, place_hsdp, run_one_region
+from d9d_dev.parallel.runtime.helpers import (
+    MESHES,
+    TRAINING,
+    forward_pass,
+    place_hsdp,
+    run_one_region,
+)
 
 _INPUTS = (1, 16)
 
@@ -15,7 +21,7 @@ def _forward(bound, model, training):
         for index, layer in enumerate(model):
             # A graph per region, so that the backward pass can run region by region.
             region_inputs = hidden.detach().requires_grad_(training and index > 0)
-            with entered(forward.enter(layer)):
+            with forward.enter(layer):
                 hidden = layer(region_inputs)
             regions.append((region_inputs, hidden))
     return regions
@@ -45,7 +51,7 @@ def _after_failed_pass(runtime, bound, model, training):
     with (
         pytest.raises(RuntimeError, match="Injected"),
         forward_pass(bound.module(model)) as forward,
-        entered(forward.enter(model[0])),
+        forward.enter(model[0]),
     ):
         raise RuntimeError("Injected failure.")
     _write_weights(model)
@@ -71,10 +77,10 @@ def _before_zero_grad(runtime, bound, model, training):
 def _after_wait(runtime, bound, model, training):
     with torch.set_grad_enabled(training):
         regions = _forward(bound, model, training)
-        backward = bound.module(model).start_backward(BackwardKind.final)
+        backward = bound.module(model).start_backward(final=True)
         grad = torch.ones_like(regions[-1][1])
         for region_inputs, outputs in reversed(regions):
-            with entered(backward.enter()):
+            with backward.enter():
                 if training:
                     torch.autograd.backward(outputs, grad)
             grad = region_inputs.grad
@@ -95,7 +101,7 @@ def test_groups_read_new_sharded_weights(dist_ctx_factory, mesh, training, trigg
     # Two groups, so that the first region prefetches the weights of the second one.
     model = nn.Sequential(nn.Linear(16, 16, bias=False, device="cuda"), nn.Linear(16, 17, bias=False, device="cuda"))
     place_hsdp(model, dist_ctx_factory(mesh))
-    runtime = make_runtime(training=training)
+    runtime = ParameterRuntime(gradients=TRAINING if training else None)
     runtime.register(model, [model[0], model[1]])
     bound = runtime.bind()
     try:
@@ -157,7 +163,7 @@ def _alias_group():
 def test_one_parameter_has_one_unsharded_parameter(build):
     model, roots, uses = build()
     originals = {id(param): param for param in model.parameters()}
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, roots)
     with runtime.bind() as bound:
         # The optimizer writes the sharded parameter, and every group that uses it must see the write.
@@ -165,10 +171,12 @@ def test_one_parameter_has_one_unsharded_parameter(build):
             param.data.fill_(2)
         with forward_pass(bound.module(model)) as forward:
             for root, owners in uses:
-                with entered(forward.enter(root)):
+                region = forward.enter(root)
+                with region:
                     param, *others = owners()
                     # The region computes with the unsharded parameter, which every owner holds.
                     assert id(param) not in originals
+                    assert any(param is unsharded for unsharded in region.unsharded_parameters)
                     assert all(other is param for other in others)
                     assert torch.equal(param, torch.full_like(param, 2))
         assert {id(param): param for param in model.parameters()} == originals
@@ -179,12 +187,11 @@ def test_one_parameter_has_one_unsharded_parameter(build):
 def test_close_frees_what_bind_allocated(dist_ctx_factory, mesh):
     model = nn.Linear(1024, 1024, device="cuda")
     place_hsdp(model, dist_ctx_factory(mesh))
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     allocated = torch.cuda.memory_allocated()
     for _ in range(3):
         with runtime.bind() as bound:
-            bound.zero_grad()
             run_one_region(bound, model, lambda: model(torch.ones(2, 1024, device="cuda")).sum().backward())
         assert torch.cuda.memory_allocated() == allocated
 
@@ -194,15 +201,14 @@ def test_close_frees_what_bind_allocated(dist_ctx_factory, mesh):
 def test_backward_pass_frees_its_gradient_buffers(dist_ctx_factory, mesh):
     model = nn.Linear(1024, 1024, device="cuda")
     place_hsdp(model, dist_ctx_factory(mesh))
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, [])
     with runtime.bind() as bound:
-        bound.zero_grad()
         binding = bound.module(model)
-        with forward_pass(binding) as forward, entered(forward.enter(model)):
+        with forward_pass(binding) as forward, forward.enter(model):
             pass
         allocated = torch.cuda.memory_allocated()
-        # The forward passes that follow an intermediate pass, e.g. in 1F1B, must not keep its gradient buffers.
-        with entered(binding.start_backward(BackwardKind.intermediate).enter()):
+        # The forward passes that follow a pass that is not final, e.g. in 1F1B, must not keep its gradient buffers.
+        with binding.start_backward(final=False).enter():
             model(torch.ones(2, 1024, device="cuda")).sum().backward()
         assert torch.cuda.memory_allocated() == allocated

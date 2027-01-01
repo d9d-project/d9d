@@ -61,8 +61,8 @@ trainer:
     num_to_keep: 1
   gradient_clipping:
     max_norm: 1.0
-  gradient_manager:
-    grad_dtype: float32
+  gradients:
+    dtype: float32
   timeout:
     init_timeout: 1800
     step_timeout: 300

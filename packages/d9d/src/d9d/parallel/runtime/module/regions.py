@@ -1,5 +1,6 @@
 from collections.abc import Callable
-from enum import StrEnum
+from types import TracebackType
+from typing import Self
 
 from torch import nn
 
@@ -7,32 +8,35 @@ from .bound_module import BoundModule, RegionPlan
 from .group import BoundGroup
 
 
-class BackwardKind(StrEnum):
-    """The kind of a backward pass of a module.
+class Region:
+    """A region that a pass entered: its modules hold the unsharded weights of its group until ``exit()``.
 
-    Attributes:
-        inputs: A pass that writes no weight gradients, e.g. the input pass of a split backward pass. It reduces
-            nothing.
-        intermediate: A pass that writes weight gradients and is not the last one of the step.
-        final: The last pass of the step that writes weight gradients. It also sums the gradients across replicas.
+    As a context manager, it exits at the end of the block, with the error of the block if it raises.
     """
 
-    inputs = "inputs"
-    intermediate = "intermediate"
-    final = "final"
-
-
-class Region:
-    """A region that a pass entered: its modules hold the unsharded weights of its group until ``exit()``."""
-
-    def __init__(self, on_exit: Callable[[BaseException | None], None]):
+    def __init__(self, on_exit: Callable[[BaseException | None], None], group: BoundGroup | None):
         """Constructs the ``Region`` object.
 
         Args:
             on_exit: The work of the pass after the region, which gets the error of the region or ``None``.
+            group: The group of the region, or ``None`` for a region without a group.
         """
         self._on_exit = on_exit
+        self._group = group
         self._open = True
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ):
+        self.exit(exc_value)
+
+    @property
+    def unsharded_parameters(self) -> tuple[nn.Parameter, ...]:
+        """The unsharded parameters of the group of the region, which its modules hold until ``exit()``."""
+        return () if self._group is None else tuple(handle.unsharded for handle in self._group.handles)
 
     def exit(self, error: BaseException | None = None):
         """Leaves the region. Call it also when the code of the region raises.
@@ -112,7 +116,7 @@ class ForwardPass:
             self._fail()
             raise
         self._order.append(group)
-        return Region(lambda error: self._exit(group, error))
+        return Region(lambda error: self._exit(group, error), group)
 
     def _exit(self, group: BoundGroup | None, error: BaseException | None):
         # After close(), the modules belong to the next bind.
@@ -175,12 +179,13 @@ class BackwardPass:
     same time reduce them once, after the last of them.
     """
 
-    def __init__(self, bound: BoundModule, kind: BackwardKind):
+    def __init__(self, bound: BoundModule, writes: bool, final: bool):
         """Constructs the ``BackwardPass`` object.
 
         Args:
             bound: The bound module.
-            kind: The kind of the pass.
+            writes: Whether the pass writes weight gradients.
+            final: Whether no later pass of the step writes weight gradients. It matters only with ``writes``.
 
         Raises:
             ValueError: If the bound parameters are closed, or if no forward pass recorded the order.
@@ -193,8 +198,8 @@ class BackwardPass:
             )
         self._bound = bound
         self._regions = regions
-        self._kind = kind
-        self._writes = kind is not BackwardKind.inputs
+        self._writes = writes
+        self._final = final
         self._state = bound.weights.begin_pass()
         # The regions run in reverse order, each once: a skipped region would leave a gradient buffer without memory,
         # and a region out of order would reduce gradients that are not complete yet.
@@ -218,12 +223,12 @@ class BackwardPass:
         if self._failed:
             raise ValueError(
                 f"A region of this backward pass of the module ({self._bound.name}) raised. Call zero_grad() and "
-                "start a new pass with start_backward()."
+                "start a new pass with start_backward() or start_backward_input()."
             )
         if self._next_index < 0:
             raise ValueError(
                 f"The backward pass of the module ({self._bound.name}) already ran all its regions. Start the next "
-                "pass with start_backward()."
+                "pass with start_backward() or start_backward_input()."
             )
         self._bound.require_open()
         self._bound.weights.require_running(self._state)
@@ -233,7 +238,7 @@ class BackwardPass:
         except BaseException:
             self._fail()
             raise
-        return Region(lambda error: self._exit(index, error))
+        return Region(lambda error: self._exit(index, error), self._regions[index].group)
 
     def _enter(self, index: int):
         region = self._regions[index]
@@ -258,7 +263,7 @@ class BackwardPass:
         try:
             if self._writes:
                 for reduction in region.to_reduce:
-                    self._bound.gradients.close_bucket(reduction, self._kind is BackwardKind.final)
+                    self._bound.gradients.close_bucket(reduction, self._final)
             elif region.group is not None:
                 self._bound.gradients.require_no_stray(region.group.handles)
         except BaseException:

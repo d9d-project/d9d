@@ -17,8 +17,8 @@ from ..event.catalogue.train import (
     EventSleepContext,
 )
 from ..sleep import DEFAULT_SLEEP_TAGS, SleepTag
-from .gradient_manager import GradientManager
 from .model_stage_factory import TrackedModules
+from .parameter_binding import ParameterBinding
 
 
 class TrainSleeper:
@@ -34,7 +34,7 @@ class TrainSleeper:
         dist_context: DistributedContext,
         tracked_modules: TrackedModules,
         optimizer: OptimizerProtocol,
-        gradient_manager: GradientManager,
+        parameter_binding: ParameterBinding,
         event_bus: EventBus,
     ):
         """Constructs the ``TrainSleeper`` object.
@@ -43,13 +43,13 @@ class TrainSleeper:
             dist_context: The distributed context.
             tracked_modules: Container of model parameters and buffers to offload.
             optimizer: The optimizer whose state is offloaded.
-            gradient_manager: The gradient manager whose GPU buffers are released.
+            parameter_binding: The parameter binding, whose gradient and weight buffers are released.
             event_bus: The event bus used to emit the sleep/wake lifecycle events.
         """
         self._dist_context = dist_context
         self._tracked_modules = tracked_modules
         self._optimizer = optimizer
-        self._gradient_manager = gradient_manager
+        self._parameter_binding = parameter_binding
         self._event_bus = event_bus
 
     def sleep(self, tags: Iterable[SleepTag] = DEFAULT_SLEEP_TAGS) -> None:
@@ -64,7 +64,7 @@ class TrainSleeper:
 
         Raises:
             NotImplementedError: If ``SleepTag.COMMS`` is requested. It is not implemented yet.
-            RuntimeError: If called during an in-flight gradient accumulation.
+            RuntimeError: If a step holds gradients.
         """
         with record_function("Sleep"):
             requested = frozenset(tags)
@@ -75,18 +75,16 @@ class TrainSleeper:
             if SleepTag.TENSOR_STATES not in requested or self.is_sleeping(SleepTag.TENSOR_STATES):
                 return
 
-            if self._gradient_manager.has_in_flight_gradients:
-                raise RuntimeError(
-                    "Trainer.sleep() was called during an in-flight gradient accumulation. "
-                    "Call it only between steps, e.g. from an EVENT_TRAIN_STEP_POST handler."
-                )
+            # Before the events, so that a sleep in the middle of a step leaves the handlers alone.
+            self._parameter_binding.require_between_steps()
 
             event_context = EventSleepContext(tags=requested)
             self._event_bus.trigger(EVENT_TRAIN_SLEEP_PRE, event_context)
             self._dist_context.wait_world()
 
             offload_context = OffloadContext(device=self._dist_context.current_device, pin_memory=False)
-            self._gradient_manager.offload(offload_context)
+            # The runtime releases its buffers first and binds last, after the modules are back.
+            self._parameter_binding.offload(offload_context)
             cast(Offloadable, self._optimizer).offload(offload_context)
             self._tracked_modules.offload(offload_context)
 
@@ -124,7 +122,7 @@ class TrainSleeper:
             onload_context = OnloadContext(device=self._dist_context.current_device)
             self._tracked_modules.onload(onload_context)
             cast(Offloadable, self._optimizer).onload(onload_context)
-            self._gradient_manager.onload(onload_context)
+            self._parameter_binding.onload(onload_context)
 
             self._dist_context.wait_world()
             self._event_bus.trigger(EVENT_TRAIN_WAKE_POST, event_context)

@@ -10,14 +10,15 @@ from d9d.optim import LRSchedulerProtocol, OptimizerProtocol
 from d9d.rng import SeedScope
 
 from .component import (
+    GradientAccumulator,
     GradientClipper,
-    GradientManager,
     InferenceTaskOperator,
     JobLogger,
     JobProfiler,
     JobSchedule,
     ManualGarbageCollector,
     ModelStageExporter,
+    ParameterBinding,
     StateCheckpointer,
     TimeoutManager,
     TrackedModules,
@@ -42,6 +43,7 @@ class JobState(Stateful):
         checkpointer: Component responsible for saving and loading execution states.
         profiler: Component for performance profiling.
         tracked_modules: Container holding the model (or model parts) being executed.
+        parameter_binding: The parameter binding of the model stages, whose bound parameters the passes run on.
         microbatch_pack_stream: The microbatch pack stream feeding the loop.
         timeout_manager: Component for checking and refreshing distributed timeouts.
     """
@@ -55,6 +57,7 @@ class JobState(Stateful):
     profiler: JobProfiler
 
     tracked_modules: TrackedModules
+    parameter_binding: ParameterBinding
 
     microbatch_pack_stream: DevicePackStream
 
@@ -77,11 +80,11 @@ class JobState(Stateful):
 class TrainJobState(JobState):
     """Container for the state of a training job.
 
-    Extends ``JobState`` with training components, such as the optimizer and the gradient manager.
+    Extends ``JobState`` with training components, such as the optimizer and the gradient accumulator.
 
     Attributes:
         task: The specific training task logic definition.
-        gradient_manager: Component handling gradient synchronization.
+        gradient_accumulator: The gradient accumulation of the step.
         metrics: Container for aggregating training metrics.
         task_operator: Executor for running forward and backward passes.
         logger: Component for logging metrics and system status.
@@ -93,7 +96,7 @@ class TrainJobState(JobState):
     """
 
     task: TrainTask
-    gradient_manager: GradientManager
+    gradient_accumulator: GradientAccumulator
     metrics: ComposeMetric
     task_operator: TrainTaskOperator
 

@@ -1,11 +1,14 @@
+import math
+
 import pytest
 import torch
 from d9d.dist_context import DENSE_DOMAIN, DenseDim, DenseDomainConfig, DeviceMeshParameters
-from d9d.parallel.runtime import BackwardKind, GradientBuckets, ParameterRuntime
+from d9d.parallel import distribute_parameters
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
 from torch import nn
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 
-from d9d_dev.parallel.runtime.helpers import entered, forward_pass, make_runtime, run_one_region
+from d9d_dev.parallel.runtime.helpers import TRAINING, forward_pass, run_one_region
 
 
 def _parameters():
@@ -23,7 +26,7 @@ def _backward(parameters, use_optional):
 
 @pytest.mark.local
 def test_wait_finishes_each_step_once():
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     parameters = _parameters()
     calls = []
 
@@ -55,7 +58,7 @@ def test_wait_finishes_each_step_once():
 
 @pytest.mark.local
 def test_failed_hook_finishes_the_step():
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     parameters = _parameters()
     calls = []
 
@@ -72,7 +75,6 @@ def test_failed_hook_finishes_the_step():
     runtime.register(parameters, [])
 
     with runtime.bind() as bound:
-        bound.zero_grad()
         with pytest.raises(RuntimeError, match="Injected hook failure"):
             run_one_region(bound, parameters, lambda: _backward(parameters, use_optional=False))
         # A retry must not run the first hook again.
@@ -88,28 +90,27 @@ def test_failed_hook_finishes_the_step():
 
 @pytest.mark.local
 def test_wait_preconditions_can_be_corrected():
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     parameters = _parameters()
     runtime.register(parameters, [])
 
     with runtime.bind() as bound:
-        bound.zero_grad()
         binding = bound.module(parameters)
         # A backward pass inside the forward pass writes gradients outside the regions of a backward pass.
-        with forward_pass(binding) as forward, entered(forward.enter(parameters)):
+        with forward_pass(binding) as forward, forward.enter(parameters):
             _backward(parameters, use_optional=False)
         with pytest.raises(ValueError, match=r"wrote the gradients of the parameters \(\['used'\]\)"):
             bound.wait()
 
         # A pass that writes no weight gradients reduces nothing.
         bound.zero_grad()
-        with entered(binding.start_backward(BackwardKind.inputs).enter()):
+        with binding.start_backward_input().enter():
             pass
         with pytest.raises(ValueError, match="did not reduce the parameter groups"):
             bound.wait()
 
         bound.zero_grad()
-        with entered(binding.start_backward(BackwardKind.final).enter()):
+        with binding.start_backward(final=True).enter():
             _backward(parameters, use_optional=False)
         expected = parameters["used"].grad
         parameters["used"].grad = torch.empty_like(expected)
@@ -131,7 +132,7 @@ class _Groups(nn.Module):
 def _forward(bound, model, roots):
     with forward_pass(bound.module(model)) as forward:
         for root in roots:
-            with entered(forward.enter(root)):
+            with forward.enter(root):
                 pass
 
 
@@ -142,9 +143,9 @@ def _change_order(runtime, bound, model):
 
 def _step(bound, model):
     _forward(bound, model, (model, model.first, model.second))
-    backward = bound.module(model).start_backward(BackwardKind.final)
+    backward = bound.module(model).start_backward(final=True)
     for _ in range(3):
-        with entered(backward.enter()):
+        with backward.enter():
             pass
     return backward
 
@@ -171,9 +172,9 @@ def _exit_twice(runtime, bound, model):
 
 def _wait_after_failed_backward(runtime, bound, model):
     _forward(bound, model, (None, model, model.first, model.second))
-    backward = bound.module(model).start_backward(BackwardKind.final)
+    backward = bound.module(model).start_backward(final=True)
     for _ in range(3):
-        with entered(backward.enter()):
+        with backward.enter():
             pass
     # The pass already reduced every bucket when its last region, which has no group, raises.
     backward.enter().exit(RuntimeError("Injected failure."))
@@ -200,10 +201,10 @@ def _enter_after_finish(runtime, bound, model):
     forward.enter(model)
 
 
-def _weights_in_inputs_pass(runtime, bound, model):
+def _weights_in_input_pass(runtime, bound, model):
     _forward(bound, model, (model, model.first, model.second))
     # The first region of the backward pass is the last one of the forward pass.
-    with entered(bound.module(model).start_backward(BackwardKind.inputs).enter()):
+    with bound.module(model).start_backward_input().enter():
         model.second(torch.ones(1, 4, device="cuda")).sum().backward()
 
 
@@ -217,7 +218,7 @@ def _hook_drops_the_gradient(runtime, bound, model):
 
 
 def _region_after_the_last(runtime, bound, model):
-    with entered(_step(bound, model).enter()):
+    with _step(bound, model).enter():
         pass
 
 
@@ -269,7 +270,7 @@ def _step_after_close(runtime, bound, model):
     ("call", "match"),
     [
         pytest.param(
-            lambda runtime, bound, model: ParameterRuntime(gather_dims=(), gradients=GradientBuckets(local_size_mib=0)),
+            lambda runtime, bound, model: ParameterRuntime(gradients=GradientBuckets(local_size_mib=0)),
             r"local_size_mib \(0\) must be positive",
             id="bucket_size",
         ),
@@ -295,7 +296,7 @@ def _step_after_close(runtime, bound, model):
             id="changed_order",
         ),
         pytest.param(
-            lambda runtime, bound, model: bound.module(model).start_backward(BackwardKind.final),
+            lambda runtime, bound, model: bound.module(model).start_backward(final=True),
             r"no recorded order",
             id="backward_before_forward",
         ),
@@ -308,9 +309,9 @@ def _step_after_close(runtime, bound, model):
         pytest.param(_finish_after_failed_region, r"Pass its error to finish\(\)", id="finish_after_failure"),
         pytest.param(_enter_after_finish, r"This pass of the module \(_Groups #0\) ended", id="enter_after_finish"),
         pytest.param(
-            _weights_in_inputs_pass,
+            _weights_in_input_pass,
             r"wrote the gradients of the parameters \(\['second.weight', 'second.bias'\]\)",
-            id="weights_in_inputs_pass",
+            id="weights_in_input_pass",
         ),
         pytest.param(_second_final_pass, r"already reduced the gradients", id="second_final_pass"),
         pytest.param(
@@ -360,51 +361,189 @@ def _step_after_close(runtime, bound, model):
     ],
 )
 def test_runtime_rejects_misuse(call, match):
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     model = _Groups()
     runtime.register(model, [model.first, model.second])
     with runtime.bind() as bound, pytest.raises(ValueError, match=match):
         call(runtime, bound, model)
 
 
-def _uneven_shard(mesh):
-    # Rank 0 holds 3 rows and rank 1 one row, while torch.chunk gives every rank 2 rows.
-    rows = {0: 3, 1: 1}.get(mesh.get_local_rank(), 2)
-    local = torch.zeros(rows, 16, device="cuda")
-    return DTensor.from_local(local, mesh, (Shard(0),), shape=torch.Size((16, 16)), stride=(16, 1))
+def _uneven_shard(dist_ctx):
+    model = _place(dist_ctx, (DenseDim.DP_CP_SHARD,), [Shard(0)], [Replicate()], [Partial()])
+    # Rank 0 holds 3 rows and rank 1 one row, while torch.chunk gives each of the 2 ranks 8 rows.
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD]
+    local = torch.zeros({0: 3, 1: 1}[mesh.get_local_rank()], 16, device="cuda")
+    model.weight = nn.Parameter(
+        DTensor.from_local(local, mesh, (Shard(0),), shape=torch.Size((16, 16)), stride=(16, 1))
+    )
+    return model
+
+
+def _swapped(dist_ctx):
+    model = _place(dist_ctx, (DenseDim.DP_CP_SHARD,), [Replicate()], [Replicate()], [Partial()])
+    # The new parameter has the name, and so the region placements, of the placed one.
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD]
+    model.weight = nn.Parameter(distribute_tensor(torch.zeros(16, 16, device="cuda"), mesh, (Shard(1),)))
+    return model
+
+
+def _nested_shards(dist_ctx):
+    dims = (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD)
+    model = _place(dist_ctx, dims, [Shard(0), Shard(0)], [Replicate(), Shard(0)], [Partial(), Shard(0)])
+    # DTensor nests a plain Shard(0) of the gathered dimension first, so its gather does not give the rows of a region.
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[dims]
+    model.weight = nn.Parameter(distribute_tensor(torch.zeros(16, 16, device="cuda"), mesh, (Shard(0), Shard(0))))
+    return model
+
+
+def _conflicting_ties(dist_ctx):
+    model = nn.Module()
+    model.first = _place(dist_ctx, (DenseDim.DP_REPLICATE,), [Replicate()], [Replicate()], [Partial()])
+    model.second = _place(dist_ctx, (DenseDim.DP_REPLICATE,), [Replicate()], [Replicate()], [Replicate()])
+    # A tie after the placement: the two modules mark the parameter differently.
+    model.second.weight = model.first.weight
+    return model
+
+
+def _plain_after_placement(dist_ctx):
+    model = _place(dist_ctx, (DenseDim.DP_REPLICATE,), [Replicate()], [Replicate()], [Partial()])
+    model.weight = nn.Parameter(torch.zeros(16, 16, device="cuda"))
+    return model
+
+
+def _undeclared(dist_ctx):
+    model = nn.Module()
+    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD]
+    model.weight = nn.Parameter(distribute_tensor(torch.zeros(16, 16, device="cuda"), mesh, (Shard(0),)))
+    return model
 
 
 @pytest.mark.distributed
 @pytest.mark.parametrize(
-    ("shard", "match"),
+    ("build", "match"),
     [
+        pytest.param(_uneven_shard, r"but torch.chunk gives", id="not_torch_chunk"),
         pytest.param(
-            lambda dist_ctx: _distribute(dist_ctx, (DenseDim.DP_CP_SHARD,), (Shard(1),)),
-            r"cannot gather",
-            id="not_shard_0",
+            _swapped,
+            r"placement \(Shard\(dim=1\)\), the compute placement \(Replicate\(\)\) and the compute gradient placement",
+            id="swapped_parameter",
         ),
+        pytest.param(_undeclared, r"parameter \(weight\) has no region placements", id="undeclared"),
         pytest.param(
-            lambda dist_ctx: _distribute(dist_ctx, (DenseDim.DP_REPLICATE, DenseDim.DP_CP_SHARD), (Shard(0), Shard(0))),
-            r"along a gather dimension and along another mesh dimension",
-            id="gather_and_other_dimension",
+            _nested_shards,
+            r"placements \(\[Shard\(dim=0\), Shard\(dim=0\)\]\) of the parameter \(weight\) do not nest its shards",
+            id="nested_shards",
         ),
-        pytest.param(
-            lambda dist_ctx: _uneven_shard(dist_ctx.mesh_for(DENSE_DOMAIN)[DenseDim.DP_CP_SHARD]),
-            r"but torch.chunk gives",
-            id="not_torch_chunk",
-        ),
+        pytest.param(_conflicting_ties, r"hold the parameter \(first.weight\) mark different", id="conflicting_ties"),
+        pytest.param(_plain_after_placement, r"parameter \(weight\) is not a DTensor, but", id="plain_after_placement"),
     ],
 )
-def test_bind_rejects_shards_that_it_cannot_gather(dist_ctx_factory, shard, match):
-    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=4)))
-    model = nn.Module()
-    model.weight = nn.Parameter(shard(dist_ctx))
-    runtime = make_runtime()
-    runtime.register(model, [])
+def test_bind_rejects_unsupported_placements(dist_ctx_factory, build, match):
+    dist_ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, dense=DenseDomainConfig(data_parallel_shard=2)))
+    runtime = ParameterRuntime(gradients=TRAINING)
+    runtime.register(build(dist_ctx), [])
     with pytest.raises(ValueError, match=match):
         runtime.bind()
 
 
-def _distribute(dist_ctx, dims, placements):
-    mesh = dist_ctx.mesh_for(DENSE_DOMAIN)[dims]
-    return distribute_tensor(torch.zeros(16, 16, device="cuda"), mesh, placements)
+@pytest.mark.distributed
+@pytest.mark.parametrize(
+    ("dims", "placements", "compute_placements", "compute_grad_placements", "reduced"),
+    [
+        # Tensor parallelism without sequence parallelism: the tensor-parallel ranks compute the same gradients.
+        (
+            (DenseDim.DP_REPLICATE, DenseDim.TP),
+            [Replicate(), Replicate()],
+            [Replicate(), Replicate()],
+            [Partial(), Replicate()],
+            (DenseDim.DP_REPLICATE,),
+        ),
+        # With sequence parallelism, each tensor-parallel rank computes the part of its own tokens.
+        (
+            (DenseDim.DP_REPLICATE, DenseDim.TP),
+            [Replicate(), Replicate()],
+            [Replicate(), Replicate()],
+            [Partial(), Partial()],
+            (DenseDim.DP_REPLICATE, DenseDim.TP),
+        ),
+        # A kept shard with a negative dimension, which distribute_tensor() normalizes.
+        (
+            (DenseDim.DP_REPLICATE, DenseDim.TP),
+            [Replicate(), Shard(-1)],
+            [Replicate(), Shard(-1)],
+            [Partial(), Shard(-1)],
+            (DenseDim.DP_REPLICATE,),
+        ),
+        # A gathered shard with a negative dimension, which distribute_tensor() normalizes to Shard(0).
+        (
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(-2), Replicate()],
+            [Replicate(), Replicate()],
+            [Partial(), Replicate()],
+            (DenseDim.DP_CP_SHARD,),
+        ),
+        # FSDP gathers the weight, and sequence parallelism sums its gradients along tp.
+        (
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+            [Shard(0), Replicate()],
+            [Replicate(), Replicate()],
+            [Partial(), Partial()],
+            (DenseDim.DP_CP_SHARD, DenseDim.TP),
+        ),
+    ],
+    ids=[
+        "same_gradients",
+        "partial_gradients",
+        "kept_negative_shard",
+        "gathered_negative_shard",
+        "gathered_and_partial",
+    ],
+)
+def test_bind_reduces_the_dimensions_with_partial_gradients(
+    dist_ctx_factory, dims, placements, compute_placements, compute_grad_placements, reduced
+):
+    dist_ctx = dist_ctx_factory(
+        DeviceMeshParameters(data_parallel=4, tensor_parallel=2, dense=DenseDomainConfig(data_parallel_shard=2))
+    )
+    model = _place(dist_ctx, dims, placements, compute_placements, compute_grad_placements)
+    runtime = ParameterRuntime(gradients=TRAINING)
+    runtime.register(model, [])
+    with runtime.bind() as bound:
+        run_one_region(bound, model, lambda: model.weight.sum().backward())
+        ranks = math.prod(dist_ctx.dim_size(DENSE_DOMAIN, dim) for dim in reduced)
+        local = model.weight.grad.to_local()
+        torch.testing.assert_close(local, torch.full_like(local, float(ranks)))
+
+
+def _place(dist_ctx, dims, placements, compute_placements, compute_grad_placements):
+    model = nn.Module()
+    model.weight = nn.Parameter(torch.zeros(16, 16, device="cuda"))
+    distribute_parameters(
+        model,
+        dist_ctx.mesh_for(DENSE_DOMAIN)[dims],
+        placements,
+        compute_placements=compute_placements,
+        compute_grad_placements=compute_grad_placements,
+    )
+    return model
+
+
+@pytest.mark.local
+def test_gradients_written_follows_the_passes_that_write_gradients():
+    module = nn.Linear(4, 4, device="cuda")
+    runtime = ParameterRuntime(gradients=TRAINING)
+    runtime.register(module, [])
+    inputs = torch.ones(2, 4, device="cuda", requires_grad=True)
+    with runtime.bind() as bound:
+        binding = bound.module(module)
+        with forward_pass(binding) as forward, forward.enter(module):
+            pass
+        # An input pass writes no gradients.
+        with binding.start_backward_input().enter():
+            torch.autograd.grad(module(inputs).sum(), inputs)
+        assert not bound.gradients_written
+
+        run_one_region(bound, module, lambda: module(inputs).sum().backward())
+        assert bound.gradients_written
+        bound.zero_grad()
+        assert not bound.gradients_written

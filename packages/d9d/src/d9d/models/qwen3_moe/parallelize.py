@@ -11,8 +11,8 @@ from .model import Qwen3MoEModel
 def parallelize_qwen3_moe_model(dist_context: DistributedContext, model: Qwen3MoEModel, stage: PipelineStageInfo):
     """Parallelizes a Qwen3 MoE backbone within one pipeline stage.
 
-    Applies Hybrid Sharded Data Parallel (HSDP) to the embeddings, norms and attention modules,
-    and expert parallelism to the MoE layers. Tensor parallelism and context parallelism are not
+    Applies Hybrid Sharded Data Parallel (HSDP) to the embeddings, norms, attention modules, routers and shared
+    experts, and expert parallelism to the experts. Tensor parallelism and context parallelism are not
     supported yet.
 
     Args:
@@ -44,6 +44,9 @@ def parallelize_qwen3_moe_model(dist_context: DistributedContext, model: Qwen3Mo
             mesh_experts=expert_mesh[ExpertDim.EP_REPLICATE, ExpertDim.EP_SHARD],
             expert_shard_dim=ExpertDim.EP_SHARD,
         )
+        parallelize_hsdp(layer.mlp.router, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)
+        if layer.mlp.shared_expert is not None:
+            parallelize_hsdp(layer.mlp.shared_expert, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)
 
         parallelize_hsdp(layer.self_attn, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)
         parallelize_hsdp(layer.input_layernorm, mesh=dense_mesh, shard_dim=DenseDim.DP_CP_SHARD)

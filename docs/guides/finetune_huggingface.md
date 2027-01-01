@@ -64,8 +64,8 @@ The provider casts the model to bf16 with `.bfloat16()`. The config keeps the gr
 
 ```yaml
 trainer:
-  gradient_manager:
-    grad_dtype: float32
+  gradients:
+    dtype: float32
 
 optimizer:
   name: stochastic_adamw

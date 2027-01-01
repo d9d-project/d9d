@@ -1,6 +1,8 @@
 import abc
 import typing
 
+from d9d.parallel.runtime import BoundParameters
+
 from .types import PipelineStepHandler, TPipelineInput, TPipelineOutput, TSharedInput
 
 
@@ -19,6 +21,7 @@ class PipelineSchedule(abc.ABC, typing.Generic[TPipelineInput, TSharedInput, TPi
         inputs_microbatches: tuple[TPipelineInput, ...],
         shared_microbatches: tuple[TSharedInput, ...],
         handler: PipelineStepHandler[TPipelineOutput],
+        parameters: BoundParameters,
     ):
         """Executes a single pipeline step over one pack of microbatches.
 
@@ -28,5 +31,7 @@ class PipelineSchedule(abc.ABC, typing.Generic[TPipelineInput, TSharedInput, TPi
             inputs_microbatches: Per-microbatch ``PipelineInput`` (fed to the first pipeline stage).
             shared_microbatches: Per-microbatch ``SharedInput`` (fed to every pipeline stage).
             handler: The code that the step runs around each model compute and on the outputs of the last stage.
+            parameters: The bound parameters, with the module of each stage of this rank registered. Each compute
+                runs one forward or backward pass of the module of its stage.
         """
         ...

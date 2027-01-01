@@ -8,7 +8,7 @@ The parameter runtime runs data parallelism with sharded parameters. The caller 
 
 `register()` takes a module and the roots of its parameter groups, e.g. the decoder layers. A group holds the parameters of its root and its descendants, except those of other roots. The module itself is the root of a group with the remaining parameters, e.g. the embeddings and the head.
 
-A region is a block of a pass between `enter()` of the pass and `exit()` of the returned `Region`. The caller decides where regions start and end. The first forward pass after `bind()` records the order of the groups, and every later pass must repeat it. The backward pass runs the regions in reverse order.
+A region is a block of a pass between `enter()` of the pass and `exit()` of the returned `Region`. The caller decides where regions start and end. The first forward pass after `bind()` records the order of the groups, and every later pass must repeat it. The backward pass runs the regions in reverse order. `Region.unsharded_parameters` holds the unsharded parameters of the group. The input part of a split backward pass needs them.
 
 A parameter that several groups hold is tied, e.g. a tied embedding and head. It must lie within one registered module.
 
@@ -27,10 +27,10 @@ The unsharded parameter has the dtype of the sharded one, and its gradient has `
 
 The runtime puts the parameters into buckets, so that one collective serves many parameters:
 
-*   **Gathered bucket**: Parameters with `Shard(0)` along one mesh dimension of `gather_dims`. Each region all-gathers the bucket, and each backward pass reduce-scatters its gradients. A bucket holds the parameters of the same groups, so it usually covers one layer.
+*   **Gathered bucket**: Parameters with `Shard(0)` or `_StridedShard(0)` along one mesh dimension, which the module computes with as `Replicate()`. Each region all-gathers the bucket, and each backward pass reduce-scatters its gradients. A bucket holds the parameters of the same groups, so it usually covers one layer.
 *   **Local bucket**: Trainable parameters without a gather. Regions compute with their local tensors. Autograd accumulates their gradients over the whole step, and the bucket fills up to `GradientBuckets.local_size_mib`.
 
-The parameters of a bucket also share their process groups and dtypes. After the final backward pass of a step, every trainable bucket sums its gradients over the `Replicate` dimensions of its mesh. A `Shard` along a dimension outside `gather_dims` belongs to the layer, e.g. the experts of expert parallelism, and the runtime leaves it alone.
+The parameters of a bucket also share their process groups and dtypes. After the final backward pass of a step, a trainable bucket sums its gradients along each `Replicate` dimension with a `Partial()` compute gradient placement. A `Shard` that the module computes with, e.g. of the experts of expert parallelism, needs no collective. `distribute_parameters()` marks these region placements of each parameter on the modules that hold it.
 
 ## Buffer Layout
 
@@ -42,7 +42,7 @@ A trainable gathered bucket has three flat buffers:
 
 The runtime frees the weights and the gradients with `untyped_storage().resize_(0)` and allocates them again with `resize_()`. The views stay valid, including those that autograd saved for the backward pass.
 
-Each rank holds a padded chunk of each parameter, as `torch.chunk` splits it, so the collectives need no uneven variants. All-gather puts the chunks of one rank next to each other, but a parameter needs its own chunks together. One `split_with_sizes_copy()` per bucket reorders the gathered weights, and one `cat()` reorders the gradients for the reduce-scatter.
+Each rank holds a padded chunk of the tensor that the regions compute with, as `torch.chunk` splits it, so the collectives need no uneven variants. Without kept shards, that tensor is the whole parameter. All-gather puts the chunks of one rank next to each other, but a parameter needs its own chunks together. One `split_with_sizes_copy()` per bucket reorders the gathered weights, and one `cat()` reorders the gradients for the reduce-scatter.
 
 A local bucket has one flat gradient buffer for the whole step. The gradients of its sharded and unsharded parameters both view it.
 
@@ -59,15 +59,15 @@ The gathers of a region wait for an event that it records on the compute stream.
 
 ## Backward Pass
 
-`ModuleBinding.start_backward(kind)` starts a pass over the regions in reverse order. `BackwardPass.enter()` opens the next one. Each region gathers its weights again and prefetches the group of the region before it. A gathered bucket allocates its gradients before the first region of the pass that writes them. After the last such region, it reduce-scatters them and adds the result to the gradient shard.
+`ModuleBinding.start_backward(final)` and `ModuleBinding.start_backward_input()` start a pass over the regions in reverse order. `BackwardPass.enter()` opens the next one. Each region gathers its weights again and prefetches the group of the region before it. A gathered bucket allocates its gradients before the first region of the pass that writes them. After the last such region, it reduce-scatters them and adds the result to the gradient shard.
 
-The kind of the pass decides what it reduces:
+The method that starts the pass decides what it reduces:
 
-*   **`intermediate`**: The pass reduce-scatters the gathered buckets.
-*   **`final`**: The last pass of the step also sums every bucket across replicas.
-*   **`inputs`**: The pass writes no weight gradients and reduces nothing, e.g. the input pass of a split backward pass. A weight gradient that it writes raises after its region, unless another pass writes the same bucket at the time.
+*   **`start_backward(final=False)`**: The pass reduce-scatters the gathered buckets.
+*   **`start_backward(final=True)`**: The last pass of the step also sums every bucket across replicas.
+*   **`start_backward_input()`**: The pass writes no weight gradients and reduces nothing, e.g. the input pass of a split backward pass. A weight gradient that it writes raises after its region, unless another pass writes the same bucket at the time.
 
-`wait()` ends the step. It waits for the reductions, frees the buffers of the step and runs the post-accumulate-grad hooks of the sharded parameters. `zero_grad()` starts the next step.
+`wait()` ends the step. It waits for the reductions, frees the buffers of the step and runs the post-accumulate-grad hooks of the sharded parameters. `zero_grad()` starts the next step, and `bind()` starts the first one.
 
 ## Concurrent Passes
 
@@ -91,13 +91,14 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 ## Requirements
 
 *   The runtime needs CUDA. `bind()` and the steps must run on one stream, because a buffer belongs to the stream that writes it.
-*   A gathered parameter has `Shard(0)` with the chunks of `torch.chunk`, as `distribute_tensor()` makes it.
+*   A gathered parameter holds the `torch.chunk` chunk of the tensor that its regions compute with, as `distribute_parameters()` places it.
+*   Every `DTensor` parameter has region placements from `distribute_parameters()`. They belong to the name of the parameter in its modules, so a module that replaces it after the placement keeps them.
 *   Every microbatch and every rank must use the same group order. Every forward pass must enter the group of every parameter.
 *   Every rank of a gather group must enter and exit the regions of its passes in the same order. A region gathers only the weights that no other pass holds, so another order would issue other collectives.
 *   The regions of one pass run one after the other. A backward pass runs from its first region until its last one, until a region raises or until `zero_grad()`.
-*   Every region must exit, also when its code raises, unless the bind closes. `Region.exit(error)` ends the pass of the region. `wait()` and `zero_grad()` raise while a region is open.
+*   Every region must exit, also when its code raises, unless the bind closes. `Region.exit(error)` ends the pass of the region. A `with` block on a region exits it with the error of the block. `wait()` and `zero_grad()` raise while a region is open.
 *   A pass writes a bucket from its first region of the bucket until it exits its last one, and the bucket reduces when no pass writes it. So the final backward pass must exit its last region of each bucket after every other pass that writes the bucket entered its first one.
-*   A pass of the kind `inputs` must not write weight gradients. While another pass writes the same bucket, the runtime cannot detect such a write, which adds to the gradients.
+*   A pass of `start_backward_input()` must not write weight gradients. While another pass writes the same bucket, the runtime cannot detect such a write, which adds to the gradients.
 *   Every backward pass must run inside the regions of a `BackwardPass`. Outside them, the unsharded weights that autograd saved have no memory.
 *   Gradients must accumulate in place: `backward(create_graph=True)` raises, and a hook must not set a gradient to `None`.
 *   Tensor hooks of the sharded parameters do not run, because regions compute with the unsharded parameters. Post-accumulate-grad hooks run once per step in `wait()`.
@@ -106,38 +107,35 @@ A buffer belongs to the stream that writes it. Only that stream reuses its memor
 ## Limits
 
 *   Regions compute in the dtype of the sharded parameters. Mixed precision is deferred: it needs a compute dtype of its own for each parameter.
-*   A gathered parameter has `Shard(0)` along one dimension of `gather_dims` and no other `Shard`. So sharded data parallelism does not combine with tensor parallelism yet. The combination is deferred to tensor parallelism.
+*   A gathered parameter that keeps a `Shard(0)` along a later mesh dimension stores a `_StridedShard(0)`. It describes the nested chunks only if dimension 0 divides by the product of the sizes of the kept dimensions, so `distribute_parameters()` requires that.
 *   The all-gather and the reduce-scatter of a bucket share one process group, so NCCL runs them one after the other. In the backward pass, a prefetch waits for the reduce-scatter before it, which shows when the pass is bound by communication. This matters most when a forward and a backward pass overlap. A separate process group for the reduce-scatters is deferred: it must come from `DistributedContext`, which owns the process groups.
 *   Several replica dimensions take one all-reduce each, which moves more data and waits longer than one all-reduce over all of them. One all-reduce is deferred: it needs a process group over the flattened dimensions, which must come from `DistributedContext`.
 
 ## Usage
 
-The parameters must already be `DTensor`s with their placements, e.g. from `distribute_tensor()`. Here, `model.region()` stands for the code of one region:
+The parameters must already be `DTensor`s with their placements, e.g. from `parallelize_hsdp()` or `distribute_parameters()`. Here, `model.region()` stands for the code of one region:
 
 ```python
-runtime = ParameterRuntime(gather_dims={DenseDim.DP_CP_SHARD}, gradients=GradientBuckets(local_size_mib=32))
+runtime = ParameterRuntime(gradients=GradientBuckets(local_size_mib=32))
 runtime.register(model, [model.layer])
 roots = (model, model.layer, model)
 
 with runtime.bind() as bound:
     binding = bound.module(model)
-    bound.zero_grad()
 
     forward, regions, hidden = binding.start_forward(), [], inputs
     for index, root in enumerate(roots):
         # A graph per region, so that the backward pass can run region by region.
         region_inputs = hidden.detach().requires_grad_(index > 0)
-        region = forward.enter(root)
-        hidden = model.region(index, region_inputs)
-        region.exit()
+        with forward.enter(root):
+            hidden = model.region(index, region_inputs)
         regions.append((region_inputs, hidden))
     forward.finish()
 
-    backward, grad = binding.start_backward(BackwardKind.final), None
+    backward, grad = binding.start_backward(final=True), None
     for region_inputs, outputs in reversed(regions):
-        region = backward.enter()
-        torch.autograd.backward(outputs, grad)
-        region.exit()
+        with backward.enter():
+            torch.autograd.backward(outputs, grad)
         # The input gradient of a region seeds the backward pass of the region before it.
         grad = region_inputs.grad
 

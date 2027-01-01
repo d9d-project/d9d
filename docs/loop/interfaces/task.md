@@ -22,6 +22,13 @@ A `TrainTask` builds the model inputs from each microbatch, computes the loss an
 
 **Events Registration**: `register_events(...)` links your methods to [event hooks](./events.md).
 
+The model runs region by region with the [parameter runtime](../../parallel/runtime_internals.md), so a `TrainTask` must follow these rules:
+
+*   **Loss**: `compute_loss(...)` must not read the parameters of the model, because it runs outside every region. It must not change the model outputs in place, because they are leaves of the autograd graph.
+*   **Shared inputs**: The tensors of `shared` from `build_forward_inputs(...)` must not require gradients.
+
+See the rules of [resumable forwards](../../pipelining/index.md#resumable-forwards) for the model side.
+
 ## InferenceTask
 
 An `InferenceTask` defines the logic of a single inference step. It handles the forward-only flow and processes the outputs of the model (e.g. logits, hidden states).

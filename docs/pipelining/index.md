@@ -48,7 +48,7 @@ The `outgoing` transfer of stage *N* and the `incoming` transfer of stage *N+1* 
 
 ### Resumable Forwards
 
-A resumable forward splits the forward pass of a stage at forward boundaries. The code between two boundaries is a region, and it runs with the weights of one parameter group. So an executor can gather the weights of one group at a time instead of the whole stage.
+A resumable forward splits the forward pass of a stage at forward boundaries. The code from a boundary that enters a module to the next boundary is a region. It runs with the weights of one parameter group. Code after a boundary that enters no module runs outside every region. So an executor can gather the weights of one group at a time instead of the whole stage.
 
 A group holds the parameters of a module marked with `mark_parameter_group()` and its descendants, except those of marked descendants. The other parameters belong to the group of the stage root. The mark adds no wrapper and keeps the parameter names, so checkpoints do not change.
 
@@ -77,7 +77,7 @@ class ResumableMLP(nn.Module):
 
 `steps.call(module, ...)` runs a module in a region of its group. If the module is resumable too, `call()` runs its `forward_steps()` with the same `steps`, so its regions become regions of the caller. Under `run_steps()`, `call()` runs a resumable module through its `forward()` instead, so its module hooks run. A nested resumable module can take any arguments after `steps`. Only the stage root follows the `(inputs, shared)` contract of pipelining.
 
-Every differentiable operation must run inside a region. For code between module calls, open a region with `enter()`:
+Code that reads parameters must run in a region of their group. Code that reads none can run between regions. To run your own code in a region, open it with `enter()`:
 
 ```python
 async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared: None) -> torch.Tensor:
@@ -89,11 +89,17 @@ async def forward_steps(self, steps: ForwardSteps, inputs: torch.Tensor, shared:
 
 A resumable forward follows these rules:
 
-*   **Modules**: `enter()` takes a marked module or the stage root, and the region must read only the parameters of its group. `call()` takes the same modules, unless the module is resumable.
-*   **State**: The state of a boundary must hold every differentiable value that the open region computed and a later region reads. Use the returned state in place of the passed one. A value that crossed an earlier boundary, such as `inputs` above, can stay in a local variable.
+*   **Modules**: `enter()` takes a marked module or the stage root, and the region must read only the parameters of its group. `call()` takes the same modules, unless the module is resumable. Under the executor, `call()` raises for an ordinary module with marked descendants: a region holds one group.
+*   **State**: The state of a boundary must hold every differentiable value computed since the previous boundary that later code reads or returns. Use the returned state in place of the passed one. A value that crossed an earlier boundary, such as `inputs` above, can stay in a local variable. Do not read an argument of `call()` after the call if it was computed since the previous boundary. `call()` returns no new state for its arguments. To read such an argument after the module, run the module after `enter()` instead of with `call()`.
 *   **Finish**: If a region opened with `enter()` is still open, call `state = await steps.finish(state)` before `call()`. When a `forward_steps()` that the executor or `call()` started returns, its open region finishes. A helper coroutine that you await directly does not finish it.
 *   **Steps**: Do not keep `steps` after `forward_steps()` returns.
 *   **Contexts**: Grad mode, inference mode and autocast belong to the thread. Open and close their contexts between two boundaries.
+*   **In place**: Do not change the inputs of the stage or a tensor that crossed a boundary in place. Each of them starts the autograd graph of a region.
+*   **Loss**: `compute_loss()` must not read parameters, because it runs outside every region. It must not change the outputs of the stage in place, because they are leaves of the autograd graph.
+*   **Shared inputs**: The shared inputs must not require gradients. Any region can read them, but they get no leaf in the graph of a region.
+*   **Marks**: A stage without `forward_steps()` runs as one region. It must have no marked modules. The d9d backbones, e.g. `Qwen3DenseModel`, mark their layers, so a stage that holds one implements `forward_steps()` and runs it with `steps.call()`.
+
+The schedule runs the regions of each stage with the [parameter runtime](../parallel/runtime_internals.md), see [Pipelining Internals](./internals.md). The runtime does not use the `prefetch` hint yet. It prefetches in the order of the first forward pass.
 
 ### Example
 
@@ -232,7 +238,7 @@ The `Trainer` builds the schedule and distributes the layers.
 
 ### Manual Usage
 
-To use pipelining outside the `Trainer`, for example in a custom loop, call the `build_schedule` factory.
+To use pipelining outside the `Trainer`, for example in a custom loop, call the `build_schedule` factory. A step runs on the bound parameters of a [parameter runtime](../parallel/runtime_internals.md) with the stages registered.
 
 `build_schedule` takes a model provider instead of a built model. The model provider is a function that accepts a `PipelineStageInfo` and returns the `nn.Module` for that stage. This keeps construction consistent.
 
@@ -241,9 +247,10 @@ To use pipelining outside the `Trainer`, for example in a custom loop, call the 
 ```python
 import torch.nn.functional as F
 from torch import Tensor
-from torch.distributed import DeviceMesh
 
-from d9d.pipelining.api import PipelineStepHandler
+from d9d.dist_context import BASE_DOMAIN, BaseDim, DistributedContext
+from d9d.parallel.runtime import GradientBuckets, ParameterRuntime
+from d9d.pipelining.api import PipelineStepHandler, parameter_group_roots
 from d9d.pipelining.factory import PipelineSchedule1F1BConfig, build_program_builder, build_schedule
 
 
@@ -261,7 +268,8 @@ class MyStepHandler(PipelineStepHandler[MyOutput]):
 
 
 # 1. Define the configuration.
-pp_mesh: DeviceMesh = ...  # The pipeline-parallel mesh, e.g. dist_context.mesh_for(BASE_DOMAIN)[BaseDim.PP]
+dist_context: DistributedContext = ...  # From init_dist_context()
+pp_mesh = dist_context.mesh_for(BASE_DOMAIN)[BaseDim.PP]  # The pipeline-parallel mesh
 model_config = ...
 schedule_config = PipelineSchedule1F1BConfig(
     num_stages_per_rank=4,  # 4 virtual stages per rank
@@ -283,13 +291,21 @@ schedule_info, modules = build_schedule(
     model_provider=lambda stage: MyModelChunk(stage, model_config),  # Factory function
 )
 
-# 4. Run the step.
+# 4. Register the stages with the parameter runtime. The marked modules are the roots of the parameter groups.
+runtime = ParameterRuntime(gradients=GradientBuckets(local_size_mib=32))
+for module in modules.values():
+    runtime.register(module, parameter_group_roots(module))
+
+# 5. Run the step and wait for the gradient reductions.
 # The handler is passed to each step, so it can use per-step data (here, the targets).
-schedule_info.schedule.step(
-    inputs_microbatches=inputs_microbatches,
-    shared_microbatches=shared_microbatches,
-    handler=step_handler,
-)
+with runtime.bind() as bound:
+    schedule_info.schedule.step(
+        inputs_microbatches=inputs_microbatches,
+        shared_microbatches=shared_microbatches,
+        handler=step_handler,
+        parameters=bound,
+    )
+    bound.wait()
 ```
 
 ## API Reference

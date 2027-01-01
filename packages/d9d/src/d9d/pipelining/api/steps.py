@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Generator
+from collections.abc import Callable, Coroutine, Generator
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 from torch import nn
+
+from .groups import marked_descendants
 
 TState = TypeVar("TState")
 TParams = ParamSpec("TParams")
@@ -19,8 +21,9 @@ class ForwardBoundary(Generic[TState]):
     Attributes:
         module: The module whose parameter group the next region uses, or ``None`` if the boundary only finishes a
             region.
-        state: The values that cross the boundary. It holds every differentiable value that the finished region
-            computed and a later region reads. A value that crossed an earlier boundary can stay in a local variable.
+        state: The values that cross the boundary. It holds every differentiable value computed since the previous
+            boundary that later code reads or returns. A value that crossed an earlier boundary can stay in a local
+            variable.
         prefetch: The module whose parameter group the region after the next one uses, or ``None`` to leave the
             choice to the executor.
     """
@@ -48,12 +51,14 @@ class ForwardSteps:
     open and close their contexts between two boundaries.
     """
 
-    def __init__(self, *, eager: bool = False):
+    def __init__(self, root: nn.Module, *, eager: bool):
         """Constructs the ``ForwardSteps`` object.
 
         Args:
+            root: The module whose resumable forward runs. Errors name other modules by their path in it.
             eager: Whether nested resumable modules run through their ``forward()``, so that their module hooks run.
         """
+        self._root = root
         self._active = False
         self._eager = eager
 
@@ -63,8 +68,9 @@ class ForwardSteps:
         Args:
             module: The stage root or a module marked with ``mark_parameter_group()``. Its parameter group covers every
                 parameter that the code reads before the next boundary.
-            state: Every differentiable value that the open region computed and a later region reads, also if the
-                next region does not read it. A value that crossed an earlier boundary can stay in a local variable.
+            state: Every differentiable value computed since the previous boundary that later code reads or returns,
+                also if the next region does not read it. A value that crossed an earlier boundary can stay in a local
+                variable.
             prefetch: The module whose parameter group the region after this one uses, or ``None`` to leave the
                 choice to the executor. All microbatches and ranks must pass the same value.
 
@@ -79,7 +85,7 @@ class ForwardSteps:
         """Finishes the open region without entering another one.
 
         Args:
-            state: Every differentiable value that the region computed and a later region reads.
+            state: Every differentiable value computed since the previous boundary that later code reads or returns.
 
         Returns:
             The state that the executor supplies. Use it in place of ``state`` from here on.
@@ -98,8 +104,9 @@ class ForwardSteps:
 
         An ordinary module forms one region with its parameter group. A resumable module runs its own
         ``forward_steps()`` with these boundaries, so each of its regions requests its own group. With ``eager=True``,
-        a resumable module runs through its ``forward()`` instead, so its module hooks run. Differentiable operations
-        outside module calls need a region opened with ``enter()``.
+        a resumable module runs through its ``forward()`` instead, so its module hooks run. Code outside module calls
+        that reads parameters needs a region opened with ``enter()``. An argument computed since the previous boundary
+        must not be read after the call, because the call returns no state for it.
 
         Args:
             module: The module to run.
@@ -110,13 +117,16 @@ class ForwardSteps:
             The output of the module, as the executor supplies it at the finishing boundary.
 
         Raises:
-            ValueError: If a region opened with ``enter()`` is still open. Call ``finish()`` first.
+            ValueError: If a region opened with ``enter()`` is still open, or if, without ``eager``, an ordinary module
+                has descendants that ``mark_parameter_group()`` marked.
         """
         if self._active:
             raise ValueError("A region is still open. Call finish() before call().")
         if not self._eager and isinstance(module, ModuleSupportsResumableForward):
             result = await module.forward_steps(self, *args, **kwargs)
             return await self.finish(result) if self._active else result
+        if not self._eager:
+            _require_one_group(self._root, module)
         args, kwargs = await self.enter(module, (args, kwargs))
         result = module(*args, **kwargs)
         return await self.finish(result)
@@ -162,16 +172,71 @@ def run_steps(
     Raises:
         TypeError: If the coroutine yields an object other than a ``ForwardBoundary``.
     """
-    coroutine = module.forward_steps(ForwardSteps(eager=True), *args, **kwargs)
+    # A module with a resumable forward is an nn.Module that also implements the protocol.
+    steps = ForwardSteps(cast(nn.Module, module), eager=True)
+    return drive_steps(module.forward_steps(steps, *args, **kwargs), _resume_at_once)
+
+
+def _resume_at_once(boundary: ForwardBoundary[Any]) -> Any:
+    return boundary.state
+
+
+def drive_steps(coroutine: Coroutine[Any, Any, TOutput], resume: Callable[[ForwardBoundary[Any]], Any]) -> TOutput:
+    """Runs a coroutine of ``forward_steps()`` from boundary to boundary, and closes it.
+
+    Args:
+        coroutine: The coroutine.
+        resume: Returns the state that resumes the coroutine at a boundary.
+
+    Returns:
+        The value that the coroutine returns.
+
+    Raises:
+        TypeError: If the coroutine yields an object other than a ``ForwardBoundary``.
+    """
     state: Any = None
     try:
         while True:
             try:
                 boundary = coroutine.send(state)
             except StopIteration as completed:
-                return cast(TOutput, completed.value)
+                return completed.value
             if not isinstance(boundary, ForwardBoundary):
-                raise TypeError("forward_steps() must yield only ForwardBoundary events. Use ForwardSteps operations.")
-            state = boundary.state
+                raise TypeError("forward_steps() must yield only ForwardBoundary events. Use ForwardSteps.")
+            state = resume(boundary)
     finally:
         coroutine.close()
+
+
+def parameter_group_roots(module: nn.Module) -> list[nn.Module]:
+    """Returns the roots of the parameter groups of a stage, the modules that ``mark_parameter_group()`` marked.
+
+    Args:
+        module: The module of the stage. It is the root of the group of the other parameters, so its own mark does not
+            count.
+
+    Returns:
+        The marked modules, each once, in the order of ``modules()``.
+
+    Raises:
+        ValueError: If the module has marked modules but no ``forward_steps()``.
+    """
+    if not isinstance(module, ModuleSupportsResumableForward):
+        _require_one_group(module, module)
+        return []
+    return list(marked_descendants(module).values())
+
+
+def _require_one_group(root: nn.Module, module: nn.Module):
+    # A module without forward_steps() runs in one region, and a region holds one group.
+    marked = list(marked_descendants(module))
+    if marked:
+        # A module outside the root, e.g. one that the forward builds on the fly, has no path.
+        path = next((name for name, child in root.named_modules() if child is module), None)
+        prefix = f"{path}." if path else ""
+        raise ValueError(
+            f"The module ({path or type(module).__name__}) has no forward_steps(), so it runs as one region of one "
+            f"parameter group, but it holds the marked modules ({[prefix + name for name in marked]}), e.g. of a d9d "
+            "backbone. Implement forward_steps() and run them with steps.call(), e.g. "
+            "await steps.call(self.backbone, ...)."
+        )

@@ -3,14 +3,15 @@
 from .checkpointer import StateCheckpointer
 from .data_parallel_stream import DataParallelMicrobatchPackStream
 from .garbage_collector import ManualGarbageCollector
+from .gradient_accumulator import GradientAccumulator
 from .gradient_clipper import GradientClipper
-from .gradient_manager import GradientManager
 from .job_logger import JobLogger
 from .job_profiler import JobProfiler
 from .job_schedule import JobSchedule
 from .model_stage_exporter import ModelStageExporter
 from .model_stage_factory import ModelStageFactory, TrackedModules
 from .optimizer_factory import OptimizerFactory
+from .parameter_binding import ParameterBinding
 from .pipeline_state import PipelineStateHandler
 from .pipelined_lr_scheduler import PipelinedLRScheduler
 from .pipelined_optimizer import PipelinedOptimizer
@@ -20,8 +21,8 @@ from .train_sleeper import TrainSleeper
 
 __all__ = [
     "DataParallelMicrobatchPackStream",
+    "GradientAccumulator",
     "GradientClipper",
-    "GradientManager",
     "InferenceTaskOperator",
     "JobLogger",
     "JobProfiler",
@@ -30,6 +31,7 @@ __all__ = [
     "ModelStageExporter",
     "ModelStageFactory",
     "OptimizerFactory",
+    "ParameterBinding",
     "PipelineStateHandler",
     "PipelinedLRScheduler",
     "PipelinedOptimizer",

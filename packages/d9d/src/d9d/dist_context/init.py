@@ -64,16 +64,23 @@ def _check_consistent(domain_dims: dict[DeviceMeshDomain, tuple[MeshDim, ...]], 
         )
 
 
-def _validate(domain_dims: dict[DeviceMeshDomain, tuple[MeshDim, ...]], world_size: int):
+def _check_domain_names(domain_dims: dict[DeviceMeshDomain, tuple[MeshDim, ...]]):
     names = [domain.name for domain in domain_dims]
     if len(set(names)) != len(names):
         raise ValueError(f"The domain names ({names}) must be unique. Rename the extra domain.")
+
+
+def _check_dim_names(domain_dims: dict[DeviceMeshDomain, tuple[MeshDim, ...]]):
     for domain, dims in domain_dims.items():
         dim_names = [str(dim.name) for dim in dims]
         if len(set(dim_names)) != len(dim_names):
             raise ValueError(
                 f"The dimension names ({dim_names}) of the domain ({domain.name}) must be unique. Rename a dimension."
             )
+
+
+def _check_dim_sizes(domain_dims: dict[DeviceMeshDomain, tuple[MeshDim, ...]], world_size: int):
+    for domain, dims in domain_dims.items():
         sizes = [dim.size for dim in dims]
         if any(size < 1 for size in sizes):
             raise ValueError(
@@ -184,7 +191,9 @@ def init_dist_context(
     # On an error, the groups stay: destroying them would wait for ranks that can hang in a collective.
     if is_distributed:
         _check_consistent(domain_dims, world_size)
-    _validate(domain_dims, world_size)
+    _check_domain_names(domain_dims)
+    _check_dim_names(domain_dims)
+    _check_dim_sizes(domain_dims, world_size)
 
     if is_distributed:
         meshes, groups = _build_meshes(domain_dims, world_size)

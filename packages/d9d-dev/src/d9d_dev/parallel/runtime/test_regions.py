@@ -3,13 +3,19 @@ import copy
 
 import pytest
 import torch
-from d9d.parallel.runtime import BackwardKind
+from d9d.parallel.runtime import ParameterRuntime
 from torch import nn
 from torch.profiler import ProfilerActivity, profile
 
 from d9d_dev.models.meshes import DENSE_MODEL_MESHES
 from d9d_dev.nn.helper.distributed import shard_batch_dim
-from d9d_dev.parallel.runtime.helpers import MESHES, assert_grads_match, entered, forward_pass, make_runtime, place_hsdp
+from d9d_dev.parallel.runtime.helpers import (
+    MESHES,
+    TRAINING,
+    assert_grads_match,
+    forward_pass,
+    place_hsdp,
+)
 
 _HIDDEN = 17
 
@@ -57,21 +63,21 @@ def _batches():
     return [torch.randn(8 * 3, _HIDDEN, device="cuda") for _ in range(2)]
 
 
-def _microbatch(binding, model, inputs, kind):
+def _microbatch(binding, model, inputs, final):
     regions = []
     hidden = inputs
     with forward_pass(binding) as forward:
         for index, root in enumerate(model.region_roots()):
             # Each region gets its own graph, as a pipeline stage does, so the backward pass can run region by region.
             region_inputs = hidden.detach().requires_grad_(index > 0)
-            with entered(forward.enter(root)):
+            with forward.enter(root):
                 hidden = model.region(index, region_inputs)
             regions.append((region_inputs, hidden))
 
-    backward = binding.start_backward(kind)
+    backward = binding.start_backward(final=final)
     grad = None
     for region_inputs, outputs in reversed(regions):
-        with entered(backward.enter()):
+        with backward.enter():
             torch.autograd.backward(outputs, grad)
         grad = region_inputs.grad
 
@@ -106,8 +112,8 @@ def _forward_lane(binding, model, inputs, regions):
     forward.finish()
 
 
-def _backward_lane(binding, regions, kind):
-    backward = binding.start_backward(kind)
+def _backward_lane(binding, regions, final):
+    backward = binding.start_backward(final=final)
     grad = None
     for region_inputs, outputs in reversed(regions):
         region = backward.enter()
@@ -128,16 +134,15 @@ def _interleave(*lanes):
 
 def _sequential(binding, model, inputs):
     for microbatch, microbatch_inputs in enumerate(inputs):
-        kind = BackwardKind.final if microbatch == len(inputs) - 1 else BackwardKind.intermediate
-        _microbatch(binding, model, microbatch_inputs, kind)
+        _microbatch(binding, model, microbatch_inputs, final=microbatch == len(inputs) - 1)
 
 
 def _two_batches(binding, model, inputs):
     regions = [[], []]
     _interleave(*(_forward_lane(binding, model, inputs[index], regions[index]) for index in range(2)))
     _interleave(
-        _backward_lane(binding, regions[0], BackwardKind.intermediate),
-        _backward_lane(binding, regions[1], BackwardKind.final),
+        _backward_lane(binding, regions[0], final=False),
+        _backward_lane(binding, regions[1], final=True),
     )
 
 
@@ -148,9 +153,9 @@ def _forward_with_backward(binding, model, inputs):
     _interleave(_forward_lane(binding, model, inputs[0], regions[0]))
     _interleave(
         _forward_lane(binding, model, inputs[1], regions[1]),
-        _backward_lane(binding, regions[0], BackwardKind.intermediate),
+        _backward_lane(binding, regions[0], final=False),
     )
-    _interleave(_backward_lane(binding, regions[1], BackwardKind.final))
+    _interleave(_backward_lane(binding, regions[1], final=True))
 
 
 @pytest.mark.distributed
@@ -165,7 +170,7 @@ def test_passes_match_one_device(dist_ctx_factory, mesh, schedule):
     model = _Model()
     reference = copy.deepcopy(model)
     place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
         binding = bound.module(model)
@@ -191,21 +196,21 @@ def test_modules_share_one_step(dist_ctx_factory, mesh):
     reference = copy.deepcopy(model)
     first, second = model
     place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(first, [])
     runtime.register(second, [])
     with runtime.bind() as bound:
         for _ in range(2):
             batch = torch.randn(8 * 3, _HIDDEN, device="cuda")
             bound.zero_grad()
-            with forward_pass(bound.module(first)) as forward, entered(forward.enter(first)):
+            with forward_pass(bound.module(first)) as forward, forward.enter(first):
                 hidden = torch.tanh(first(shard_batch_dim(batch, dist_ctx)))
             stage_inputs = hidden.detach().requires_grad_()
-            with forward_pass(bound.module(second)) as forward, entered(forward.enter(second)):
+            with forward_pass(bound.module(second)) as forward, forward.enter(second):
                 loss = second(stage_inputs).square().sum()
-            with entered(bound.module(second).start_backward(BackwardKind.final).enter()):
+            with bound.module(second).start_backward(final=True).enter():
                 loss.backward()
-            with entered(bound.module(first).start_backward(BackwardKind.final).enter()):
+            with bound.module(first).start_backward(final=True).enter():
                 hidden.backward(stage_inputs.grad)
             bound.wait()
 
@@ -232,7 +237,7 @@ def test_two_batches_share_gathers_and_reductions(dist_ctx_factory):
     dist_ctx = dist_ctx_factory(DENSE_MODEL_MESHES["fsdp"])
     model = _Model()
     place_hsdp(model, dist_ctx)
-    runtime = make_runtime()
+    runtime = ParameterRuntime(gradients=TRAINING)
     runtime.register(model, model.group_roots())
     with runtime.bind() as bound:
         binding = bound.module(model)
@@ -245,7 +250,7 @@ def test_two_batches_share_gathers_and_reductions(dist_ctx_factory):
         def _one_batch():
             regions = []
             _interleave(_forward_lane(binding, model, inputs[0], regions))
-            _interleave(_backward_lane(binding, regions, BackwardKind.final))
+            _interleave(_backward_lane(binding, regions, final=True))
 
         bound.zero_grad()
         one = _count_collectives(_one_batch)
