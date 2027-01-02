@@ -77,3 +77,25 @@ def test_consistent_to_itself_expert_parallel(dtype: torch.dtype, dist_ctx_facto
     check_grad_distance_all_local_dist(local, dist_model)
 
     torch.testing.assert_close(dist_inputs.pre.grad * dp_size, local_inputs.pre.grad, atol=1e-3, rtol=0.01)
+
+
+@pytest.mark.distributed
+def test_deepep_round_trip_noncontiguous_gradient(dist_ctx_factory):
+    from d9d.nn.moe.communications.deepep import DeepEpCommunicationHandler
+
+    ctx = dist_ctx_factory(DeviceMeshParameters(data_parallel=8, expert=ExpertDomainConfig(expert_parallel=8)))
+    handler = DeepEpCommunicationHandler(num_experts=_NUM_EXPERTS)
+    handler.setup(ctx.mesh_for(EXPERT_DOMAIN).get_group(ExpertDim.EP_SHARD), MOE_HIDDEN_SIZE, torch.bfloat16)
+
+    # With one expert per token and no expert computation, the round trip is the identity.
+    num_tokens = 16 * 1024
+    x = torch.randn(num_tokens, MOE_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.arange(num_tokens, device="cuda").remainder(_NUM_EXPERTS).view(-1, 1)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    dispatched, _, _ = handler.dispatch(x, ids, weights)
+    out = handler.combine(dispatched)
+
+    # A transposed gradient forces a copy before the communication stream can read it.
+    grad = torch.randn(MOE_HIDDEN_SIZE, num_tokens, device="cuda", dtype=x.dtype).T
+    out.backward(grad)
+    torch.testing.assert_close(x.grad, grad, atol=0, rtol=0)
