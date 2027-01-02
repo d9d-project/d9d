@@ -98,10 +98,12 @@ class DeepEpDispatch(torch.autograd.Function):
     ) -> tuple[torch.Tensor, None, torch.Tensor, None]:
         handle = ctx.handle
 
+        # The communication stream must wait for the contiguous copy as well.
+        grad_recv_x = grad_recv_x.contiguous()
         prev_event = Buffer.capture()
 
         (combined_grad_x, combined_grad_recv_topk_weights, event) = _buffer.combine(
-            grad_recv_x.contiguous(),
+            grad_recv_x,
             handle,
             topk_weights=grad_recv_topk_weights,
             async_finish=True,
@@ -135,10 +137,12 @@ class DeepEpCombine(torch.autograd.Function):
     def backward(ctx: FunctionCtx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
         handle = ctx.handle
 
+        # A reduction can supply an expanded gradient. Capture only after the copy is queued.
+        grad_output = grad_output.contiguous()
         previous_event = Buffer.capture()
 
         grad_x, _, _, _, _, event = _buffer.dispatch(
-            grad_output.contiguous(),
+            grad_output,
             handle=handle,
             async_finish=True,
             previous_event=previous_event,
