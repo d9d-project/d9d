@@ -6,8 +6,11 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import torch
 import torch.distributed as dist
 from d9d.dist_context import DeviceMeshDomain, DeviceMeshParameters, DistributedContext, init_dist_context
+
+from d9d_dev.nn.moe.deepep import deepep_num_sms
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -23,6 +26,24 @@ def default_process_group() -> Generator[None, None, None]:
 DistContextFactory = Callable[..., DistributedContext]
 
 
+def _limit_deepep_sms(stack: ExitStack):
+    num_gpus = torch.cuda.device_count()
+    ranks_per_gpu = int(os.environ.get("LOCAL_WORLD_SIZE", "1")) // num_gpus
+    if ranks_per_gpu <= 1:
+        return
+
+    try:
+        from deep_ep import Buffer
+    except ImportError:
+        return
+
+    sm_counts = [torch.cuda.get_device_properties(i).multi_processor_count for i in range(num_gpus)]
+    num_sms = deepep_num_sms(sm_counts, ranks_per_gpu, Buffer.num_sms)
+    if num_sms < Buffer.num_sms:
+        stack.callback(Buffer.set_num_sms, Buffer.num_sms)
+        Buffer.set_num_sms(num_sms)
+
+
 @pytest.fixture(scope="session")
 def dist_ctx_factory(default_process_group) -> Generator[DistContextFactory, None, None]:
     cache: dict[tuple[DeviceMeshParameters, tuple[DeviceMeshDomain, ...]], DistributedContext] = {}
@@ -34,7 +55,10 @@ def dist_ctx_factory(default_process_group) -> Generator[DistContextFactory, Non
         ) -> DistributedContext:
             key = (params, tuple(extra_domains))
             if key not in cache:
-                cache[key] = stack.enter_context(init_dist_context(params, extra_domains))
+                ctx = stack.enter_context(init_dist_context(params, extra_domains))
+                if params.expert is not None and params.expert.expert_parallel > 1:
+                    _limit_deepep_sms(stack)
+                cache[key] = ctx
             return cache[key]
 
         yield _get_context
